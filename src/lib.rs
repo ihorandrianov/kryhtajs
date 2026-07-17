@@ -18,6 +18,7 @@ pub mod error;
 pub mod fuel;
 pub mod gc;
 pub mod handler;
+pub mod heap;
 pub mod host;
 pub mod lexer;
 pub mod object;
