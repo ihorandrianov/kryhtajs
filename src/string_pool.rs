@@ -73,6 +73,12 @@ impl StringPool {
             self.strings[i] = s.to_string();
             self.marks[i] = false;
             self.free[i] = false;
+            // A hole below the watermark that gets reused is permanent:
+            // sweep() only cleans unpinned slots, so this slot can never die.
+            // Its cost must join the pinned baseline immediately.
+            if i < self.pinned_len as usize {
+                self.pinned_bytes += crate::heap::STRING_BASE + s.len() as u64;
+            }
             let id = StrId(index);
             self.intern_map.insert(s.to_string(), id);
             return id;
@@ -264,5 +270,26 @@ mod pool_tests {
         let b = p.intern("x1"); // re-created after free: new slot, valid map entry
         assert_eq!(b, a, "freed slot must be reusable for the same content");
         assert_eq!(p.intern("x1"), b, "dedup must work after a free/re-intern cycle");
+    }
+
+    #[test]
+    fn reused_hole_below_watermark_joins_pinned_bytes() {
+        let mut p = StringPool::new();
+        p.intern("foo");
+        p.pin_all();
+        let dead = p.intern("bar");
+        p.clear_marks();
+        p.sweep();
+        assert!(p.is_free(dead));
+        p.pin_all(); // watermark advances past the hole
+        let before = p.pinned_bytes();
+        let reused = p.intern("baz");
+        assert_eq!(reused, dead, "hole must be reused");
+        assert!(reused.index() < p.pinned_len() as usize);
+        assert_eq!(
+            p.pinned_bytes(),
+            before + 16 + 3,
+            "permanent reuse must join the pinned baseline immediately"
+        );
     }
 }
