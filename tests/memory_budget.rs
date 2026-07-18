@@ -166,16 +166,20 @@ fn huge_sparse_index_without_a_limit_is_not_guarded() {
 
 #[test]
 fn moderate_resize_near_the_limit_pauses_instead_of_erroring() {
-    // Fill the heap close to the limit, then do a single resize that
-    // crosses the limit but is far smaller than the whole budget. The
-    // guard must NOT fire; the run must pause at the next step boundary.
+    // Fill the heap to ~800k of the 1M limit (staying clear of the
+    // conservative between-GC estimate so the loop itself cannot pause),
+    // then do one 20k-element resize (~320k logical bytes): far smaller
+    // than the whole budget, so the guard must NOT fire — the resize is
+    // charged and the run pauses at the next step boundary. If the guard
+    // fired instead, eval_hosted would return Err and the unwrap would
+    // panic with "array allocation exceeds memory limit".
     let mut rt = Runtime::new();
     rt.set_memory_limit(Some(MB)).unwrap();
     let outcome = rt
         .eval_hosted(
             "let a = []; let i = 0;\n\
-             while (i < 100000) { a[i] = i; i = i + 1; }\n\
-             let b = []; b[400] = 1;\n\
+             while (i < 50000) { a[i] = i; i = i + 1; }\n\
+             let b = []; b[20000] = 1;\n\
              i;",
         )
         .unwrap();
