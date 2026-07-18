@@ -118,3 +118,48 @@ fn no_limit_means_no_enforcement() {
         .unwrap();
     assert_eq!(v, kryhta::value::JSValue::Int(1000));
 }
+
+#[test]
+fn huge_sparse_index_fails_fast_instead_of_allocating() {
+    let mut rt = Runtime::new();
+    rt.set_memory_limit(Some(MB)).unwrap();
+    // 16 logical bytes per element * 1e9 elements >> 1 MB: without the
+    // guard this resize would be a multi-GB real allocation in one step.
+    let err = rt.eval("let a = []; a[1000000000] = 1;").unwrap_err();
+    assert!(
+        err.to_string().contains("array allocation exceeds memory limit"),
+        "{err}"
+    );
+}
+
+#[test]
+fn huge_sparse_index_in_a_child_is_contained_at_join() {
+    let mut rt = Runtime::new();
+    rt.set_memory_limit(Some(MB)).unwrap();
+    let v = rt
+        .eval(
+            "let f = perform Fork!(() => { let a = []; a[1000000000] = 1; });\n\
+             let r = perform Join!(f);\n\
+             r.err;",
+        )
+        .unwrap();
+    let kryhta::value::JSValue::String(s) = v else {
+        panic!("expected err string, got {v:?}");
+    };
+    assert!(
+        rt.interpreter
+            .strings
+            .get(s)
+            .unwrap()
+            .contains("array allocation exceeds memory limit")
+    );
+}
+
+#[test]
+fn huge_sparse_index_without_a_limit_is_not_guarded() {
+    // No budget configured -> today's behavior. Use a size that is large
+    // for the guard's purposes but easily allocatable, to keep CI sane.
+    let mut rt = Runtime::new();
+    let v = rt.eval("let a = []; a[100000] = 7; a[100000];").unwrap();
+    assert_eq!(v, kryhta::value::JSValue::Int(7));
+}
