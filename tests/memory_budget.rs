@@ -163,3 +163,24 @@ fn huge_sparse_index_without_a_limit_is_not_guarded() {
     let v = rt.eval("let a = []; a[100000] = 7; a[100000];").unwrap();
     assert_eq!(v, kryhta::value::JSValue::Int(7));
 }
+
+#[test]
+fn moderate_resize_near_the_limit_pauses_instead_of_erroring() {
+    // Fill the heap close to the limit, then do a single resize that
+    // crosses the limit but is far smaller than the whole budget. The
+    // guard must NOT fire; the run must pause at the next step boundary.
+    let mut rt = Runtime::new();
+    rt.set_memory_limit(Some(MB)).unwrap();
+    let outcome = rt
+        .eval_hosted(
+            "let a = []; let i = 0;\n\
+             while (i < 100000) { a[i] = i; i = i + 1; }\n\
+             let b = []; b[400] = 1;\n\
+             i;",
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome, RunOutcome::OutOfMemory { .. }),
+        "expected a pause, got {outcome:?}"
+    );
+}

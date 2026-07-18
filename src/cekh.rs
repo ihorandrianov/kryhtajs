@@ -1883,21 +1883,14 @@ impl CEKH {
                     let grown = (idx + 1 - cur_len) as u64;
                     let growth_bytes = crate::heap::PER_ENTRY * grown;
                     if let Some(limit) = self.heap.limit {
-                        // Only guard for allocations that are unreasonably huge
-                        // (more than 1% of the limit). Incremental pushes stay
-                        // under the guard and are paused by the normal OutOfMemory
-                        // check at step boundaries.
-                        if growth_bytes > limit / 100 {
-                            let est = self.heap.estimate(&self.heap_counters());
-                            if est.saturating_add(growth_bytes) > limit {
-                                // One step could otherwise allocate arbitrarily
-                                // far past the budget (a multi-GB resize) before
-                                // any step-boundary check runs. Precedent:
-                                // Fork with insufficient fuel.
-                                return Err(JSError::Message(
-                                    "array allocation exceeds memory limit".to_string(),
-                                ));
-                            }
+                        // A single resize larger than the entire budget can never be
+                        // absorbed by the step-boundary pause (peak stays within ~2x
+                        // limit otherwise, the same envelope as string-concat overshoot).
+                        // Anything smaller is charged and handled by the normal pause.
+                        if growth_bytes > limit {
+                            return Err(JSError::Message(
+                                "array allocation exceeds memory limit".to_string(),
+                            ));
                         }
                     }
                     self.array_growth_bytes += growth_bytes;
