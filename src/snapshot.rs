@@ -3411,6 +3411,18 @@ mod tests {
     }
 
     #[test]
+    fn crafted_dangling_env_id_does_not_panic_on_restore() {
+        // Restore must not panic: the restore-time GC walks the graph and
+        // must tolerate dangling ids. Ok or Err are both acceptable here;
+        // aborting the process is not.
+        let mut rt = Runtime::new();
+        rt.interpreter.env = crate::env::EnvId::new(9999);
+        let ready = rt.ready_queue.clone();
+        let bytes = write_runtime(&rt, &ready);
+        let _ = read_runtime(&bytes);
+    }
+
+    #[test]
     fn fuel_state_survives_a_snapshot_roundtrip() {
         use crate::host::RunOutcome;
         let mut rt = Runtime::new();

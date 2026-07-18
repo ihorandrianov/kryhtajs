@@ -190,7 +190,9 @@ impl GC {
         }
 
         interpreter.envs.mark(env_id);
-        let env = interpreter.envs.get(env_id).expect("Env not found");
+        let Some(env) = interpreter.envs.get(env_id) else {
+            return;
+        };
         self.live_cost +=
             crate::heap::ENV_BASE + crate::heap::PER_ENTRY * env.iter_bindings().count() as u64;
         if let Some(parent) = env.parent() {
