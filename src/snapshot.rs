@@ -2718,6 +2718,31 @@ mod tests {
     }
 
     #[test]
+    fn string_codec_roundtrips_free_list_order_and_watermark() {
+        let mut pool = StringPool::new();
+        pool.intern("pinned");
+        pool.pin_all();
+        let a = pool.intern("aa");
+        let b = pool.intern("bb");
+        let c = pool.intern("cc");
+        pool.clear_marks();
+        pool.mark(b);
+        pool.sweep(); // frees a and c, in index order -> free_list [a, c]
+        assert_eq!(pool.free_list(), &[a.0, c.0]);
+
+        let mut w = ByteWriter::new();
+        write_strings(&mut w, &pool);
+        let bytes = w.finish();
+        let restored = read_strings(&mut ByteReader::new(&bytes)).unwrap();
+
+        assert_eq!(restored.free_list(), pool.free_list(), "free-list order must round-trip");
+        assert_eq!(restored.pinned_len(), pool.pinned_len());
+        assert_eq!(restored.len(), pool.len());
+        assert_eq!(restored.get(b), Some("bb"));
+        assert!(restored.is_free(a) && restored.is_free(c));
+    }
+
+    #[test]
     fn binary_and_unary_op_round_trip() {
         let bin_ops = [
             BinaryOp::Add,

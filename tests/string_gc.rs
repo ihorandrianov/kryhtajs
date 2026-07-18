@@ -86,3 +86,39 @@ fn gc_rebaselines_the_heap_estimate_to_the_exact_live_total() {
     assert!(exact > 0);
     assert!(est >= exact);
 }
+
+#[test]
+fn kept_array_costs_exactly_its_cost_model_value_across_gc() {
+    // Two identical runtimes; one keeps an extra 3-element array alive in
+    // a global. After a forced GC in both, the exact live totals must
+    // differ by exactly OBJECT_BASE + 3 * PER_ENTRY: the cost model is
+    // pinned by arithmetic, not by an inequality.
+    let live_after = |src: &str| {
+        let mut rt = Runtime::new();
+        rt.eval(src).unwrap();
+        rt.eval("perform Gc!();").unwrap();
+        rt.interpreter.heap.live_at_gc
+    };
+    let base = live_after("var x = 0;");
+    let with_arr = live_after("var x = 0; var keep = [1, 2, 3];");
+    // The extra source also interns the identifier "keep", which is pinned
+    // (permanent) by the time GC runs: `pin_all` locks in every string
+    // interned during parsing before the first run starts, and pinned
+    // strings are charged unconditionally in `pinned_bytes`, independent of
+    // whether the GC mark phase reaches them (globals-map values are traced,
+    // but their *keys*, already pinned, are not re-charged in `live_cost`).
+    // So the measured delta is the array's cost model charge plus the
+    // pinned-string charge for "keep":
+    //   OBJECT_BASE + 3 * PER_ENTRY   (the array object + its 3 elements)
+    // + STRING_BASE + 4               (the pinned identifier "keep", len 4)
+    let expected = kryhta::heap::OBJECT_BASE
+        + 3 * kryhta::heap::PER_ENTRY
+        + kryhta::heap::STRING_BASE
+        + 4;
+    assert_eq!(
+        with_arr - base,
+        expected,
+        "kept 3-element array + pinned \"keep\" identifier must cost exactly \
+         OBJECT_BASE + 3*PER_ENTRY + STRING_BASE + 4"
+    );
+}

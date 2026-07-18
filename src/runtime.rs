@@ -344,7 +344,7 @@ impl Runtime {
                 "run out of fuel after {spent} steps; use run_hosted/eval_hosted and add_fuel to resume"
             ))),
             RunOutcome::OutOfMemory { live, limit } => Err(JSError::Message(format!(
-                "run out of memory: {live} live bytes exceeds limit {limit}; use run_hosted/eval_hosted and raise_memory_limit to resume"
+                "run out of memory: {live} live logical bytes exceeds limit {limit}; use run_hosted/eval_hosted and raise_memory_limit to resume"
             ))),
         }
     }
