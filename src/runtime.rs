@@ -65,6 +65,9 @@ pub enum Outcome {
     /// Slice allowance exhausted mid-fiber; interpreter state is intact
     /// and the fiber can be re-entered.
     Preempted,
+    /// The heap estimate crossed the limit; state is intact, parked
+    /// between steps. The scheduler forces a GC and decides.
+    MemoryPressure,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +173,57 @@ impl Runtime {
             ));
         }
         self.meters.set_root_budget(budget);
+        Ok(())
+    }
+
+    /// Set the memory limit in logical bytes (None = unlimited). Same
+    /// freeze rules as set_fuel: fresh runtimes only, and frozen while a
+    /// log is recording or replaying (the header is the source of truth).
+    pub fn set_memory_limit(&mut self, limit: Option<u64>) -> Result<()> {
+        if matches!(self.log, LogMode::Recording(_) | LogMode::Replaying) {
+            return Err(JSError::Message(
+                "set_memory_limit: memory config is frozen while a log is recording or replaying"
+                    .to_string(),
+            ));
+        }
+        if self.next_fiber_id != 0 || !self.fibers.is_empty() {
+            return Err(JSError::Message(
+                "set_memory_limit: requires a fresh runtime (the limit is part of the run's identity)"
+                    .to_string(),
+            ));
+        }
+        self.interpreter.heap.limit = limit;
+        Ok(())
+    }
+
+    /// Raise the limit after an OutOfMemory pause. Only valid in that
+    /// state (derivable from meter state alone, so it survives
+    /// snapshot/restore), and only upward — memory cannot be silently
+    /// re-budgeted mid-run. (Recording appends a MemoryRaise event —
+    /// added in the replay task.)
+    pub fn raise_memory_limit(&mut self, new_limit: u64) -> Result<()> {
+        if matches!(self.log, LogMode::Replaying) {
+            return Err(JSError::Message(
+                "raise_memory_limit: runtime is replaying; raises come from the log".to_string(),
+            ));
+        }
+        let Some(current) = self.interpreter.heap.limit else {
+            return Err(JSError::Message(
+                "raise_memory_limit: no memory limit is set".to_string(),
+            ));
+        };
+        let counters = self.interpreter.heap_counters();
+        if self.interpreter.heap.estimate(&counters) <= current {
+            return Err(JSError::Message(
+                "raise_memory_limit: runtime is not out of memory".to_string(),
+            ));
+        }
+        if new_limit <= current {
+            return Err(JSError::Message(format!(
+                "raise_memory_limit: new limit {new_limit} must exceed the current limit {current}"
+            )));
+        }
+        self.interpreter.heap.limit = Some(new_limit);
         Ok(())
     }
 
@@ -279,6 +333,9 @@ impl Runtime {
             ))),
             RunOutcome::OutOfFuel { spent } => Err(JSError::Message(format!(
                 "run out of fuel after {spent} steps; use run_hosted/eval_hosted and add_fuel to resume"
+            ))),
+            RunOutcome::OutOfMemory { live, limit } => Err(JSError::Message(format!(
+                "run out of memory: {live} live bytes exceeds limit {limit}; use run_hosted/eval_hosted and raise_memory_limit to resume"
             ))),
         }
     }
@@ -598,6 +655,23 @@ impl Runtime {
                     if self.gc.should_collect(&self.interpreter) {
                         self.gc
                             .collect(&mut self.interpreter, &self.fibers, &self.effects);
+                    }
+                }
+                Ok(Outcome::MemoryPressure) => {
+                    // Park at the FRONT: if the forced GC frees enough, or
+                    // the host raises the limit, execution resumes exactly
+                    // where the pressure hit.
+                    self.save_current_fiber_state();
+                    let id = self.current.take().expect("memory pressure without current");
+                    self.ready_queue.push_front(id);
+                    self.gc
+                        .collect(&mut self.interpreter, &self.fibers, &self.effects);
+                    let counters = self.interpreter.heap_counters();
+                    let live = self.interpreter.heap.estimate(&counters);
+                    if let Some(limit) = self.interpreter.heap.limit {
+                        if live > limit {
+                            return Ok(RunOutcome::OutOfMemory { live, limit });
+                        }
                     }
                 }
                 Err(err) => {

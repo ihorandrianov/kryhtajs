@@ -162,6 +162,10 @@ fn report_outcome(outcome: RunOutcome, runtime: &Runtime) {
             eprintln!("out of fuel after {spent} steps");
             std::process::exit(1);
         }
+        RunOutcome::OutOfMemory { live, limit } => {
+            eprintln!("out of memory: {live} live logical bytes exceeds limit {limit}");
+            std::process::exit(1);
+        }
     }
 }
 

@@ -164,6 +164,9 @@ impl CEKH {
                     if self.steps_spent >= allowance {
                         return Ok(Outcome::Preempted);
                     }
+                    if self.heap.limit.is_some() && self.heap.over_limit(&self.heap_counters()) {
+                        return Ok(Outcome::MemoryPressure);
+                    }
                     self.step(ast)?;
                     self.steps_spent += 1;
                 }

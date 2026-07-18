@@ -28,6 +28,10 @@ pub enum RunOutcome {
     /// The root fuel budget ran dry. The run is paused, snapshottable,
     /// and resumable: `add_fuel` then `run_hosted_continue`.
     OutOfFuel { spent: u64 },
+    /// The live heap exceeded the memory limit even after a forced GC.
+    /// The run is parked between steps: raise_memory_limit + continue,
+    /// snapshot to disk, or drop the runtime.
+    OutOfMemory { live: u64, limit: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
