@@ -9,7 +9,7 @@ use crate::runtime::{FiberId, FiberStatus};
 use crate::snapshot::{read_host_value, write_host_value, ByteReader, ByteWriter};
 
 pub(crate) const LOG_MAGIC: &[u8; 4] = b"KRLG";
-pub(crate) const LOG_VERSION: u8 = 2;
+pub(crate) const LOG_VERSION: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LogHeader {
@@ -20,6 +20,9 @@ pub(crate) struct LogHeader {
     /// Slice quantum the recorded run used. Part of the run's identity, so
     /// replay reconstructs the same scheduling boundaries.
     pub quantum: u64,
+    /// Memory limit the recorded run started with; part of the run's
+    /// identity — it changes where the run pauses.
+    pub memory: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +45,10 @@ pub(crate) enum LogEvent {
     /// Recording it lets replay reproduce the resume without re-consulting
     /// the host for how much fuel it granted.
     Refuel { amount: u64 },
+    /// One `raise_memory_limit`: the limit was raised after an OutOfMemory
+    /// pause. Recording it lets replay reproduce the resume without
+    /// re-consulting the host.
+    MemoryRaise { new_limit: u64 },
 }
 
 #[derive(Debug)]
@@ -74,6 +81,13 @@ pub(crate) fn encode_header(h: &LogHeader) -> Vec<u8> {
         None => w.bool_(false),
     }
     w.u64(h.quantum);
+    match h.memory {
+        Some(v) => {
+            w.bool_(true);
+            w.u64(v);
+        }
+        None => w.bool_(false),
+    }
     w.finish()
 }
 
@@ -110,6 +124,10 @@ pub(crate) fn encode_event(e: &LogEvent, steps: u64) -> Vec<u8> {
         LogEvent::Refuel { amount } => {
             w.u8(4);
             w.u64(*amount);
+        }
+        LogEvent::MemoryRaise { new_limit } => {
+            w.u8(5);
+            w.u64(*new_limit);
         }
     }
     let payload = w.finish();
@@ -149,6 +167,9 @@ fn decode_event(payload: &[u8]) -> Result<(u64, LogEvent)> {
             LogEvent::Done { result }
         }
         4 => LogEvent::Refuel { amount: r.u64()? },
+        5 => LogEvent::MemoryRaise {
+            new_limit: r.u64()?,
+        },
         tag => {
             return Err(JSError::Message(format!(
                 "replay log: bad event tag {tag}"
@@ -193,11 +214,13 @@ pub(crate) fn parse_log(bytes: &[u8]) -> Result<ParsedLog> {
             "replay log: quantum must be at least 1".to_string(),
         ));
     }
+    let memory = if r.bool_()? { Some(r.u64()?) } else { None };
     let header = LogHeader {
         source,
         grants,
         fuel,
         quantum,
+        memory,
     };
 
     // Events are length-prefixed so a crash mid-append (torn tail) is
@@ -363,6 +386,7 @@ impl Runtime {
         // the freeze guards reject these once the log mode flips to Replaying.
         rt.set_fuel(header.fuel)?;
         rt.set_quantum(header.quantum)?;
+        rt.set_memory_limit(header.memory)?;
         rt.log = LogMode::Replaying;
 
         // Mirror eval_hosted's parse-then-run, minus its mode guards.
@@ -380,7 +404,7 @@ impl Runtime {
         let mut outcome = initial?;
 
         let mut unflushed_answers = false;
-        let mut unflushed_refuel = false;
+        let mut unflushed_resume = false;
         let mut saw_done = false;
         for (i, (stamp, event)) in events.iter().enumerate() {
             if rt.steps_total != *stamp {
@@ -406,7 +430,7 @@ impl Runtime {
                 LogEvent::Continue => {
                     outcome = rt.continue_scheduler()?;
                     unflushed_answers = false;
-                    unflushed_refuel = false;
+                    unflushed_resume = false;
                 }
                 LogEvent::Done { result } => {
                     let RunOutcome::Done(v) = &outcome else {
@@ -430,7 +454,13 @@ impl Runtime {
                     // Apply directly: the public add_fuel rejects Replaying
                     // mode (refuels come from the log, not the host).
                     rt.meters.add(crate::fuel::Meters::ROOT, *amount);
-                    unflushed_refuel = true;
+                    unflushed_resume = true;
+                }
+                LogEvent::MemoryRaise { new_limit } => {
+                    // Apply directly: the public raise_memory_limit rejects
+                    // Replaying mode (raises come from the log).
+                    rt.interpreter.heap.limit = Some(*new_limit);
+                    unflushed_resume = true;
                 }
             }
         }
@@ -440,12 +470,13 @@ impl Runtime {
         writer.done_written = saw_done;
         rt.log = LogMode::Recording(writer);
 
-        if unflushed_answers || unflushed_refuel {
+        if unflushed_answers || unflushed_resume {
             // The original host died between recording its intent to resume
-            // (a host answer, or an add_fuel Refuel that topped up the root
-            // meter) and the Continue that would consume it. The recorded
-            // Refuel IS the host's intent to resume, exactly like an answer;
-            // perform the continue it would have (recording it, live).
+            // (a host answer, an add_fuel Refuel, or a raise_memory_limit
+            // MemoryRaise that unblocked the run) and the Continue that
+            // would consume it. The recorded event IS the host's intent to
+            // resume, exactly like an answer; perform the continue it would
+            // have (recording it, live).
             outcome = rt.run_hosted_continue()?;
         } else {
             // Re-seal completion if the crash ate the Done record.
@@ -519,6 +550,7 @@ mod tests {
             grants: vec!["Ask".to_string()],
             fuel: None,
             quantum: crate::fuel::DEFAULT_QUANTUM,
+            memory: None,
         };
         let mut bytes = encode_header(&header);
         for e in events {
@@ -789,6 +821,7 @@ mod tests {
                 LogEvent::Continue => 2,
                 LogEvent::Done { .. } => 3,
                 LogEvent::Refuel { .. } => 4,
+                LogEvent::MemoryRaise { .. } => 5,
             })
             .collect();
         assert_eq!(kinds, vec![1, 2, 1, 2, 3]);
@@ -942,6 +975,7 @@ mod tests {
             grants: vec!["Ask".to_string()],
             fuel: None,
             quantum: crate::fuel::DEFAULT_QUANTUM,
+            memory: None,
         };
         let mut bytes = encode_header(&header);
         bytes.extend_from_slice(&encode_event(&event, ask_q_block_stamp()));
@@ -1183,6 +1217,7 @@ mod tests {
             grants: vec![],
             fuel: Some(9000),
             quantum: 512,
+            memory: Some(64 * 1024 * 1024),
         };
         let bytes = encode_header(&h);
         let parsed = parse_log(&bytes).unwrap();
@@ -1196,6 +1231,7 @@ mod tests {
             grants: vec![],
             fuel: None,
             quantum: crate::fuel::DEFAULT_QUANTUM,
+            memory: None,
         });
         bytes.extend_from_slice(&encode_event(&LogEvent::Continue, 777));
         bytes.extend_from_slice(&encode_event(&LogEvent::Refuel { amount: 5 }, 900));
@@ -1281,6 +1317,45 @@ mod tests {
         rt.eval_hosted("while (true) { let x = 1; }").unwrap();
         assert!(rt.set_fuel(None).is_err());
         assert!(rt.set_quantum(5).is_err());
+    }
+
+    #[test]
+    fn memory_raise_records_and_replays_bit_exact() {
+        let path = temp_path("memraise.klog");
+        let final_v = {
+            let mut rt = Runtime::new();
+            rt.set_memory_limit(Some(1024 * 1024)).unwrap();
+            rt.record_to(&path).unwrap();
+            let outcome = rt
+                .eval_hosted(
+                    "let a = []; let i = 0;\n\
+                     while (i < 100000) { a[i] = i; i = i + 1; }\n\
+                     i;",
+                )
+                .unwrap();
+            assert!(matches!(outcome, RunOutcome::OutOfMemory { .. }));
+            rt.raise_memory_limit(64 * 1024 * 1024).unwrap();
+            let RunOutcome::Done(v) = rt.run_hosted_continue().unwrap() else {
+                panic!("expected Done after raise");
+            };
+            v
+        };
+        let (rt2, outcome) = Runtime::resume_from_log(&path).unwrap();
+        let RunOutcome::Done(v2) = outcome else {
+            panic!("replay must reach Done, got {outcome:?}");
+        };
+        assert_eq!(final_v, v2);
+        assert_eq!(rt2.interpreter.heap.limit, Some(64 * 1024 * 1024));
+    }
+
+    #[test]
+    fn set_memory_limit_is_frozen_while_recording() {
+        let path = temp_path("memfrozen.klog");
+        let mut rt = Runtime::new();
+        rt.record_to(&path).unwrap();
+        let _ = rt.eval_hosted("1;").unwrap();
+        let err = rt.set_memory_limit(Some(1)).unwrap_err();
+        assert!(err.to_string().contains("frozen"), "{err}");
     }
 
     #[test]

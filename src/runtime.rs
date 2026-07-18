@@ -223,6 +223,15 @@ impl Runtime {
                 "raise_memory_limit: new limit {new_limit} must exceed the current limit {current}"
             )));
         }
+        // Write-ahead like add_fuel: the MemoryRaise record hits disk
+        // before the limit changes, so the log never lags the runtime.
+        if matches!(self.log, LogMode::Recording(_)) {
+            let steps = self.steps_total;
+            let event = LogEvent::MemoryRaise { new_limit };
+            if let LogMode::Recording(w) = &mut self.log {
+                w.append(&event, steps)?;
+            }
+        }
         self.interpreter.heap.limit = Some(new_limit);
         Ok(())
     }
@@ -466,6 +475,7 @@ impl Runtime {
                 grants: self.granted_names(),
                 fuel: self.meters.remaining(Meters::ROOT),
                 quantum: self.quantum,
+                memory: self.interpreter.heap.limit,
             };
             self.log = LogMode::Recording(LogWriter::create(&path, &header)?);
         }
