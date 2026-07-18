@@ -171,6 +171,77 @@ impl StringPool {
     pub fn bytes_interned(&self) -> u64 {
         self.bytes_interned
     }
+
+    /// Rebuild a pool from serialized parts, validating every crafted-input
+    /// hazard: slot 0 must be the present empty string; free-list entries
+    /// must be in-bounds, refer to absent slots, and cover each absent slot
+    /// exactly once (order is preserved — reuse is LIFO); pinned_len must
+    /// be within bounds; present strings must be unique (the intern map
+    /// cannot hold two ids for one string).
+    pub fn from_parts(
+        slots: Vec<Option<String>>,
+        free_list: Vec<u32>,
+        pinned_len: u32,
+    ) -> crate::error::Result<StringPool> {
+        use crate::error::JSError;
+        let err = |m: &str| JSError::Message(format!("snapshot: string pool: {m}"));
+        if slots.first().map(|s| s.as_deref()) != Some(Some("")) {
+            return Err(err("slot 0 must be the empty string"));
+        }
+        if pinned_len as usize > slots.len() {
+            return Err(err("pinned_len out of range"));
+        }
+        let mut seen = vec![false; slots.len()];
+        for &i in &free_list {
+            let i = i as usize;
+            if i >= slots.len() {
+                return Err(err("free-list index out of range"));
+            }
+            if slots[i].is_some() {
+                return Err(err("free-list entry points at a present slot"));
+            }
+            if seen[i] {
+                return Err(err("duplicate free-list entry"));
+            }
+            seen[i] = true;
+        }
+        if slots.iter().filter(|s| s.is_none()).count() != free_list.len() {
+            return Err(err("absent slot missing from the free list"));
+        }
+
+        let mut pool = StringPool {
+            strings: Vec::with_capacity(slots.len()),
+            intern_map: HashMap::with_capacity(slots.len()),
+            marks: vec![false; slots.len()],
+            free_list,
+            free: Vec::with_capacity(slots.len()),
+            pinned_len,
+            pinned_bytes: 0,
+            bytes_interned: 0,
+        };
+        for (i, slot) in slots.into_iter().enumerate() {
+            match slot {
+                Some(s) => {
+                    let id = StrId(i as u32);
+                    if pool.intern_map.insert(s.clone(), id).is_some() {
+                        return Err(err("duplicate string across slots"));
+                    }
+                    pool.bytes_interned += crate::heap::STRING_BASE + s.len() as u64;
+                    pool.strings.push(s);
+                    pool.free.push(false);
+                }
+                None => {
+                    pool.strings.push(String::new());
+                    pool.free.push(true);
+                }
+            }
+        }
+        pool.pinned_bytes = (0..pool.pinned_len as usize)
+            .filter(|&i| !pool.free[i])
+            .map(|i| crate::heap::STRING_BASE + pool.strings[i].len() as u64)
+            .sum();
+        Ok(pool)
+    }
 }
 
 impl Default for StringPool {
@@ -290,6 +361,33 @@ mod pool_tests {
             p.pinned_bytes(),
             before + 16 + 3,
             "permanent reuse must join the pinned baseline immediately"
+        );
+    }
+
+    #[test]
+    fn from_parts_rejects_crafted_input() {
+        let ok_slots = || vec![Some(String::new()), None, Some("a".to_string())];
+        // Baseline sanity: this shape is valid.
+        assert!(StringPool::from_parts(ok_slots(), vec![1], 1).is_ok());
+        // Free list points at a present slot.
+        assert!(StringPool::from_parts(ok_slots(), vec![2], 1).is_err());
+        // Free list out of range.
+        assert!(StringPool::from_parts(ok_slots(), vec![9], 1).is_err());
+        // Duplicate free-list entry / absent slot not covered.
+        assert!(StringPool::from_parts(ok_slots(), vec![1, 1], 1).is_err());
+        assert!(StringPool::from_parts(ok_slots(), vec![], 1).is_err());
+        // pinned_len out of range.
+        assert!(StringPool::from_parts(ok_slots(), vec![1], 9).is_err());
+        // Slot 0 must be the present empty string.
+        assert!(StringPool::from_parts(vec![None], vec![0], 0).is_err());
+        // Duplicate string content.
+        assert!(
+            StringPool::from_parts(
+                vec![Some(String::new()), Some("a".into()), Some("a".into())],
+                vec![],
+                1
+            )
+            .is_err()
         );
     }
 }

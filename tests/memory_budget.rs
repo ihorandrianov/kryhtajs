@@ -188,3 +188,64 @@ fn moderate_resize_near_the_limit_pauses_instead_of_erroring() {
         "expected a pause, got {outcome:?}"
     );
 }
+
+#[test]
+fn oom_paused_run_survives_a_snapshot_round_trip() {
+    let mut rt = Runtime::new();
+    rt.set_memory_limit(Some(MB)).unwrap();
+    let outcome = rt
+        .eval_hosted(
+            "let a = []; let i = 0;\n\
+             while (i < 100000) { a[i] = i; i = i + 1; }\n\
+             i;",
+        )
+        .unwrap();
+    assert!(matches!(outcome, RunOutcome::OutOfMemory { .. }));
+
+    let ready = rt.ready_queue.clone();
+    let bytes = kryhta::snapshot::write_runtime(&rt, &ready);
+    let mut rt2 = Runtime::from_snapshot(&bytes).unwrap();
+
+    // The restored runtime is still out of memory: raise, then resume.
+    rt2.raise_memory_limit(64 * MB).unwrap();
+    let outcome = rt2.run_resumed().unwrap();
+    let RunOutcome::Done(v) = outcome else {
+        panic!("expected Done, got {outcome:?}");
+    };
+    assert_eq!(v, kryhta::value::JSValue::Int(100000));
+}
+
+#[test]
+fn swept_string_pool_survives_a_snapshot_round_trip() {
+    let mut rt = Runtime::new();
+    rt.grant("Ask").unwrap();
+    // Churn strings so the pool has holes, then pend on a host call so
+    // there is a mid-run point to snapshot.
+    let outcome = rt
+        .eval_hosted(
+            "let i = 0;\n\
+             while (i < 20000) { let s = \"x\" + i; i = i + 1; }\n\
+             let keep = \"kept-\" + 42;\n\
+             perform Ask!(keep);",
+        )
+        .unwrap();
+    let RunOutcome::Pending(calls) = outcome else {
+        panic!("expected Pending, got {outcome:?}");
+    };
+
+    let ready = rt.ready_queue.clone();
+    let bytes = kryhta::snapshot::write_runtime(&rt, &ready);
+    let mut rt2 = Runtime::from_snapshot(&bytes).unwrap();
+
+    rt2.resume_with(calls[0].id, kryhta::host::HostValue::Int(1))
+        .unwrap();
+    let RunOutcome::Done(_) = rt2.run_hosted_continue().unwrap() else {
+        panic!("restored run must complete");
+    };
+    // The hole structure must round-trip, not just the live strings.
+    assert_eq!(
+        rt.interpreter.strings.len(),
+        rt2.interpreter.strings.len(),
+        "pool length (including holes) must survive the round trip"
+    );
+}

@@ -639,21 +639,39 @@ fn read_fiber(r: &mut ByteReader) -> Result<Fiber> {
 fn write_strings(w: &mut ByteWriter, pool: &StringPool) {
     w.u32(pool.len() as u32);
     for i in 0..pool.len() {
-        let s = pool
-            .get(StrId(i as u32))
-            .expect("snapshot: string pool index in range");
-        w.str_(s);
+        let id = StrId(i as u32);
+        if pool.is_free(id) {
+            w.bool_(false);
+        } else {
+            w.bool_(true);
+            w.str_(pool.get(id).expect("snapshot: non-free slot has a string"));
+        }
     }
+    let fl = pool.free_list();
+    w.u32(fl.len() as u32);
+    for &i in fl {
+        w.u32(i);
+    }
+    w.u32(pool.pinned_len());
 }
 
 fn read_strings(r: &mut ByteReader) -> Result<StringPool> {
     let n = r.u32()? as usize;
-    let mut pool = StringPool::new();
+    let mut slots: Vec<Option<String>> = Vec::with_capacity(n.min(1 << 16));
     for _ in 0..n {
-        let s = r.str_()?;
-        pool.intern(&s);
+        if r.bool_()? {
+            slots.push(Some(r.str_()?));
+        } else {
+            slots.push(None);
+        }
     }
-    Ok(pool)
+    let fn_ = r.u32()? as usize;
+    let mut free_list = Vec::with_capacity(fn_.min(1 << 16));
+    for _ in 0..fn_ {
+        free_list.push(r.u32()?);
+    }
+    let pinned_len = r.u32()?;
+    StringPool::from_parts(slots, free_list, pinned_len)
 }
 
 fn write_binary_op(w: &mut ByteWriter, op: BinaryOp) {
@@ -1982,7 +2000,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 }
 
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();
@@ -2117,6 +2135,14 @@ pub fn write_runtime(rt: &Runtime, ready_override: &VecDeque<FiberId>) -> Vec<u8
     }
     w.u64(rt.steps_total);
     w.u64(rt.quantum);
+
+    match rt.interpreter.heap.limit {
+        Some(v) => {
+            w.bool_(true);
+            w.u64(v);
+        }
+        None => w.bool_(false),
+    }
 
     w.finish()
 }
@@ -2255,6 +2281,10 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
             "snapshot: quantum must be at least 1".to_string(),
         ));
     }
+    let memory_limit = if r.bool_()? { Some(r.u64()?) } else { None };
+
+    let mut heap = crate::heap::HeapMeter::new();
+    heap.limit = memory_limit;
 
     let interpreter = CEKH {
         control,
@@ -2268,21 +2298,18 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         globals,
         // Transient per-slice state; not part of the snapshot.
         steps_spent: 0,
-        heap: crate::heap::HeapMeter::new(),
+        heap,
         array_growth_bytes: 0,
     };
 
-    let mut gc = GC::new();
-    gc.reprime_baseline(&interpreter);
-
-    Ok(Runtime {
+    let mut rt = Runtime {
         interpreter,
         fibers,
         ready_queue,
         current: None,
         next_fiber_id,
         join_waiters,
-        gc,
+        gc: GC::new(),
         ast,
         effects,
         // A restored runtime never inherits log mode — LogMode is runtime-local.
@@ -2290,7 +2317,22 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         meters: Meters::from_slots(meter_slots),
         quantum,
         steps_total,
-    })
+    };
+    // Derived accounting (live_at_gc, counter snapshots) is not serialized:
+    // one collection establishes the exact baseline and re-primes the GC
+    // threshold. Sweeping garbage the snapshot carried is semantically
+    // invisible — no program-observable state depends on mark/free-list
+    // internals.
+    let Runtime {
+        gc,
+        interpreter,
+        fibers,
+        effects,
+        ..
+    } = &mut rt;
+    gc.collect(interpreter, fibers, effects);
+
+    Ok(rt)
 }
 
 /// Write to a temp file and rename so a process kill mid-write can't
@@ -3350,17 +3392,18 @@ mod tests {
 
     #[test]
     fn crafted_empty_meter_section_is_rejected() {
-        // A fresh runtime's snapshot ends with a fixed 22-byte tail:
+        // A fresh runtime's snapshot ends with a fixed 23-byte tail:
         // meters (u32 count = 1, one {None, None} meter = 2 bool bytes),
-        // then u64 steps_total and u64 quantum. Splice the meter section
-        // down to a bare zero count to hit the emptiness guard.
+        // then u64 steps_total, u64 quantum, and the memory-limit presence
+        // bool (false — no limit set). Splice the meter section down to a
+        // bare zero count to hit the emptiness guard.
         let rt = Runtime::new();
         let bytes = write_runtime(&rt, &rt.ready_queue.clone());
         let n = bytes.len();
         let mut forged = Vec::with_capacity(n - 2);
-        forged.extend_from_slice(&bytes[..n - 22]);
+        forged.extend_from_slice(&bytes[..n - 23]);
         forged.extend_from_slice(&0u32.to_le_bytes());
-        forged.extend_from_slice(&bytes[n - 16..]);
+        forged.extend_from_slice(&bytes[n - 17..]);
         let Err(err) = read_runtime(&forged) else {
             panic!("empty meter section must be rejected");
         };
