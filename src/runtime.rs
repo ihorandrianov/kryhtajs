@@ -294,6 +294,10 @@ impl Runtime {
     }
 
     pub(crate) fn run_hosted_fresh(&mut self, ast: &AstArena) -> Result<RunOutcome> {
+        // Parse has committed by the time any run starts: everything
+        // interned so far (builtins, effect names, AST identifiers and
+        // literals) is permanent. The AST is not traced by GC.
+        self.interpreter.strings.pin_all();
         self.interpreter.fresh_exec_setup(ast)?;
 
         // Each run is a fresh top-level execution: fibers from a previous

@@ -69,6 +69,7 @@ impl GC {
         effects: &HashMap<StrId, EffectKind>,
     ) {
         self.work_list.clear();
+        interpreter.strings.clear_marks();
 
         // Grant names must survive collection even when no fiber currently
         // references them (e.g. a grant with no pending perform).
@@ -95,7 +96,8 @@ impl GC {
 
         // `var` declarations and assignments to undeclared names live only
         // in the globals map — it is a root set of its own.
-        for value in interpreter.globals.values() {
+        for (key, value) in interpreter.globals.iter() {
+            self.work_list.push(WorkItem::Value(JSValue::String(*key)));
             self.work_list.push(WorkItem::Value(*value));
         }
 
@@ -154,7 +156,7 @@ impl GC {
         interpreter.envs.sweep();
         interpreter.conts.sweep();
         interpreter.handlers.sweep();
-        // Strings are interned forever for now
+        interpreter.strings.sweep();
     }
 
     fn trace_value(&mut self, value: JSValue, interpreter: &mut CEKH) {
@@ -191,7 +193,8 @@ impl GC {
             self.work_list.push(WorkItem::Env(parent));
         }
 
-        for (_, value) in env.iter_bindings() {
+        for (name, value) in env.iter_bindings() {
+            self.work_list.push(WorkItem::Value(JSValue::String(name)));
             self.work_list.push(WorkItem::Value(value));
         }
     }
@@ -327,7 +330,8 @@ impl GC {
             }
 
             Kont::ObjectK { done, env, k, .. } => {
-                for (_, v) in done {
+                for (key, v) in done {
+                    self.work_list.push(WorkItem::Value(JSValue::String(key)));
                     self.work_list.push(WorkItem::Value(v));
                 }
                 self.work_list.push(WorkItem::Env(env));
@@ -390,6 +394,7 @@ impl GC {
 
         // Collect values to trace (to avoid borrow issues)
         let prop_values: Vec<JSValue> = obj.properties.values().map(|p| p.value).collect();
+        let prop_keys: Vec<StrId> = obj.properties.keys().copied().collect();
         let prototype = obj.prototype;
 
         use crate::object::ObjectKind;
@@ -415,6 +420,9 @@ impl GC {
         // Now push to worklist (no more borrow on interpreter)
         for v in prop_values {
             self.work_list.push(WorkItem::Value(v));
+        }
+        for k in prop_keys {
+            self.work_list.push(WorkItem::Value(JSValue::String(k)));
         }
         if let Some(proto) = prototype {
             self.work_list.push(WorkItem::Value(JSValue::Object(proto)));
