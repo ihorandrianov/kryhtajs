@@ -6,6 +6,19 @@ use kryhta::{JSError, JSValue, Result, RunOutcome, Runtime};
 
 use std::io::{self, BufRead, Write};
 
+fn parse_size(s: &str) -> Option<u64> {
+    let (digits, mult) = match s.as_bytes().last()? {
+        b'K' | b'k' => (&s[..s.len() - 1], 1024u64),
+        b'M' | b'm' => (&s[..s.len() - 1], 1024 * 1024),
+        b'G' | b'g' => (&s[..s.len() - 1], 1024 * 1024 * 1024),
+        _ => (s, 1),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u64>().ok()?.checked_mul(mult)
+}
+
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -29,12 +42,41 @@ fn main() -> Result<()> {
         }
     }
 
+    let mut memory: Option<u64> = None;
+    if let Some(pos) = args.iter().position(|a| a == "--memory") {
+        if pos + 1 >= args.len() {
+            eprintln!("Error: --memory requires a size (logical bytes; K/M/G suffixes)");
+            std::process::exit(1);
+        }
+        match parse_size(&args[pos + 1]) {
+            Some(n) => memory = Some(n),
+            None => {
+                eprintln!(
+                    "Error: --memory expects an integer with an optional K/M/G suffix, got '{}'",
+                    args[pos + 1]
+                );
+                std::process::exit(1);
+            }
+        }
+        args.drain(pos..pos + 2);
+        if args.iter().any(|a| a == "--memory") {
+            eprintln!("Error: --memory given more than once");
+            std::process::exit(1);
+        }
+    }
+
     match args.first().map(String::as_str) {
         Some("--resume") => match args.get(1) {
             Some(path) => {
                 if fuel.is_some() {
                     eprintln!(
                         "Error: --fuel cannot be combined with --resume; a resumed runtime is not fresh"
+                    );
+                    std::process::exit(1);
+                }
+                if memory.is_some() {
+                    eprintln!(
+                        "Error: --memory cannot be combined with --resume; a resumed runtime is not fresh"
                     );
                     std::process::exit(1);
                 }
@@ -46,7 +88,7 @@ fn main() -> Result<()> {
             }
         },
         Some("--record") => match (args.get(1), args.get(2)) {
-            (Some(log), Some(script)) => record(log, script, fuel),
+            (Some(log), Some(script)) => record(log, script, fuel, memory),
             _ => {
                 eprintln!("Error: Usage: kryhta --record <file.klog> <script.js>");
                 std::process::exit(1);
@@ -60,6 +102,12 @@ fn main() -> Result<()> {
                     );
                     std::process::exit(1);
                 }
+                if memory.is_some() {
+                    eprintln!(
+                        "Error: --memory cannot be combined with --replay; memory config comes from the log header"
+                    );
+                    std::process::exit(1);
+                }
                 replay_log(path)
             }
             None => {
@@ -70,11 +118,15 @@ fn main() -> Result<()> {
         Some(path) => {
             let source = std::fs::read_to_string(path)
                 .map_err(|_| JSError::InternalError("Failed to read file"))?;
-            run(&source, fuel)
+            run(&source, fuel, memory)
         }
         None => {
             if fuel.is_some() {
                 eprintln!("Error: --fuel is not supported in the REPL; provide a script");
+                std::process::exit(1);
+            }
+            if memory.is_some() {
+                eprintln!("Error: --memory is not supported in the REPL; provide a script");
                 std::process::exit(1);
             }
             repl()
@@ -110,12 +162,18 @@ fn resume(path: &str) -> Result<()> {
     }
 }
 
-fn record(log_path: &str, script_path: &str, fuel: Option<u64>) -> Result<()> {
+fn record(log_path: &str, script_path: &str, fuel: Option<u64>, memory: Option<u64>) -> Result<()> {
     let source = std::fs::read_to_string(script_path)
         .map_err(|_| JSError::InternalError("Failed to read file"))?;
     let mut runtime = Runtime::new();
     if let Some(n) = fuel {
         if let Err(e) = runtime.set_fuel(Some(n)) {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    }
+    if let Some(n) = memory {
+        if let Err(e) = runtime.set_memory_limit(Some(n)) {
             eprintln!("Error: {}", e);
             std::process::exit(1);
         }
@@ -214,10 +272,16 @@ fn eval_line(runtime: &mut Runtime, source: &str) -> Result<JSValue> {
     runtime.eval(source)
 }
 
-fn run(source: &str, fuel: Option<u64>) -> Result<()> {
+fn run(source: &str, fuel: Option<u64>, memory: Option<u64>) -> Result<()> {
     let mut runtime = Runtime::new();
     if let Some(n) = fuel {
         if let Err(e) = runtime.set_fuel(Some(n)) {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    }
+    if let Some(n) = memory {
+        if let Err(e) = runtime.set_memory_limit(Some(n)) {
             eprintln!("Error: {}", e);
             std::process::exit(1);
         }
@@ -279,6 +343,29 @@ fn print_value(val: &JSValue, runtime: &Runtime) {
         }
         JSValue::Function(_) | JSValue::Continuation(_, _) => println!("[Function]"),
         JSValue::Handler(_) => println!("[Handler]"),
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::parse_size;
+
+    #[test]
+    fn parse_size_accepts_plain_and_suffixed() {
+        assert_eq!(parse_size("1024"), Some(1024));
+        assert_eq!(parse_size("64K"), Some(64 * 1024));
+        assert_eq!(parse_size("64k"), Some(64 * 1024));
+        assert_eq!(parse_size("2M"), Some(2 * 1024 * 1024));
+        assert_eq!(parse_size("1G"), Some(1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn parse_size_rejects_junk() {
+        assert_eq!(parse_size(""), None);
+        assert_eq!(parse_size("K"), None);
+        assert_eq!(parse_size("12Q"), None);
+        assert_eq!(parse_size("-5"), None);
+        assert_eq!(parse_size("1.5M"), None);
     }
 }
 

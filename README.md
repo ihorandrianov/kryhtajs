@@ -203,6 +203,33 @@ not reset: a second `eval` on the same runtime runs on whatever the root
 meter has left, and fuel carved for a child that is never joined is
 forfeited rather than returned.
 
+## Memory
+
+A runtime can also be given a budget in logical bytes — heap-estimated cost,
+not RSS — so a leaking or genuinely huge-allocating script pauses instead of
+growing forever.
+
+```bash
+kryhta --memory 64M script.js   # exits 1: "out of memory: N live logical bytes exceeds limit 67108864"
+```
+
+`rt.set_memory_limit(Some(n))` works on a fresh runtime only, same freeze
+rules as fuel, and is frozen into recorded logs so replay reproduces the
+same budget without being told again (`--replay` rejects `--memory` since
+it comes from the log header, same as `--fuel`). When the estimate crosses
+the limit the runtime forces a GC first — since a sweep may free enough to
+continue — and only pauses with `RunOutcome::OutOfMemory { live, limit }` if
+the exact post-GC count still exceeds it. Embedders resume a paused run with
+`rt.raise_memory_limit(new_limit)` (upward only — memory can't be silently
+re-budgeted mid-run). The limit is a soft cap, not a hard wall: it's checked
+at step boundaries, so a single step can overshoot it by at most that step's
+own allocation before the pause lands — documented, bounded overshoot, never
+unbounded growth.
+
+CLI: `kryhta --memory N script.js`, or `kryhta --memory N --record run.klog
+script.js` (the flag may appear in any position; `N` takes an optional
+K/M/G suffix, e.g. `64M`).
+
 ## License
 
 MIT
