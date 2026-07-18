@@ -66,6 +66,12 @@ pub struct CEKH {
     /// Steps executed by the most recent `run` call. Valid after both Ok
     /// and Err returns so the scheduler can charge fuel on every path.
     pub steps_spent: u64,
+
+    /// Logical heap meter; exact at GC, conservative between.
+    pub heap: crate::heap::HeapMeter,
+    /// Cumulative array-element growth in logical bytes (the one growth
+    /// vector invisible to the arena allocation counters).
+    pub array_growth_bytes: u64,
 }
 
 impl CEKH {
@@ -87,6 +93,8 @@ impl CEKH {
             strings: StringPool::new(),
             globals: HashMap::new(),
             steps_spent: 0,
+            heap: crate::heap::HeapMeter::new(),
+            array_growth_bytes: 0,
         };
 
         machine.setup_builtins();
@@ -99,6 +107,17 @@ impl CEKH {
             + self.envs.allocations()
             + self.conts.allocations()
             + self.handlers.allocations()
+    }
+
+    pub fn heap_counters(&self) -> crate::heap::HeapCounters {
+        crate::heap::HeapCounters {
+            obj_allocs: self.objects.allocations(),
+            env_allocs: self.envs.allocations(),
+            cont_allocs: self.conts.allocations(),
+            handler_allocs: self.handlers.allocations(),
+            string_bytes: self.strings.bytes_interned(),
+            growth_bytes: self.array_growth_bytes,
+        }
     }
 
     pub fn fresh_exec_setup(&mut self, ast: &AstArena) -> Result<JSValue> {
@@ -1172,6 +1191,7 @@ impl CEKH {
                 done.push(val);
 
                 if elems_idx >= elems_count {
+                    self.array_growth_bytes += crate::heap::PER_ENTRY * done.len() as u64;
                     let mut arr_obj = Object::array();
                     if let ObjectKind::Array(ref mut data) = arr_obj.kind {
                         data.elements = done;
@@ -1843,21 +1863,40 @@ impl CEKH {
 
         let idx = self.to_i32(key);
 
-        let obj = self
+        let cur_len = match &self
             .objects
-            .get_mut(obj_id.into_arena_id())
-            .ok_or(JSError::InternalError("Invalid object"))?;
+            .get(obj_id.into_arena_id())
+            .ok_or(JSError::InternalError("Invalid object"))?
+            .kind
+        {
+            ObjectKind::Array(data) => Some(data.elements.len()),
+            _ => None,
+        };
 
-        if let ObjectKind::Array(ref mut data) = obj.kind {
+        if let Some(cur_len) = cur_len {
             if idx >= 0 {
                 let idx = idx as usize;
-                if idx >= data.elements.len() {
-                    data.elements.resize(idx + 1, JSValue::Undefined);
+                if idx >= cur_len {
+                    let grown = (idx + 1 - cur_len) as u64;
+                    self.array_growth_bytes += crate::heap::PER_ENTRY * grown;
                 }
-                data.elements[idx] = value;
+                let obj = self
+                    .objects
+                    .get_mut(obj_id.into_arena_id())
+                    .ok_or(JSError::InternalError("Invalid object"))?;
+                if let ObjectKind::Array(ref mut data) = obj.kind {
+                    if idx >= data.elements.len() {
+                        data.elements.resize(idx + 1, JSValue::Undefined);
+                    }
+                    data.elements[idx] = value;
+                }
             }
+            return Ok(());
         }
-
+        // non-array object/function fall-through: keep today's behavior
+        // (property path already returned above for string keys; numeric
+        // keys on plain objects were a silent no-op through the Array-only
+        // if-let — preserve that by doing nothing here).
         Ok(())
     }
 

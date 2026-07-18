@@ -2268,6 +2268,8 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         globals,
         // Transient per-slice state; not part of the snapshot.
         steps_spent: 0,
+        heap: crate::heap::HeapMeter::new(),
+        array_growth_bytes: 0,
     };
 
     let mut gc = GC::new();

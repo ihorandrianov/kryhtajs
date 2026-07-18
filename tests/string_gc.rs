@@ -66,3 +66,23 @@ fn runtime_string_values_survive_gc() {
     };
     assert_eq!(rt.interpreter.strings.get(id), Some("abc"));
 }
+
+#[test]
+fn gc_rebaselines_the_heap_estimate_to_the_exact_live_total() {
+    let mut rt = Runtime::new();
+    rt.eval(
+        "let keep = [1, 2, 3];\n\
+         let i = 0;\n\
+         while (i < 5000) { let t = { a: 1 }; i = i + 1; }",
+    )
+    .unwrap();
+    assert!(rt.gc_stats().collections > 0);
+    let counters = rt.interpreter.heap_counters();
+    let est = rt.interpreter.heap.estimate(&counters);
+    let exact = rt.interpreter.heap.live_at_gc;
+    // Between the last GC and run end only bounded work happened; the
+    // estimate must sit at-or-above exact (conservative) and exact must be
+    // nonzero (globals, pinned strings, the kept array all cost something).
+    assert!(exact > 0);
+    assert!(est >= exact);
+}

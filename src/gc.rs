@@ -26,6 +26,10 @@ pub struct GC {
     /// interpreter.total_allocations() at the last collection
     alloc_snapshot: u64,
     work_list: Vec<WorkItem>,
+    /// Running total of the logical cost of everything marked so far this
+    /// collection. Reset at the start of `mark`; read at the end of
+    /// `collect` to rebaseline `interpreter.heap`.
+    live_cost: u64,
 }
 
 impl GC {
@@ -35,6 +39,7 @@ impl GC {
             threshold: 1000,
             alloc_snapshot: 0,
             work_list: Vec::with_capacity(1000),
+            live_cost: 0,
         }
     }
 
@@ -60,6 +65,10 @@ impl GC {
         self.sweep(interpreter);
         self.alloc_snapshot = interpreter.total_allocations();
         self.stats.collections += 1;
+
+        let exact = self.live_cost + interpreter.strings.pinned_bytes();
+        let counters = interpreter.heap_counters();
+        interpreter.heap.rebaseline(exact, &counters);
     }
 
     fn mark(
@@ -68,6 +77,7 @@ impl GC {
         fibers: &[Fiber],
         effects: &HashMap<StrId, EffectKind>,
     ) {
+        self.live_cost = 0;
         self.work_list.clear();
         interpreter.strings.clear_marks();
 
@@ -189,6 +199,8 @@ impl GC {
 
         interpreter.envs.mark(env_id);
         let env = interpreter.envs.get(env_id).expect("Env not found");
+        self.live_cost +=
+            crate::heap::ENV_BASE + crate::heap::PER_ENTRY * env.iter_bindings().count() as u64;
         if let Some(parent) = env.parent() {
             self.work_list.push(WorkItem::Env(parent));
         }
@@ -204,6 +216,7 @@ impl GC {
             return;
         }
         interpreter.conts.mark(cont_id);
+        self.live_cost += crate::heap::CONT_BASE;
 
         let Some(kont) = interpreter.conts.get(cont_id).cloned() else {
             return;
@@ -305,6 +318,7 @@ impl GC {
                 ..
             } => {
                 self.work_list.push(WorkItem::Value(callee));
+                self.live_cost += crate::heap::PER_ENTRY * done.len() as u64;
                 for v in done {
                     self.work_list.push(WorkItem::Value(v));
                 }
@@ -322,6 +336,7 @@ impl GC {
             }
 
             Kont::ArrayK { done, env, k, .. } => {
+                self.live_cost += crate::heap::PER_ENTRY * done.len() as u64;
                 for v in done {
                     self.work_list.push(WorkItem::Value(v));
                 }
@@ -330,6 +345,7 @@ impl GC {
             }
 
             Kont::ObjectK { done, env, k, .. } => {
+                self.live_cost += crate::heap::PER_ENTRY * done.len() as u64;
                 for (key, v) in done {
                     self.work_list.push(WorkItem::Value(JSValue::String(key)));
                     self.work_list.push(WorkItem::Value(v));
@@ -368,6 +384,7 @@ impl GC {
             }
 
             Kont::PerformArgsK { done, env, k, .. } => {
+                self.live_cost += crate::heap::PER_ENTRY * done.len() as u64;
                 for v in done {
                     self.work_list.push(WorkItem::Value(v));
                 }
@@ -397,7 +414,15 @@ impl GC {
         let prop_keys: Vec<StrId> = obj.properties.keys().copied().collect();
         let prototype = obj.prototype;
 
+        self.live_cost +=
+            crate::heap::OBJECT_BASE + crate::heap::PER_ENTRY * obj.properties.len() as u64;
+
         use crate::object::ObjectKind;
+        self.live_cost += match &obj.kind {
+            ObjectKind::Array(arr) => crate::heap::PER_ENTRY * arr.elements.len() as u64,
+            ObjectKind::BoundFunction(b) => crate::heap::PER_ENTRY * b.bound_args.len() as u64,
+            _ => 0,
+        };
         let kind_data: Vec<WorkItem> = match &obj.kind {
             ObjectKind::Ordinary => vec![],
             ObjectKind::Array(arr) => arr.elements.iter().map(|v| WorkItem::Value(*v)).collect(),
@@ -437,6 +462,7 @@ impl GC {
             return;
         }
         interpreter.handlers.mark(handler_id);
+        self.live_cost += crate::heap::HANDLER_BASE;
 
         let Some(handler) = interpreter.handlers.get(handler_id) else {
             return;
@@ -447,7 +473,15 @@ impl GC {
     }
 
     fn mark_string(&mut self, str_id: StrId, interpreter: &mut CEKH) {
+        if interpreter.strings.is_marked(str_id) || interpreter.strings.is_free(str_id) {
+            return;
+        }
         interpreter.strings.mark(str_id);
+        if str_id.0 >= interpreter.strings.pinned_len() {
+            if let Some(s) = interpreter.strings.get(str_id) {
+                self.live_cost += crate::heap::STRING_BASE + s.len() as u64;
+            }
+        }
     }
 }
 
