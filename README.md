@@ -1,25 +1,40 @@
-# KryhtaJS
+# Vuzol
 
-*крихта (kryhta)* — Ukrainian for "crumb"
+*вузол (vuzol)* is Ukrainian for "knot" or "node".
 
-A JavaScript interpreter with a CEKH machine and algebraic effects, written in Rust.
+Vuzol is an effects-first language and durable workflow runtime, written in
+Rust. Its syntax looks like JavaScript, but it is not ECMAScript-compatible.
+Programs do I/O by performing effects, run concurrent work in deterministic
+fibers, and can save their whole execution state and resume it later. The
+[language reference](docs/language-reference.md) lists the supported syntax,
+the semantics, and where Vuzol differs from JavaScript.
 
-## CEKH Machine
+## CEKH machine
 
-Interprets AST directly with explicit state:
-- **C** (Control) — current expression/statement
-- **E** (Environment) — variable bindings
-- **K** (Kontinuation) — what to do next
-- **H** (Handlers) — effect handlers
+The interpreter walks the AST directly and keeps its state in four parts:
 
-Continuations as data enables algebraic effects.
+- **C** (control) is the current expression or statement.
+- **E** (environment) holds the variable bindings.
+- **K** (kontinuation) is what to do next.
+- **H** (handlers) holds the installed effect handlers.
+
+The continuation is plain data, so a handler can capture it and resume it
+later. Algebraic effects are built on that.
 
 ## Build
 
 ```bash
-cargo build --bin kryhta
-cargo run --bin kryhta          # REPL
-cargo run --bin kryhta file.js  # Run file
+cargo build --bin vuzol
+cargo run --bin vuzol          # REPL
+cargo run --bin vuzol file.js  # Run file
+```
+
+The Asteria mission demo uses most of the language and checkpoints itself
+partway through:
+
+```bash
+cargo run --bin vuzol examples/asteria_mission.js
+cargo run --bin vuzol -- --resume asteria-mission.snap
 ```
 
 ## Example
@@ -47,18 +62,21 @@ handle {
 
 ## Errors
 
-There is no `try`/`catch`/`throw`. Errors are values and effects:
+Vuzol has no `try`, `catch`, or `throw`. A failure is a value, an effect,
+or a fault:
 
-- **Expected failures** are values — return `{err: reason}` and destructure
-  with `match`. Object patterns are structural: `{ok}` only matches when the
-  key exists, so `{ok}`/`{err}` arms discriminate.
-- **Recoverable failures** are effects — `perform Fail!(reason)` and let a
-  handler decide: call `resume(fallback)` to continue, or don't resume to
-  abort the handled block with the clause's value (this is what `catch`
-  would have been, but with the power to resume).
-- **Faults** (calling a non-function, unknown effects, ...) kill the fiber.
-  The root fiber's fault ends the program; a child fiber's fault surfaces
-  where it's joined.
+- **Expected failures** are values. Return `{err: reason}` and destructure it
+  with `match`. Object patterns are structural. The pattern `{ok}` matches
+  only an object that has an `ok` key, so `{ok}` and `{err}` arms tell
+  success from failure.
+- **Recoverable failures** are effects. Call `perform Fail!(reason)` and let a
+  handler decide. The handler can call `resume(fallback)` to continue from
+  the `perform`. If it returns without resuming, the handled block stops and
+  the clause's value becomes the block's result. A handler that never resumes
+  behaves like `catch`, but a handler can also resume.
+- **Faults**, such as calling a non-function or performing an unknown effect,
+  kill the fiber. A fault in the root fiber ends the program. A fault in a
+  child fiber comes back as `{err}` to the fiber that joins it.
 
 ```javascript
 // Recoverable: handler aborts (never resumes)
@@ -69,7 +87,7 @@ let r = handle {
     Fail!(msg, resume) -> msg
 };  // r === "boom"
 
-// Fibers: Join yields the fiber's fate as a value
+// Fibers: Join returns the fiber's result or its error as a value
 let f = perform Fork!(function() { return 42 });
 match (perform Join!(f)) {
     {ok} => ok,      // fiber returned: ok === 42
@@ -79,8 +97,9 @@ match (perform Join!(f)) {
 
 ## Durable execution
 
-A running program — including every suspended fiber — can checkpoint itself
-to a self-contained file and be resumed later, even after the process dies:
+A running program, including every suspended fiber, can save itself to a
+self-contained snapshot file. A later process can resume from that file, even
+after the first process has exited:
 
 ```javascript
 match (perform Snapshot!("job.snap")) {
@@ -90,22 +109,23 @@ match (perform Snapshot!("job.snap")) {
 ```
 
 ```bash
-kryhta job.js              # runs, writes job.snap at the Snapshot! call
-kryhta --resume job.snap   # wakes up inside that call, seeing "restored"
+vuzol job.js              # runs, writes job.snap at the Snapshot! call
+vuzol --resume job.snap   # resumes inside that call, which returns "restored"
 ```
 
-The snapshot contains the whole machine (fibers, heap, continuations, AST),
-so resuming does not need the original source file.
+The snapshot holds the whole machine state: fibers, heap, continuations, and
+the AST. Resuming does not need the original source file.
 
 ## Host effects
 
-A script can ask the embedding Rust host for something the language itself
-can't provide — a network call, a file read, a human's approval — by
-performing an effect the host has **granted**. No in-language `handle`
-catches it, so the fiber suspends; the host answers it from Rust:
+The Rust program that embeds Vuzol is the host. A script asks the host for
+work the language cannot do, such as a network call, a file read, or a
+person's approval. It does this by performing an effect that the host granted
+with `rt.grant`. When no `handle` block in the script catches that effect,
+the fiber suspends and the host answers it from Rust:
 
 ```rust
-use kryhta::{HostValue, Result, RunOutcome, Runtime};
+use vuzol::{HostValue, Result, RunOutcome, Runtime};
 
 fn main() -> Result<()> {
     let mut rt = Runtime::new();
@@ -129,106 +149,153 @@ fn main() -> Result<()> {
 }
 ```
 
-- Performing an ungranted, unhandled effect faults the fiber at the perform
-  site — capability security by construction.
-- Other fibers keep running while one is blocked on a host call; when the
-  ready queue drains, every pending call surfaces together in
-  `RunOutcome::Pending`, answerable in any order or subset.
-- Pending calls survive `runtime.snapshot(path)` / restore: a process can
-  suspend on a tool call, die, and a later process resumes it and sees the
-  same call.
+- Performing an effect that is neither granted nor handled faults the fiber
+  at the `perform`. A script can reach only the host effects the host granted.
+- Other fibers keep running while one waits on a host call. When the ready
+  queue is empty, the runtime returns every pending call together in
+  `RunOutcome::Pending`. The host can answer any subset of them, in any
+  order, before it continues the run.
+- `rt.snapshot(path)` saves pending calls, and restoring the snapshot brings
+  them back. A process can suspend on a tool call and exit. A later process
+  restores the snapshot and gets the same pending call.
 
-Run `cargo run --example host_effect` to see this loop end to end.
+`cargo run --example host_effect` runs this loop end to end.
+
+## Durable storage
+
+By default, snapshots and replay logs are files on the local filesystem. A
+host can store them somewhere else by implementing the `DurableStorage`
+trait:
+
+```rust
+use std::sync::Arc;
+use vuzol::{Runtime, StorageRef};
+
+// Your adapter can use S3, a database, or another durable blob store.
+let storage: StorageRef = Arc::new(MyRemoteStorage::new());
+let mut rt = Runtime::with_storage(storage.clone());
+
+// Snapshot! strings and record_to arguments are opaque storage keys.
+rt.record_to("runs/job-42/replay")?;
+let outcome = rt.eval_hosted(source)?;
+
+// In another process, using the same backend:
+let restored = Runtime::load_snapshot(storage.clone(), "runs/job-42/checkpoint")?;
+let (replayed, outcome) =
+    Runtime::resume_from_log_with_storage(storage, "runs/job-42/replay")?;
+```
+
+`DurableStorage` is synchronous and must be `Send + Sync`. `put` must
+replace the whole blob atomically and durably before it returns success.
+Without that guarantee, the replay log is not write-ahead. Because storage
+calls block, a service can run each `Runtime` on its own worker thread or
+task, so slow storage delays only that workflow.
+
+Vuzol does not stop two processes from writing the same run. A distributed
+deployment must make sure one process at a time owns each run, usually with a
+fenced lease.
 
 ## Deterministic replay log
 
-Every host answer can be recorded, write-ahead, to an append-only binary
-log. The log embeds the script source and grant set, so **source + log =
-the run**: a new process can rebuild the exact state by re-executing the
-script and feeding answers from the log — no snapshot needed.
+The runtime can record every host answer to an append-only binary log before
+the script receives it. The log also stores the script source and the grant
+set. A new process can rebuild the exact run from the log alone. It
+re-executes the embedded source and feeds it the recorded answers, so it
+needs no snapshot.
 
     let mut rt = Runtime::new();
     rt.grant("FetchUrl")?;
-    rt.record_to("run.klog")?;          // arm recording
-    let outcome = rt.eval_hosted(src)?; // header written; run recorded
+    rt.record_to("run.vlog")?;          // start recording
+    let outcome = rt.eval_hosted(src)?; // writes the header, then records the run
     // ... normal host loop: resume_with / run_hosted_continue ...
 
     // later, in a different process:
-    let (mut rt, outcome) = Runtime::resume_from_log("run.klog")?;
-    // replay caught up; unanswered calls resurface and recording continues
+    let (mut rt, outcome) = Runtime::resume_from_log("run.vlog")?;
+    // replay is done; unanswered calls are pending again and recording continues
 
-Replay verifies every step strictly — call id, effect name, and bit-exact
-arguments must match the log, and the final result is checked against the
-recorded one. A mismatch is a divergence error, never silent corruption.
-Since the source is embedded, divergence can only mean nondeterminism or a
-tampered log. Replay is read-only reconstruction: `Snapshot!` effects
-don't re-write files (`Print!` re-runs, by design — the output is part of
-the audit trail). Recorded answers are inputs to re-execution rather than
-checks, so a tampered answer is caught transitively — when it propagates
-into a later verified argument or the recorded final result — not at its
-own event.
+Replay checks every host call against the log. The call id, the effect name,
+and the arguments must match the log bit for bit. At the end, replay compares
+the final result with the recorded one. Any mismatch is a divergence error.
+The log embeds the source, so a divergence means the run was nondeterministic
+or someone edited the log.
 
-CLI: `kryhta --record run.klog script.js`, then `kryhta --replay run.klog`.
+Replay does not write snapshot files, so `Snapshot!` does nothing during
+replay. `Print!` still prints, because the printed output is part of the
+audit trail.
+
+Replay feeds recorded answers to the script without checking them. An edited
+answer is caught later, when it changes a checked argument or the final
+result. Replay does not catch it at the event where it was recorded.
+
+From the command line, record with `vuzol --record run.vlog script.js` and
+replay with `vuzol --replay run.vlog`.
 
 ## Fuel
 
-A runtime can be given a deterministic step budget instead of an unbounded
-run: each interpreter step spends one unit, and exhausting the budget
-suspends the run rather than spinning forever — useful for a runaway script
-or an untrusted one.
+A runtime can have a fuel budget, counted in interpreter steps. Each step
+spends one unit of fuel. When the budget runs out, the run pauses instead of
+looping forever. Use a budget for scripts you do not trust or that may never
+finish.
 
 ```bash
-kryhta --fuel 100000 script.js   # exits 1: "out of fuel after N steps"
+vuzol --fuel 100000 script.js   # exits 1: "out of fuel after N steps"
 ```
 
-`rt.set_fuel(Some(n))` works on a fresh runtime only (it's part of the run's
-identity) and applies to plain runs and `--record`; `--replay` rejects
-`--fuel` since the budget comes from the log header instead. A fork can
-carve its own sub-budget — `perform Fork!(f, { fuel: n })` — so a child
-running out doesn't touch the parent's meter; the failure surfaces as
-`{err: "out_of_fuel"}` when the parent joins it. Embedders see exhaustion as
-`RunOutcome::OutOfFuel { spent }` and can top the root meter back up with
-`rt.add_fuel(amount)` before continuing. Fuel config is frozen into recorded
-logs, so replay reproduces the same budget without being told again.
+`rt.set_fuel(Some(n))` works only on a fresh runtime, because the budget is
+part of the run's identity. It applies to plain runs and recorded runs.
+`--replay` rejects `--fuel`, because replay reads the budget from the log
+header.
 
-CLI: `kryhta --fuel N script.js`, or `kryhta --fuel N --record run.klog script.js`
-(the flag may appear in any position).
+A fork can move part of the parent's fuel into its own budget with
+`perform Fork!(f, { fuel: n })`. When that child runs out, the parent's
+budget is unaffected, and joining the child returns `{err: "out_of_fuel"}`.
 
-Two details worth knowing. First, independent of any budget, the scheduler
-always preempts a fiber after a 10,000-step slice (`rt.set_quantum(n)` tunes
-it): that's what keeps one spinning fiber from starving its siblings and the
-GC. The quantum changes fiber interleaving, so like the budget it is frozen
-into recorded logs as part of the run's identity. Second, a budget is spent,
-not reset: a second `eval` on the same runtime runs on whatever the root
-meter has left, and fuel carved for a child that is never joined is
-forfeited rather than returned.
+When the root budget runs out, the host gets
+`RunOutcome::OutOfFuel { spent }`. It can call `rt.add_fuel(amount)` and
+then continue the run. Recorded logs store the fuel settings, so replay uses
+the same budget without a flag.
+
+On the command line, use `vuzol --fuel N script.js` or
+`vuzol --fuel N --record run.vlog script.js`. Flags can appear in any order.
+
+The scheduler preempts a fiber after a quantum of 10,000 steps, whether or
+not a budget is set. That way one looping fiber cannot starve the other fibers
+or the GC. `rt.set_quantum(n)` changes the quantum. The quantum changes how
+fibers interleave, so recorded logs store it as part of the run's identity,
+like the budget.
+
+Fuel does not reset between evaluations. A second `eval` on the same runtime
+uses whatever fuel the root budget has left. Fuel moved to a child fiber that
+is never joined is lost. It does not return to the parent.
 
 ## Memory
 
-A runtime can also be given a budget in logical bytes — heap-estimated cost,
-not RSS — so a leaking or genuinely huge-allocating script pauses instead of
-growing forever.
+A runtime can also have a memory budget, counted in logical bytes. Logical
+bytes are the runtime's estimate of heap cost, not the process RSS. A script
+that leaks or allocates too much pauses instead of growing without limit.
 
 ```bash
-kryhta --memory 64M script.js   # exits 1: "out of memory: N live logical bytes exceeds limit 67108864"
+vuzol --memory 64M script.js   # exits 1: "out of memory: N live logical bytes exceeds limit 67108864"
 ```
 
-`rt.set_memory_limit(Some(n))` works on a fresh runtime only, same freeze
-rules as fuel, and is frozen into recorded logs so replay reproduces the
-same budget without being told again (`--replay` rejects `--memory` since
-it comes from the log header, same as `--fuel`). When the estimate crosses
-the limit the runtime forces a GC first — since a sweep may free enough to
-continue — and only pauses with `RunOutcome::OutOfMemory { live, limit }` if
-the exact post-GC count still exceeds it. Embedders resume a paused run with
-`rt.raise_memory_limit(new_limit)` (upward only — memory can't be silently
-re-budgeted mid-run). The limit is a soft cap, not a hard wall: it's checked
-at step boundaries, so a single step can overshoot it by at most that step's
-own allocation before the pause lands — documented, bounded overshoot, never
-unbounded growth.
+`rt.set_memory_limit(Some(n))` follows the same rules as fuel. It works only
+on a fresh runtime, and recorded logs store it, so replay uses the same limit.
+`--replay` rejects `--memory` because replay reads the limit from the log
+header.
 
-CLI: `kryhta --memory N script.js`, or `kryhta --memory N --record run.klog
-script.js` (the flag may appear in any position; `N` takes an optional
-K/M/G suffix, e.g. `64M`).
+When the estimate crosses the limit, the runtime runs a GC first, because a
+sweep may free enough memory to continue. It pauses with
+`RunOutcome::OutOfMemory { live, limit }` only if the exact count after the
+GC still exceeds the limit. The host can then call
+`rt.raise_memory_limit(new_limit)` and continue the run. The new limit must
+be higher than the current one.
+
+The limit is soft. The runtime checks it between steps, so one step can exceed
+the limit by at most the memory that step allocates.
+
+On the command line, use `vuzol --memory N script.js` or
+`vuzol --memory N --record run.vlog script.js`. Flags can appear in any
+order. `N` takes an optional `K`, `M`, or `G` suffix, as in `64M`.
 
 ## License
 
