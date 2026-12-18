@@ -2,7 +2,7 @@
 //!
 //! Run: cargo run --example host_effect
 
-use kryhta::{HostValue, Result, RunOutcome, Runtime};
+use vuzol::{HostValue, Result, RunOutcome, Runtime};
 
 fn main() -> Result<()> {
     let mut rt = Runtime::new();

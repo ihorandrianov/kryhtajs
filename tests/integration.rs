@@ -1,6 +1,6 @@
-//! Integration tests for KryhtaJS
+//! Integration tests for Vuzol
 
-use kryhta::{JSValue, Result, RunOutcome, Runtime};
+use vuzol::{JSValue, Result, RunOutcome, Runtime};
 
 fn eval(runtime: &mut Runtime, source: &str) -> Result<JSValue> {
     runtime.eval(source)
@@ -240,7 +240,7 @@ fn test_handlers() {
 
 #[test]
 fn test_snapshot_saved_and_restored() {
-    let dir = std::env::temp_dir().join("kryhta_snap_test");
+    let dir = std::env::temp_dir().join("vuzol_snap_test");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("basic.snap");
     let path_str = path.to_str().unwrap();
@@ -285,7 +285,7 @@ fn test_snapshot_requires_string_path() {
 
 #[test]
 fn test_snapshot_round_trip_equivalence() {
-    let dir = std::env::temp_dir().join("kryhta_snap_test");
+    let dir = std::env::temp_dir().join("vuzol_snap_test");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("fibers.snap");
     let source = include_str!("fixtures/test_snapshot_fibers.js")
@@ -309,10 +309,10 @@ fn test_snapshot_round_trip_equivalence() {
 
 #[test]
 fn test_host_effect_survives_process_boundary() {
-    use kryhta::{HostValue, RunOutcome, Runtime};
+    use vuzol::{HostValue, RunOutcome, Runtime};
 
     let path = std::env::temp_dir()
-        .join(format!("kryhta_host_{}.snap", std::process::id()))
+        .join(format!("vuzol_host_{}.snap", std::process::id()))
         .to_string_lossy()
         .to_string();
 
@@ -346,7 +346,7 @@ fn test_host_effect_survives_process_boundary() {
     let RunOutcome::Done(v) = rt2.run_hosted_continue().unwrap() else {
         panic!("expected completion after the answer");
     };
-    let kryhta::JSValue::String(id) = v else {
+    let vuzol::JSValue::String(id) = v else {
         panic!("expected string result");
     };
     assert_eq!(rt2.interpreter.strings.get(id), Some("<html>ok</html>"));
@@ -356,10 +356,10 @@ fn test_host_effect_survives_process_boundary() {
 
 #[test]
 fn test_budgeted_subtasks_survive_recording_crash_and_recovery() {
-    use kryhta::HostValue;
+    use vuzol::HostValue;
 
     let log = std::env::temp_dir()
-        .join(format!("kryhta_fuel_agent_{}.klog", std::process::id()))
+        .join(format!("vuzol_fuel_agent_{}.klog", std::process::id()))
         .to_string_lossy()
         .to_string();
 
@@ -407,7 +407,7 @@ fn test_budgeted_subtasks_survive_recording_crash_and_recovery() {
 #[test]
 fn test_out_of_fuel_run_parks_to_disk_and_resumes_after_refuel() {
     let path = std::env::temp_dir()
-        .join(format!("kryhta_fuel_park_{}.snap", std::process::id()))
+        .join(format!("vuzol_fuel_park_{}.snap", std::process::id()))
         .to_string_lossy()
         .to_string();
 

@@ -1999,6 +1999,8 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
     Ok(ast)
 }
 
+// Legacy wire identifier retained so snapshots created before the Vuzol rename
+// remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
 pub const VERSION: u8 = 4;
 
@@ -2314,6 +2316,9 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         effects,
         // A restored runtime never inherits log mode — LogMode is runtime-local.
         log: crate::replay::LogMode::Off,
+        // Storage is host configuration, not portable machine state. The
+        // from_snapshot_with_storage/load_snapshot APIs replace this default.
+        storage: crate::storage::default_storage(),
         meters: Meters::from_slots(meter_slots),
         quantum,
         steps_total,
@@ -2333,16 +2338,6 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
     gc.collect(interpreter, fibers, effects);
 
     Ok(rt)
-}
-
-/// Write to a temp file and rename so a process kill mid-write can't
-/// truncate/corrupt the last good checkpoint on disk.
-pub(crate) fn write_snapshot_file(path: &str, bytes: &[u8]) -> Result<()> {
-    let tmp_path = format!("{path}.tmp");
-    std::fs::write(&tmp_path, bytes)
-        .map_err(|e| JSError::Message(format!("Snapshot: cannot write {tmp_path}: {e}")))?;
-    std::fs::rename(&tmp_path, path)
-        .map_err(|e| JSError::Message(format!("Snapshot: cannot rename {tmp_path}: {e}")))
 }
 
 #[cfg(test)]

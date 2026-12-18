@@ -7,7 +7,10 @@ use crate::host::{HostValue, RunOutcome};
 use crate::parser::Parser;
 use crate::runtime::{FiberId, FiberStatus};
 use crate::snapshot::{read_host_value, write_host_value, ByteReader, ByteWriter};
+use crate::storage::StorageRef;
 
+// Legacy wire identifier retained so logs created before the Vuzol rename
+// remain readable. Changing the product name must not invalidate durable data.
 pub(crate) const LOG_MAGIC: &[u8; 4] = b"KRLG";
 pub(crate) const LOG_VERSION: u8 = 3;
 
@@ -278,57 +281,63 @@ pub(crate) fn host_value_bit_eq(a: &HostValue, b: &HostValue) -> bool {
     }
 }
 
-fn io_err(context: &str, e: std::io::Error) -> JSError {
-    JSError::Message(format!("replay log: {context}: {e}"))
+fn storage_err(context: &str, key: &str, e: crate::storage::StorageError) -> JSError {
+    JSError::Message(format!("replay log: {context} storage key '{key}': {e}"))
 }
 
 pub(crate) struct LogWriter {
-    file: std::fs::File,
-    /// Once Done is on disk the run is over; guards against a host loop
+    storage: StorageRef,
+    key: String,
+    bytes: Vec<u8>,
+    /// Once Done is durable the run is over; guards against a host loop
     /// calling run_hosted_continue again and appending events after Done.
     pub(crate) done_written: bool,
 }
 
 impl LogWriter {
-    pub(crate) fn create(path: &str, header: &LogHeader) -> Result<Self> {
-        use std::io::Write;
-        let mut file =
-            std::fs::File::create(path).map_err(|e| io_err("cannot create log", e))?;
-        file.write_all(&encode_header(header))
-            .map_err(|e| io_err("cannot write header", e))?;
-        file.sync_data().map_err(|e| io_err("cannot sync", e))?;
+    pub(crate) fn create(storage: StorageRef, key: &str, header: &LogHeader) -> Result<Self> {
+        let bytes = encode_header(header);
+        storage
+            .put(key, &bytes)
+            .map_err(|e| storage_err("cannot create log at", key, e))?;
         Ok(Self {
-            file,
+            storage,
+            key: key.to_string(),
+            bytes,
             done_written: false,
         })
     }
 
     /// Reopen for appending after replay. Truncates to `good_len` first,
     /// dropping any torn tail a crash left behind.
-    pub(crate) fn open_at(path: &str, good_len: u64) -> Result<Self> {
-        use std::io::{Seek, SeekFrom};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .map_err(|e| io_err("cannot open log", e))?;
-        file.set_len(good_len)
-            .map_err(|e| io_err("cannot truncate torn tail", e))?;
-        file.seek(SeekFrom::End(0))
-            .map_err(|e| io_err("cannot seek", e))?;
+    pub(crate) fn open_at(
+        storage: StorageRef,
+        key: &str,
+        mut bytes: Vec<u8>,
+        good_len: u64,
+    ) -> Result<Self> {
+        bytes.truncate(good_len as usize);
+        storage
+            .put(key, &bytes)
+            .map_err(|e| storage_err("cannot truncate torn tail for", key, e))?;
         Ok(Self {
-            file,
+            storage,
+            key: key.to_string(),
+            bytes,
             done_written: false,
         })
     }
 
-    /// Write-ahead: synced to disk before the caller applies the event to
-    /// the runtime, so the log never lags the state it explains.
+    /// Write-ahead: durably stored before the caller applies the event to the
+    /// runtime, so the log never lags the state it explains.
     pub(crate) fn append(&mut self, event: &LogEvent, steps: u64) -> Result<()> {
-        use std::io::Write;
-        self.file
-            .write_all(&encode_event(event, steps))
-            .map_err(|e| io_err("cannot append", e))?;
-        self.file.sync_data().map_err(|e| io_err("cannot sync", e))
+        let previous_len = self.bytes.len();
+        self.bytes.extend_from_slice(&encode_event(event, steps));
+        if let Err(error) = self.storage.put(&self.key, &self.bytes) {
+            self.bytes.truncate(previous_len);
+            return Err(storage_err("cannot append to", &self.key, error));
+        }
+        Ok(())
     }
 }
 
@@ -336,7 +345,7 @@ pub(crate) enum LogMode {
     Off,
     /// record_to was called; the header (which needs the source text) is
     /// written when eval_hosted starts the run.
-    Armed { path: String },
+    Armed { key: String },
     Recording(LogWriter),
     Replaying,
 }
@@ -346,7 +355,7 @@ use crate::runtime::Runtime;
 impl Runtime {
     /// Arm recording. The run itself must start via `eval_hosted` — the
     /// header embeds the source text, which AST entry points don't have.
-    pub fn record_to(&mut self, path: &str) -> Result<()> {
+    pub fn record_to(&mut self, key: &str) -> Result<()> {
         if self.next_fiber_id != 0 || !self.fibers.is_empty() {
             return Err(JSError::Message(
                 "record_to: recording requires a fresh runtime (one that has not run and was not snapshot-restored)"
@@ -359,26 +368,37 @@ impl Runtime {
             ));
         }
         self.log = LogMode::Armed {
-            path: path.to_string(),
+            key: key.to_string(),
         };
         Ok(())
     }
 
     /// Rebuild a run from its log: re-execute the embedded source, feeding
     /// logged answers back with strict verification, then continue live —
-    /// recording — on the same file. This is both crash recovery and audit:
-    /// a divergence can only mean runtime nondeterminism or a tampered log,
-    /// never "the script changed", because the source comes from the log.
+    /// recording — under the same storage key. This is both crash recovery
+    /// and audit: a divergence can only mean runtime nondeterminism or a
+    /// tampered log, never "the script changed", because the source comes
+    /// from the log.
     pub fn resume_from_log(path: &str) -> Result<(Runtime, RunOutcome)> {
-        let bytes = std::fs::read(path)
-            .map_err(|e| JSError::Message(format!("replay log: cannot read {path}: {e}")))?;
+        Self::resume_from_log_with_storage(crate::storage::default_storage(), path)
+    }
+
+    /// Rebuild a recorded run from an arbitrary durable-storage backend and
+    /// continue recording to the same key after replay catches up.
+    pub fn resume_from_log_with_storage(
+        storage: StorageRef,
+        key: &str,
+    ) -> Result<(Runtime, RunOutcome)> {
+        let bytes = storage
+            .get(key)
+            .map_err(|e| storage_err("cannot read", key, e))?;
         let ParsedLog {
             header,
             events,
             good_len,
         } = parse_log(&bytes)?;
 
-        let mut rt = Runtime::new();
+        let mut rt = Runtime::with_storage(storage.clone());
         for name in &header.grants {
             rt.grant(name)?;
         }
@@ -465,8 +485,8 @@ impl Runtime {
             }
         }
 
-        // Replay caught up — continue live, appending to the same file.
-        let mut writer = LogWriter::open_at(path, good_len)?;
+        // Replay caught up — continue live under the same storage key.
+        let mut writer = LogWriter::open_at(storage, key, bytes, good_len)?;
         writer.done_written = saw_done;
         rt.log = LogMode::Recording(writer);
 
@@ -657,7 +677,7 @@ mod tests {
     use crate::runtime::Runtime;
 
     fn temp_path(name: &str) -> String {
-        let dir = std::env::temp_dir().join("kryhta_replay_test");
+        let dir = std::env::temp_dir().join("vuzol_replay_test");
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name).to_str().unwrap().to_string()
     }
@@ -914,7 +934,7 @@ mod tests {
     #[test]
     fn recording_io_failure_surfaces_before_the_run_starts() {
         let mut rt = Runtime::new();
-        rt.record_to("/nonexistent_dir_kryhta/x.klog").unwrap();
+        rt.record_to("/nonexistent_dir_vuzol/x.klog").unwrap();
         let err = rt.eval_hosted("1 + 1").unwrap_err();
         assert!(err.to_string().contains("cannot create log"), "{err}");
     }
@@ -1243,7 +1263,7 @@ mod tests {
 
     #[test]
     fn snapshot_effect_is_suppressed_during_replay() {
-        let dir = std::env::temp_dir().join("kryhta_replay_test");
+        let dir = std::env::temp_dir().join("vuzol_replay_test");
         let snap = dir.join("replayed.snap");
         let log = temp_path("with_snapshot.klog");
         let script = format!(

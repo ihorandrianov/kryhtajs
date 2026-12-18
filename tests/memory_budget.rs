@@ -1,5 +1,5 @@
-use kryhta::host::RunOutcome;
-use kryhta::runtime::Runtime;
+use vuzol::host::RunOutcome;
+use vuzol::runtime::Runtime;
 
 const MB: u64 = 1024 * 1024;
 
@@ -46,7 +46,7 @@ fn garbage_churn_runs_indefinitely_under_a_modest_limit() {
     let RunOutcome::Done(v) = outcome else {
         panic!("expected Done, got {outcome:?}");
     };
-    assert_eq!(v, kryhta::value::JSValue::Int(30000));
+    assert_eq!(v, vuzol::value::JSValue::Int(30000));
 }
 
 #[test]
@@ -68,7 +68,7 @@ fn raise_and_resume_completes_a_bounded_program() {
     let RunOutcome::Done(v) = outcome else {
         panic!("expected Done after raise, got {outcome:?}");
     };
-    assert_eq!(v, kryhta::value::JSValue::Int(100000));
+    assert_eq!(v, vuzol::value::JSValue::Int(100000));
     assert!(limit < 64 * MB);
 }
 
@@ -116,7 +116,7 @@ fn no_limit_means_no_enforcement() {
     let v = rt
         .eval("let a = []; let i = 0; while (i < 1000) { a[i] = i; i = i + 1; } i;")
         .unwrap();
-    assert_eq!(v, kryhta::value::JSValue::Int(1000));
+    assert_eq!(v, vuzol::value::JSValue::Int(1000));
 }
 
 #[test]
@@ -143,7 +143,7 @@ fn huge_sparse_index_in_a_child_is_contained_at_join() {
              r.err;",
         )
         .unwrap();
-    let kryhta::value::JSValue::String(s) = v else {
+    let vuzol::value::JSValue::String(s) = v else {
         panic!("expected err string, got {v:?}");
     };
     assert!(
@@ -161,7 +161,7 @@ fn huge_sparse_index_without_a_limit_is_not_guarded() {
     // for the guard's purposes but easily allocatable, to keep CI sane.
     let mut rt = Runtime::new();
     let v = rt.eval("let a = []; a[100000] = 7; a[100000];").unwrap();
-    assert_eq!(v, kryhta::value::JSValue::Int(7));
+    assert_eq!(v, vuzol::value::JSValue::Int(7));
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn oom_paused_run_survives_a_snapshot_round_trip() {
     assert!(matches!(outcome, RunOutcome::OutOfMemory { .. }));
 
     let ready = rt.ready_queue.clone();
-    let bytes = kryhta::snapshot::write_runtime(&rt, &ready);
+    let bytes = vuzol::snapshot::write_runtime(&rt, &ready);
     let mut rt2 = Runtime::from_snapshot(&bytes).unwrap();
 
     // The restored runtime is still out of memory: raise, then resume.
@@ -212,7 +212,7 @@ fn oom_paused_run_survives_a_snapshot_round_trip() {
     let RunOutcome::Done(v) = outcome else {
         panic!("expected Done, got {outcome:?}");
     };
-    assert_eq!(v, kryhta::value::JSValue::Int(100000));
+    assert_eq!(v, vuzol::value::JSValue::Int(100000));
 }
 
 #[test]
@@ -234,10 +234,10 @@ fn swept_string_pool_survives_a_snapshot_round_trip() {
     };
 
     let ready = rt.ready_queue.clone();
-    let bytes = kryhta::snapshot::write_runtime(&rt, &ready);
+    let bytes = vuzol::snapshot::write_runtime(&rt, &ready);
     let mut rt2 = Runtime::from_snapshot(&bytes).unwrap();
 
-    rt2.resume_with(calls[0].id, kryhta::host::HostValue::Int(1))
+    rt2.resume_with(calls[0].id, vuzol::host::HostValue::Int(1))
         .unwrap();
     let RunOutcome::Done(_) = rt2.run_hosted_continue().unwrap() else {
         panic!("restored run must complete");

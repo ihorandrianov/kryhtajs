@@ -1,7 +1,7 @@
 // Durable counter: run it, kill it, resume it — it continues.
 //
-//   cargo run --bin kryhta examples/durable_counter.js
-//   cargo run --bin kryhta -- --resume counter.snap
+//   cargo run --bin vuzol examples/durable_counter.js
+//   cargo run --bin vuzol -- --resume counter.snap
 var state = { i: 0 };
 
 while (state.i < 5) {

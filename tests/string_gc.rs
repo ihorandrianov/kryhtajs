@@ -1,4 +1,4 @@
-use kryhta::runtime::Runtime;
+use vuzol::runtime::Runtime;
 
 #[test]
 fn garbage_strings_are_swept_and_slots_reused() {
@@ -47,7 +47,7 @@ fn dynamic_object_keys_survive_gc() {
              o[\"k\" + 123];",
         )
         .unwrap();
-    assert_eq!(v, kryhta::value::JSValue::Int(42));
+    assert_eq!(v, vuzol::value::JSValue::Int(42));
 }
 
 #[test]
@@ -61,7 +61,7 @@ fn runtime_string_values_survive_gc() {
              s;",
         )
         .unwrap();
-    let kryhta::value::JSValue::String(id) = v else {
+    let vuzol::value::JSValue::String(id) = v else {
         panic!("expected string");
     };
     assert_eq!(rt.interpreter.strings.get(id), Some("abc"));
@@ -111,9 +111,9 @@ fn kept_array_costs_exactly_its_cost_model_value_across_gc() {
     // pinned-string charge for "keep":
     //   OBJECT_BASE + 3 * PER_ENTRY   (the array object + its 3 elements)
     // + STRING_BASE + 4               (the pinned identifier "keep", len 4)
-    let expected = kryhta::heap::OBJECT_BASE
-        + 3 * kryhta::heap::PER_ENTRY
-        + kryhta::heap::STRING_BASE
+    let expected = vuzol::heap::OBJECT_BASE
+        + 3 * vuzol::heap::PER_ENTRY
+        + vuzol::heap::STRING_BASE
         + 4;
     assert_eq!(
         with_arr - base,

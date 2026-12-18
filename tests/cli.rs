@@ -4,7 +4,7 @@ use std::process::Command;
 
 #[test]
 fn resume_continues_a_snapshotted_run() {
-    let dir = std::env::temp_dir().join("kryhta_cli_test");
+    let dir = std::env::temp_dir().join("vuzol_cli_test");
     std::fs::create_dir_all(&dir).unwrap();
     let snap = dir.join("cli.snap");
     let script = dir.join("job.js");
@@ -23,7 +23,7 @@ fn resume_continues_a_snapshotted_run() {
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_kryhta");
+    let bin = env!("CARGO_BIN_EXE_vuzol");
 
     let run1 = Command::new(bin).arg(&script).output().unwrap();
     assert!(run1.status.success());
@@ -40,12 +40,12 @@ fn resume_continues_a_snapshotted_run() {
 
 #[test]
 fn resume_rejects_garbage_files() {
-    let dir = std::env::temp_dir().join("kryhta_cli_test");
+    let dir = std::env::temp_dir().join("vuzol_cli_test");
     std::fs::create_dir_all(&dir).unwrap();
     let bad = dir.join("garbage.snap");
     std::fs::write(&bad, b"not a snapshot").unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_kryhta");
+    let bin = env!("CARGO_BIN_EXE_vuzol");
     let out = Command::new(bin)
         .arg("--resume")
         .arg(&bad)
@@ -57,13 +57,13 @@ fn resume_rejects_garbage_files() {
 
 #[test]
 fn record_then_replay_reproduces_the_run() {
-    let dir = std::env::temp_dir().join("kryhta_cli_test");
+    let dir = std::env::temp_dir().join("vuzol_cli_test");
     std::fs::create_dir_all(&dir).unwrap();
     let log = dir.join("run.klog");
     let script = dir.join("pure.js");
     std::fs::write(&script, "perform Print!(\"hi\"); 40 + 2").unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_kryhta");
+    let bin = env!("CARGO_BIN_EXE_vuzol");
 
     let rec = Command::new(bin)
         .arg("--record")
@@ -84,12 +84,12 @@ fn record_then_replay_reproduces_the_run() {
 
 #[test]
 fn replay_rejects_garbage_logs() {
-    let dir = std::env::temp_dir().join("kryhta_cli_test");
+    let dir = std::env::temp_dir().join("vuzol_cli_test");
     std::fs::create_dir_all(&dir).unwrap();
     let bad = dir.join("garbage.klog");
     std::fs::write(&bad, b"not a log").unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_kryhta");
+    let bin = env!("CARGO_BIN_EXE_vuzol");
     let out = Command::new(bin).arg("--replay").arg(&bad).output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("replay log"));
@@ -97,12 +97,12 @@ fn replay_rejects_garbage_logs() {
 
 #[test]
 fn fuel_flag_works_in_any_position() {
-    let dir = std::env::temp_dir().join("kryhta_cli_fuel");
+    let dir = std::env::temp_dir().join("vuzol_cli_fuel");
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("bounded.js");
     std::fs::write(&script, "let x = 0; while (x < 500) { x = x + 1; } x").unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_kryhta");
+    let bin = env!("CARGO_BIN_EXE_vuzol");
 
     // Flag AFTER the script path must still be honored.
     let out = Command::new(bin)

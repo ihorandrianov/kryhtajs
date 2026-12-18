@@ -1,20 +1,20 @@
 [package]
-name = "kryhta"
+name = "vuzol"
 version = "0.1.0"
 edition = "2024"
-description = "A tiny JavaScript engine with algebraic effects"
+description = "An effects-first language and durable workflow runtime"
 license = "MIT"
-keywords = ["javascript", "interpreter", "effects"]
+keywords = ["workflow", "interpreter", "effects"]
 categories = ["parser-implementations"]
 
 [lib]
-name = "kryhta"
+name = "vuzol"
 path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [[bin]]
-name = "kryhta"
-path = "src/bin/kryhta.rs"
+name = "vuzol"
+path = "src/bin/vuzol.rs"
 
 [features]
 default = []

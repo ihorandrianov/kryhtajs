@@ -1,8 +1,8 @@
-//! KryhtaJS REPL and CLI
+//! Vuzol REPL and CLI
 //!
 //! Uses Runtime with CEKH machine for direct AST interpretation.
 
-use kryhta::{JSError, JSValue, Result, RunOutcome, Runtime};
+use vuzol::{JSError, JSValue, Result, RunOutcome, Runtime};
 
 use std::io::{self, BufRead, Write};
 
@@ -83,14 +83,14 @@ fn main() -> Result<()> {
                 resume(path)
             }
             None => {
-                eprintln!("Error: Usage: kryhta --resume <file.snap>");
+                eprintln!("Error: Usage: vuzol --resume <file.snap>");
                 std::process::exit(1);
             }
         },
         Some("--record") => match (args.get(1), args.get(2)) {
             (Some(log), Some(script)) => record(log, script, fuel, memory),
             _ => {
-                eprintln!("Error: Usage: kryhta --record <file.klog> <script.js>");
+                eprintln!("Error: Usage: vuzol --record <file.vlog> <script.js>");
                 std::process::exit(1);
             }
         },
@@ -111,7 +111,7 @@ fn main() -> Result<()> {
                 replay_log(path)
             }
             None => {
-                eprintln!("Error: Usage: kryhta --replay <file.klog>");
+                eprintln!("Error: Usage: vuzol --replay <file.vlog>");
                 std::process::exit(1);
             }
         },
@@ -228,7 +228,7 @@ fn report_outcome(outcome: RunOutcome, runtime: &Runtime) {
 }
 
 fn repl() -> Result<()> {
-    println!("KryhtaJS v0.2.0 — крихта (Runtime)");
+    println!("Vuzol v0.1.0 — вузол (Runtime)");
     println!("Type 'exit' or Ctrl+D to quit\n");
 
     let stdin = io::stdin();

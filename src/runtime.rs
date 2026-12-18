@@ -12,6 +12,7 @@ use crate::host::{CallId, HostValue, PendingCall, RunOutcome};
 use crate::object::{Object, ObjectKind};
 use crate::parser::Parser;
 use crate::replay::{LogEvent, LogHeader, LogMode, LogWriter};
+use crate::storage::StorageRef;
 use crate::string_pool::{StrId, StringPool};
 use crate::value::{JSValue, ObjId};
 
@@ -94,6 +95,9 @@ pub struct Runtime {
     pub effects: HashMap<StrId, EffectKind>,
     /// Replay-log state. Off by default; see src/replay.rs.
     pub(crate) log: LogMode,
+    /// Backend for Snapshot! checkpoints, host checkpoints, and replay logs.
+    /// It is host configuration and is deliberately not serialized.
+    pub(crate) storage: StorageRef,
     pub(crate) meters: Meters,
     /// Slice quantum: max steps per scheduler slice. Always on.
     pub(crate) quantum: u64,
@@ -118,6 +122,11 @@ impl Runtime {
     }
 
     pub fn new() -> Self {
+        Self::with_storage(crate::storage::default_storage())
+    }
+
+    /// Create a runtime whose snapshots and replay logs use `storage`.
+    pub fn with_storage(storage: StorageRef) -> Self {
         let mut interpreter = CEKH::new();
         let effects = Self::builtin_effects(&mut interpreter.strings);
         Self {
@@ -131,6 +140,7 @@ impl Runtime {
             ast: AstArena::new(),
             effects,
             log: LogMode::Off,
+            storage,
             meters: Meters::new(),
             quantum: crate::fuel::DEFAULT_QUANTUM,
             steps_total: 0,
@@ -306,12 +316,31 @@ impl Runtime {
         crate::snapshot::read_runtime(bytes)
     }
 
+    /// Reconstruct a runtime from snapshot bytes and attach host-provided
+    /// storage for subsequent Snapshot! effects and replay logs.
+    pub fn from_snapshot_with_storage(bytes: &[u8], storage: StorageRef) -> Result<Runtime> {
+        let mut runtime = crate::snapshot::read_runtime(bytes)?;
+        runtime.storage = storage;
+        Ok(runtime)
+    }
+
+    /// Load a snapshot from `storage` and keep using that backend after
+    /// restoration. `key` is an opaque backend key, not necessarily a path.
+    pub fn load_snapshot(storage: StorageRef, key: &str) -> Result<Runtime> {
+        let bytes = storage.get(key).map_err(|e| {
+            JSError::Message(format!("snapshot: cannot read storage key '{key}': {e}"))
+        })?;
+        Self::from_snapshot_with_storage(&bytes, storage)
+    }
+
     /// Host-triggered checkpoint. Callable between runs — typically after
     /// `run_hosted` returned `Pending` — when `self.ast` holds the session AST.
-    pub fn snapshot(&mut self, path: &str) -> Result<()> {
+    pub fn snapshot(&mut self, key: &str) -> Result<()> {
         let ready = self.ready_queue.clone();
         let bytes = crate::snapshot::write_runtime(self, &ready);
-        crate::snapshot::write_snapshot_file(path, &bytes)
+        self.storage.put(key, &bytes).map_err(|e| {
+            JSError::Message(format!("Snapshot: cannot store key '{key}': {e}"))
+        })
     }
 
     /// Parse and run source against this runtime's persistent session state.
@@ -467,7 +496,7 @@ impl Runtime {
         self.ast = arena;
 
         if matches!(self.log, LogMode::Armed { .. }) {
-            let LogMode::Armed { path } = std::mem::replace(&mut self.log, LogMode::Off) else {
+            let LogMode::Armed { key } = std::mem::replace(&mut self.log, LogMode::Off) else {
                 unreachable!("checked by matches! above");
             };
             let header = LogHeader {
@@ -477,7 +506,11 @@ impl Runtime {
                 quantum: self.quantum,
                 memory: self.interpreter.heap.limit,
             };
-            self.log = LogMode::Recording(LogWriter::create(&path, &header)?);
+            self.log = LogMode::Recording(LogWriter::create(
+                self.storage.clone(),
+                &key,
+                &header,
+            )?);
         }
 
         let ast = std::mem::take(&mut self.ast);
@@ -991,13 +1024,13 @@ impl Runtime {
     }
 
     fn handle_snapshot(&mut self, args: Vec<JSValue>, ast: &AstArena) -> Result<EffectResult> {
-        let JSValue::String(path_id) = args.first().copied().unwrap_or(JSValue::Undefined) else {
-            return Err(JSError::type_error("Snapshot: expected file path string"));
+        let JSValue::String(key_id) = args.first().copied().unwrap_or(JSValue::Undefined) else {
+            return Err(JSError::type_error("Snapshot: expected storage key string"));
         };
-        let path = self
+        let key = self
             .interpreter
             .strings
-            .get(path_id)
+            .get(key_id)
             .unwrap_or("")
             .to_string();
 
@@ -1019,7 +1052,9 @@ impl Runtime {
             let prev_ast = std::mem::replace(&mut self.ast, ast.clone());
             let bytes = crate::snapshot::write_runtime(self, &ready);
             self.ast = prev_ast;
-            crate::snapshot::write_snapshot_file(&path, &bytes)?;
+            self.storage.put(&key, &bytes).map_err(|e| {
+                JSError::Message(format!("Snapshot: cannot store key '{key}': {e}"))
+            })?;
         }
 
         // The live run continues, seeing "saved".

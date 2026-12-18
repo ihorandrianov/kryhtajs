@@ -1,4 +1,4 @@
-//! WebAssembly bindings for KryhtaJS
+//! WebAssembly bindings for Vuzol
 //!
 //! Provides a simple evaluate(code) -> result API for browser usage.
 

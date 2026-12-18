@@ -5,10 +5,10 @@
 //!
 //! Run: cargo run --example replay_recover
 
-use kryhta::{HostValue, Result, RunOutcome, Runtime};
+use vuzol::{HostValue, Result, RunOutcome, Runtime};
 
 fn main() -> Result<()> {
-    let log = std::env::temp_dir().join("replay_recover.klog");
+    let log = std::env::temp_dir().join("replay_recover.vlog");
     let log = log.to_str().unwrap();
 
     // --- process one: record, answer one call, then "crash" ---

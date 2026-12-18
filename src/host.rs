@@ -30,7 +30,7 @@ pub enum RunOutcome {
     OutOfFuel { spent: u64 },
     /// The live heap exceeded the memory limit even after a forced GC.
     /// The run is parked between steps: raise_memory_limit + continue,
-    /// snapshot to disk, or drop the runtime.
+    /// store a snapshot, or drop the runtime.
     OutOfMemory { live: u64, limit: u64 },
 }
 

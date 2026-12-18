@@ -1,6 +1,6 @@
-//! KryhtaJS: A tiny JavaScript engine with algebraic effects
+//! Vuzol: an effects-first language and durable workflow runtime
 //!
-//! крихта (kryhta) — Ukrainian for "crumb"
+//! вузол (vuzol) — Ukrainian for "knot" or "node"
 //!
 //! This engine uses a CEKH machine (Control, Environment, Kontinuation, Handlers)
 //! for evaluation. The H component provides infrastructure for algebraic effects.
@@ -26,6 +26,7 @@ pub mod parser;
 pub mod replay;
 pub mod runtime;
 pub mod snapshot;
+pub mod storage;
 pub mod string_pool;
 pub mod value;
 
@@ -38,5 +39,6 @@ pub use error::{JSError, Result};
 pub use handler::{Handler, HandlerArena, HandlerId};
 pub use host::{CallId, HostValue, PendingCall, RunOutcome};
 pub use runtime::{BuiltinEffect, EffectKind, Runtime};
+pub use storage::{DurableStorage, FileSystemStorage, StorageError, StorageRef};
 pub use string_pool::{StrId, StringPool};
 pub use value::{JSValue, ObjId};
