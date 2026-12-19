@@ -44,9 +44,7 @@ pub enum Token<'a> {
     PlusPlus,
     MinusMinus,
     EqEq,
-    EqEqEq,
     BangEq,
-    BangEqEq,
     Lt,
     LtEq,
     Gt,
@@ -388,11 +386,13 @@ impl<'a> Lexer<'a> {
                 if self.peek() == Some('=') {
                     self.advance();
                     if self.peek() == Some('=') {
-                        self.advance();
-                        Ok(Token::EqEqEq)
-                    } else {
-                        Ok(Token::EqEq)
+                        return Err(JSError::syntax(
+                            "'===' is not supported, use '=='",
+                            self.start_line,
+                            self.start_column,
+                        ));
                     }
+                    Ok(Token::EqEq)
                 } else if self.peek() == Some('>') {
                     self.advance();
                     Ok(Token::Arrow)
@@ -405,11 +405,13 @@ impl<'a> Lexer<'a> {
                 if self.peek() == Some('=') {
                     self.advance();
                     if self.peek() == Some('=') {
-                        self.advance();
-                        Ok(Token::BangEqEq)
-                    } else {
-                        Ok(Token::BangEq)
+                        return Err(JSError::syntax(
+                            "'!==' is not supported, use '!='",
+                            self.start_line,
+                            self.start_column,
+                        ));
                     }
+                    Ok(Token::BangEq)
                 } else {
                     Ok(Token::Bang)
                 }

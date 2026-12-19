@@ -10,6 +10,6 @@ let f = perform Fork!(function() {
 // Blocking here lets the crasher run (and fail) before we resume.
 let r = perform Join!(f);
 match (r) {
-    {ok} => ok === 5,
+    {ok} => ok == 5,
     {err} => false
 }

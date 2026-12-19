@@ -75,7 +75,8 @@ or a fault:
   the clause's value becomes the block's result. A handler that never resumes
   behaves like `catch`, but a handler can also resume.
 - **Faults**, such as calling a non-function, passing the wrong number of
-  arguments, reading an unknown name, or performing an unknown effect, kill
+  arguments, reading an unknown name, testing a condition that is not a
+  boolean, adding a string to a number, or performing an unknown effect, kill
   the fiber. A fault in the root fiber ends the program. A fault in a child
   fiber comes back as `{err}` to the fiber that joins it.
 
@@ -86,12 +87,12 @@ let r = handle {
     "unreachable"
 } with {
     Fail!(msg, resume) -> msg
-};  // r === "boom"
+};  // r == "boom"
 
 // Fibers: Join returns the fiber's result or its error as a value
 let f = perform Fork!(function() { return 42 });
 match (perform Join!(f)) {
-    {ok} => ok,      // fiber returned: ok === 42
+    {ok} => ok,      // fiber returned: ok == 42
     {err} => 0       // fiber crashed: err is the reason
 }
 ```

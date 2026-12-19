@@ -10,6 +10,6 @@ let f = perform Fork!(function() {
 let r = perform Join!(f);
 
 match (r) {
-    {ok} => ok === 99 && x === 1,
+    {ok} => ok == 99 && x == 1,
     {err} => false
 }

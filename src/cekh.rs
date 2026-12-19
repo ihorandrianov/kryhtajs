@@ -9,6 +9,7 @@
 //! This design makes closures trivial (capture E) and enables
 //! first-class continuations for algebraic effects.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::arena::Arena;
@@ -229,33 +230,29 @@ impl CEKH {
             }
 
             Expr::Unary { op, operand } => {
-                // For increment/decrement on identifiers, we need to update the variable
-                let is_update = matches!(
-                    op,
-                    UnaryOp::PreInc | UnaryOp::PostInc | UnaryOp::PreDec | UnaryOp::PostDec
-                );
-                if is_update {
-                    if let Some(Expr::Identifier(name)) = ast.get_expr(operand) {
-                        // Read current value, then use UpdateVarK to update and return
-                        self.control = Control::Expr(operand);
-                        let is_pre = matches!(op, UnaryOp::PreInc | UnaryOp::PreDec);
-                        let is_inc = matches!(op, UnaryOp::PreInc | UnaryOp::PostInc);
-                        self.cont = self.conts.alloc(Kont::UpdateVarK {
-                            name,
-                            is_pre,
-                            is_inc,
-                            env: self.env,
-                            k: self.cont,
-                        });
-                    } else {
-                        // Non-identifier operand - just evaluate and apply (no side effect)
-                        self.control = Control::Expr(operand);
-                        self.cont = self.conts.alloc(Kont::UnaryK { op, k: self.cont });
-                    }
-                } else {
-                    self.control = Control::Expr(operand);
-                    self.cont = self.conts.alloc(Kont::UnaryK { op, k: self.cont });
-                }
+                self.control = Control::Expr(operand);
+                self.cont = self.conts.alloc(Kont::UnaryK { op, k: self.cont });
+            }
+
+            Expr::Update {
+                name,
+                is_pre,
+                is_inc,
+            } => {
+                let Some(old) = self.envs.lookup(self.env, name) else {
+                    return Err(self.name_fault("unknown name", name));
+                };
+                let symbol = if is_inc { "++" } else { "--" };
+                let Some(n) = old.as_float() else {
+                    return Err(JSError::Message(format!(
+                        "`{symbol}` takes a number, got {}",
+                        old.kind()
+                    )));
+                };
+                let new = self.number_value(if is_inc { n + 1.0 } else { n - 1.0 });
+                let assigned = self.envs.assign(self.env, name, new);
+                debug_assert!(assigned, "lookup found the name, so assign finds it too");
+                self.control = Control::Value(if is_pre { new } else { old });
             }
 
             Expr::Binary { op, left, right } => {
@@ -785,25 +782,11 @@ impl CEKH {
             }
 
             Kont::AndK { right, env, k } => {
-                if !self.is_truthy(val) {
-                    self.control = Control::Value(val);
-                    self.cont = k;
-                } else {
-                    self.control = Control::Expr(right);
-                    self.env = env;
-                    self.cont = k;
-                }
+                self.short_circuit(BinaryOp::And, val, right, env, k)?;
             }
 
             Kont::OrK { right, env, k } => {
-                if self.is_truthy(val) {
-                    self.control = Control::Value(val);
-                    self.cont = k;
-                } else {
-                    self.control = Control::Expr(right);
-                    self.env = env;
-                    self.cont = k;
-                }
+                self.short_circuit(BinaryOp::Or, val, right, env, k)?;
             }
 
             Kont::NullishK { right, env, k } => {
@@ -840,30 +823,6 @@ impl CEKH {
                     return Err(self.name_fault("cannot assign to undeclared name", name));
                 }
                 self.control = Control::Value(val);
-                self.cont = k;
-            }
-
-            Kont::UpdateVarK {
-                name,
-                is_pre,
-                is_inc,
-                env,
-                k,
-            } => {
-                // val is the current value of the variable
-                let old_val = val;
-                let n = self.to_number(old_val);
-                let new_n = if is_inc { n + 1.0 } else { n - 1.0 };
-                let new_val = self.number_value(new_n);
-
-                // Update the variable
-                if !self.envs.assign(env, name, new_val) {
-                    return Err(self.name_fault("cannot assign to undeclared name", name));
-                }
-
-                // Return old (post) or new (pre) value
-                let result = if is_pre { new_val } else { old_val };
-                self.control = Control::Value(result);
                 self.cont = k;
             }
 
@@ -924,7 +883,7 @@ impl CEKH {
             } => {
                 self.env = env;
                 self.cont = k;
-                if self.is_truthy(val) {
+                if condition(val)? {
                     if consequent.is_some() {
                         self.control = Control::Stmt(consequent);
                     } else {
@@ -945,7 +904,7 @@ impl CEKH {
             } => {
                 self.env = env;
                 self.cont = k;
-                if self.is_truthy(val) {
+                if condition(val)? {
                     self.control = Control::Expr(consequent);
                 } else {
                     self.control = Control::Expr(alternate);
@@ -953,7 +912,7 @@ impl CEKH {
             }
 
             Kont::WhileK { test, body, env, k } => {
-                if self.is_truthy(val) {
+                if condition(val)? {
                     self.control = Control::Stmt(body);
                     self.env = env;
                     self.cont = self.conts.alloc(Kont::WhileBodyK { test, body, env, k });
@@ -1006,7 +965,7 @@ impl CEKH {
                 env,
                 k,
             } => {
-                if self.is_truthy(val) {
+                if condition(val)? {
                     self.control = Control::Stmt(body);
                     self.env = env;
                     self.cont = self.conts.alloc(Kont::ForBodyK {
@@ -1575,7 +1534,7 @@ impl CEKH {
                 native_fn
                     .arity()
                     .check(args.len(), || format!("`Math.{}`", native_fn.name()))?;
-                let result = call_native(native_fn, &args, &self.strings);
+                let result = call_native(native_fn, &args)?;
                 self.control = Control::Value(result);
                 self.cont = k;
             }
@@ -1622,128 +1581,131 @@ impl CEKH {
 
     fn apply_unary(&mut self, op: UnaryOp, val: JSValue) -> Result<JSValue> {
         match op {
-            UnaryOp::Neg => {
-                let n = self.to_number(val);
-                Ok(JSValue::Float(-n))
-            }
-            UnaryOp::Plus => {
-                let n = self.to_number(val);
-                Ok(JSValue::Float(n))
-            }
-            UnaryOp::Not => Ok(JSValue::Bool(!self.is_truthy(val))),
-            UnaryOp::BitNot => {
-                let n = self.to_i32(val);
-                Ok(JSValue::Int(!n))
-            }
-            UnaryOp::PreInc | UnaryOp::PostInc => {
-                let n = self.to_number(val);
-                Ok(self.number_value(n + 1.0))
-            }
-            UnaryOp::PreDec | UnaryOp::PostDec => {
-                let n = self.to_number(val);
-                Ok(self.number_value(n - 1.0))
-            }
+            UnaryOp::Neg => Ok(JSValue::Float(-number_operand(op, val)?)),
+            UnaryOp::BitNot => Ok(JSValue::Int(!(number_operand(op, val)? as i32))),
+            UnaryOp::Not => match val {
+                JSValue::Bool(b) => Ok(JSValue::Bool(!b)),
+                _ => Err(JSError::Message(format!(
+                    "`!` takes a boolean, got {}",
+                    val.kind()
+                ))),
+            },
         }
+    }
+
+    /// `&&` and `||` after the left operand. A left operand that decides
+    /// the result is the result. Otherwise the right operand runs, and
+    /// `apply_binary` checks that it is a boolean too.
+    fn short_circuit(
+        &mut self,
+        op: BinaryOp,
+        left: JSValue,
+        right: ExprId,
+        env: EnvId,
+        k: ContId,
+    ) -> Result<()> {
+        let decides = boolean_operand(op, left)? == (op == BinaryOp::Or);
+        if decides {
+            self.control = Control::Value(left);
+            self.cont = k;
+        } else {
+            self.control = Control::Expr(right);
+            self.env = env;
+            self.cont = self.conts.alloc(Kont::BinaryRightK { op, left, k });
+        }
+        Ok(())
     }
 
     fn apply_binary(&mut self, op: BinaryOp, left: JSValue, right: JSValue) -> Result<JSValue> {
         match op {
             BinaryOp::Add => {
-                if matches!(left, JSValue::String(_)) || matches!(right, JSValue::String(_)) {
-                    let left_str = self.to_string(left);
-                    let right_str = self.to_string(right);
-                    let result = format!("{}{}", left_str, right_str);
-                    let str_id = self.strings.intern(&result);
-                    Ok(JSValue::String(str_id))
-                } else {
-                    let l = self.to_number(left);
-                    let r = self.to_number(right);
-                    Ok(self.number_value(l + r))
+                if let (JSValue::String(_), JSValue::String(_)) = (left, right) {
+                    let joined = self.to_string(left) + &self.to_string(right);
+                    return Ok(JSValue::String(self.strings.intern(&joined)));
+                }
+                match (left.as_float(), right.as_float()) {
+                    (Some(l), Some(r)) => Ok(self.number_value(l + r)),
+                    _ => Err(JSError::Message(format!(
+                        "cannot add {} and {}",
+                        left.kind(),
+                        right.kind()
+                    ))),
                 }
             }
             BinaryOp::Sub => {
-                let l = self.to_number(left);
-                let r = self.to_number(right);
-                Ok(self.number_value(l - r))
+                number_operands(op, left, right).map(|(l, r)| self.number_value(l - r))
             }
             BinaryOp::Mul => {
-                let l = self.to_number(left);
-                let r = self.to_number(right);
-                Ok(self.number_value(l * r))
+                number_operands(op, left, right).map(|(l, r)| self.number_value(l * r))
             }
-            BinaryOp::Div => {
-                let l = self.to_number(left);
-                let r = self.to_number(right);
-                Ok(JSValue::Float(l / r))
-            }
-            BinaryOp::Mod => {
-                let l = self.to_number(left);
-                let r = self.to_number(right);
-                Ok(JSValue::Float(l % r))
-            }
+            BinaryOp::Div => number_operands(op, left, right).map(|(l, r)| JSValue::Float(l / r)),
+            BinaryOp::Mod => number_operands(op, left, right).map(|(l, r)| JSValue::Float(l % r)),
             BinaryOp::Pow => {
-                let l = self.to_number(left);
-                let r = self.to_number(right);
-                Ok(JSValue::Float(l.powf(r)))
+                number_operands(op, left, right).map(|(l, r)| JSValue::Float(l.powf(r)))
             }
 
-            BinaryOp::Eq => Ok(JSValue::Bool(self.strict_equals(left, right))),
-            BinaryOp::Ne => Ok(JSValue::Bool(!self.strict_equals(left, right))),
-            BinaryOp::Lt => {
-                let l = self.to_number(left);
-                let r = self.to_number(right);
-                Ok(JSValue::Bool(l < r))
-            }
-            BinaryOp::Le => {
-                let l = self.to_number(left);
-                let r = self.to_number(right);
-                Ok(JSValue::Bool(l <= r))
-            }
-            BinaryOp::Gt => {
-                let l = self.to_number(left);
-                let r = self.to_number(right);
-                Ok(JSValue::Bool(l > r))
-            }
-            BinaryOp::Ge => {
-                let l = self.to_number(left);
-                let r = self.to_number(right);
-                Ok(JSValue::Bool(l >= r))
+            BinaryOp::Eq => self.equals(left, right).map(JSValue::Bool),
+            BinaryOp::Ne => self.equals(left, right).map(|equal| JSValue::Bool(!equal)),
+            BinaryOp::Lt => self
+                .compare(left, right)
+                .map(|o| JSValue::Bool(o.is_some_and(Ordering::is_lt))),
+            BinaryOp::Le => self
+                .compare(left, right)
+                .map(|o| JSValue::Bool(o.is_some_and(Ordering::is_le))),
+            BinaryOp::Gt => self
+                .compare(left, right)
+                .map(|o| JSValue::Bool(o.is_some_and(Ordering::is_gt))),
+            BinaryOp::Ge => self
+                .compare(left, right)
+                .map(|o| JSValue::Bool(o.is_some_and(Ordering::is_ge))),
+
+            BinaryOp::And | BinaryOp::Or => {
+                let l = boolean_operand(op, left)?;
+                let r = boolean_operand(op, right)?;
+                Ok(JSValue::Bool(if op == BinaryOp::And {
+                    l && r
+                } else {
+                    l || r
+                }))
             }
 
-            BinaryOp::BitAnd => {
-                let l = self.to_i32(left);
-                let r = self.to_i32(right);
-                Ok(JSValue::Int(l & r))
-            }
-            BinaryOp::BitOr => {
-                let l = self.to_i32(left);
-                let r = self.to_i32(right);
-                Ok(JSValue::Int(l | r))
-            }
-            BinaryOp::BitXor => {
-                let l = self.to_i32(left);
-                let r = self.to_i32(right);
-                Ok(JSValue::Int(l ^ r))
-            }
+            BinaryOp::BitAnd => int_operands(op, left, right).map(|(l, r)| JSValue::Int(l & r)),
+            BinaryOp::BitOr => int_operands(op, left, right).map(|(l, r)| JSValue::Int(l | r)),
+            BinaryOp::BitXor => int_operands(op, left, right).map(|(l, r)| JSValue::Int(l ^ r)),
             BinaryOp::Shl => {
-                let l = self.to_i32(left);
-                let r = self.to_i32(right) as u32 & 0x1f;
-                Ok(JSValue::Int(l << r))
+                int_operands(op, left, right).map(|(l, r)| JSValue::Int(l << (r as u32 & 0x1f)))
             }
             BinaryOp::Shr => {
-                let l = self.to_i32(left);
-                let r = self.to_i32(right) as u32 & 0x1f;
-                Ok(JSValue::Int(l >> r))
+                int_operands(op, left, right).map(|(l, r)| JSValue::Int(l >> (r as u32 & 0x1f)))
             }
-            BinaryOp::UShr => {
-                let l = self.to_i32(left) as u32;
-                let r = self.to_i32(right) as u32 & 0x1f;
-                Ok(JSValue::Int((l >> r) as i32))
-            }
+            BinaryOp::UShr => int_operands(op, left, right)
+                .map(|(l, r)| JSValue::Int(((l as u32) >> (r as u32 & 0x1f)) as i32)),
 
-            BinaryOp::And | BinaryOp::Or | BinaryOp::NullishCoalesce => {
-                unreachable!("Short-circuit operators handled in step_expr")
+            BinaryOp::NullishCoalesce => {
+                unreachable!("?? short-circuits in step_expr")
             }
+        }
+    }
+
+    /// `==` and `!=`. Values of different kinds fault instead of comparing
+    /// unequal. Match patterns use `strict_equals`, which does not fault.
+    fn equals(&self, left: JSValue, right: JSValue) -> Result<bool> {
+        if left.kind() != right.kind() {
+            return Err(compare_fault(left, right));
+        }
+        Ok(self.strict_equals(left, right))
+    }
+
+    /// `<`, `<=`, `>`, `>=` order two numbers or two strings. `None` is
+    /// an unordered pair, one with NaN, for which all four are false.
+    fn compare(&self, left: JSValue, right: JSValue) -> Result<Option<Ordering>> {
+        if let (JSValue::String(l), JSValue::String(r)) = (left, right) {
+            let text = |id| self.strings.get(id).unwrap_or("");
+            return Ok(Some(text(l).cmp(text(r))));
+        }
+        match (left.as_float(), right.as_float()) {
+            (Some(l), Some(r)) => Ok(l.partial_cmp(&r)),
+            _ => Err(compare_fault(left, right)),
         }
     }
 
@@ -1879,25 +1841,6 @@ impl CEKH {
         // keys on plain objects were a silent no-op through the Array-only
         // if-let — preserve that by doing nothing here).
         Ok(())
-    }
-
-    fn is_truthy(&self, val: JSValue) -> bool {
-        match val {
-            JSValue::Undefined | JSValue::Null => false,
-            JSValue::Bool(b) => b,
-            JSValue::Int(n) => n != 0,
-            JSValue::Float(f) => f != 0.0 && !f.is_nan(),
-            JSValue::String(str_id) => self
-                .strings
-                .get(str_id)
-                .map(|s| !s.is_empty())
-                .unwrap_or(false),
-            JSValue::Object(_)
-            | JSValue::Array(_)
-            | JSValue::Function(_)
-            | JSValue::Continuation(..)
-            | JSValue::Handler(_) => true,
-        }
     }
 
     fn to_number(&self, val: JSValue) -> f64 {
@@ -2274,19 +2217,6 @@ impl CEKH {
                 env,
                 k: new_k,
             },
-            Kont::UpdateVarK {
-                name,
-                is_pre,
-                is_inc,
-                env,
-                ..
-            } => Kont::UpdateVarK {
-                name,
-                is_pre,
-                is_inc,
-                env,
-                k: new_k,
-            },
             Kont::AssignMemberObjK {
                 property,
                 value,
@@ -2596,6 +2526,62 @@ impl CEKH {
             JSValue::Object(ObjId(math_id.index() as u32)),
         );
     }
+}
+
+/// The test of `if`, `while`, `for`, and `? :`.
+fn condition(val: JSValue) -> Result<bool> {
+    match val {
+        JSValue::Bool(b) => Ok(b),
+        _ => Err(JSError::Message(format!(
+            "condition must be a boolean, got {}",
+            val.kind()
+        ))),
+    }
+}
+
+fn boolean_operand(op: BinaryOp, val: JSValue) -> Result<bool> {
+    match val {
+        JSValue::Bool(b) => Ok(b),
+        _ => Err(JSError::Message(format!(
+            "`{}` takes booleans, got {}",
+            op.symbol(),
+            val.kind()
+        ))),
+    }
+}
+
+fn number_operand(op: UnaryOp, val: JSValue) -> Result<f64> {
+    val.as_float().ok_or_else(|| {
+        JSError::Message(format!(
+            "`{}` takes a number, got {}",
+            op.symbol(),
+            val.kind()
+        ))
+    })
+}
+
+fn number_operands(op: BinaryOp, left: JSValue, right: JSValue) -> Result<(f64, f64)> {
+    match (left.as_float(), right.as_float()) {
+        (Some(l), Some(r)) => Ok((l, r)),
+        _ => Err(JSError::Message(format!(
+            "`{}` takes numbers, got {} and {}",
+            op.symbol(),
+            left.kind(),
+            right.kind()
+        ))),
+    }
+}
+
+fn int_operands(op: BinaryOp, left: JSValue, right: JSValue) -> Result<(i32, i32)> {
+    number_operands(op, left, right).map(|(l, r)| (l as i32, r as i32))
+}
+
+fn compare_fault(left: JSValue, right: JSValue) -> JSError {
+    JSError::Message(format!(
+        "cannot compare {} with {}",
+        left.kind(),
+        right.kind()
+    ))
 }
 
 impl Default for CEKH {

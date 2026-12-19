@@ -23,6 +23,6 @@ while (i < 100) {
 
 let r = perform Join!(a);
 match (r) {
-    {ok} => ok.answer === 42,
+    {ok} => ok.answer == 42,
     {err} => false
 }

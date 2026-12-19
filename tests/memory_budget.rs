@@ -1,6 +1,12 @@
 use vuzol::host::RunOutcome;
 use vuzol::runtime::Runtime;
 
+/// Vuzol source for `decimal(n)`, the digits of a non-negative integer.
+/// The churn loops use it to build a distinct string per iteration, since
+/// `+` no longer turns a number into a string.
+const DECIMAL: &str = "let digits = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\"];\n\
+    function decimal(n) { return n < 10 ? digits[n] : decimal(Math.floor(n / 10)) + digits[n % 10]; }\n";
+
 const MB: u64 = 1024 * 1024;
 
 #[test]
@@ -37,11 +43,11 @@ fn garbage_churn_runs_indefinitely_under_a_modest_limit() {
     let mut rt = Runtime::new();
     rt.set_memory_limit(Some(4 * MB)).unwrap();
     let outcome = rt
-        .eval_hosted(
-            "let i = 0;\n\
-             while (i < 30000) { let s = \"x\" + i; let t = { a: s }; i = i + 1; }\n\
-             i;",
-        )
+        .eval_hosted(&format!(
+            "{DECIMAL}let i = 0;\n\
+             while (i < 30000) {{ let s = \"x\" + decimal(i); let t = {{ a: s }}; i = i + 1; }}\n\
+             i;"
+        ))
         .unwrap();
     let RunOutcome::Done(v) = outcome else {
         panic!("expected Done, got {outcome:?}");
@@ -222,12 +228,12 @@ fn swept_string_pool_survives_a_snapshot_round_trip() {
     // Churn strings so the pool has holes, then pend on a host call so
     // there is a mid-run point to snapshot.
     let outcome = rt
-        .eval_hosted(
-            "let i = 0;\n\
-             while (i < 20000) { let s = \"x\" + i; i = i + 1; }\n\
-             let keep = \"kept-\" + 42;\n\
-             perform Ask!(keep);",
-        )
+        .eval_hosted(&format!(
+            "{DECIMAL}let i = 0;\n\
+             while (i < 20000) {{ let s = \"x\" + decimal(i); i = i + 1; }}\n\
+             let keep = \"kept-\" + \"42\";\n\
+             perform Ask!(keep);"
+        ))
         .unwrap();
     let RunOutcome::Pending(calls) = outcome else {
         panic!("expected Pending, got {outcome:?}");

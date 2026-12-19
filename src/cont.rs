@@ -88,17 +88,6 @@ pub enum Kont {
         k: ContId,
     },
 
-    /// ++x, x++, --x, x-- on a variable
-    /// `is_pre` = true for ++x/--x, false for x++/x--
-    /// `is_inc` = true for ++, false for --
-    UpdateVarK {
-        name: StrId,
-        is_pre: bool,
-        is_inc: bool,
-        env: EnvId,
-        k: ContId,
-    },
-
     /// obj.prop = expr - evaluating obj
     AssignMemberObjK {
         property: StrId,
@@ -347,7 +336,6 @@ impl Kont {
             | Kont::IndexObjK { k, .. }
             | Kont::IndexKeyK { k, .. }
             | Kont::AssignVarK { k, .. }
-            | Kont::UpdateVarK { k, .. }
             | Kont::AssignMemberObjK { k, .. }
             | Kont::AssignMemberValK { k, .. }
             | Kont::AssignIndexObjK { k, .. }

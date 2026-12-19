@@ -103,7 +103,7 @@ let timeline = perform Snapshot!("asteria-mission.snap");
 
 perform Print!("");
 perform Print!("Checkpoint timeline:", timeline);
-if (timeline === "restored") {
+if (timeline == "restored") {
     perform Print!("Recovery control has assumed command.");
 } else {
     perform Print!("Primary control has committed the checkpoint.");

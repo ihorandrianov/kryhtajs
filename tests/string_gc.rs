@@ -1,15 +1,21 @@
 use vuzol::runtime::Runtime;
 
+/// Vuzol source for `decimal(n)`, the digits of a non-negative integer.
+/// The churn loops use it to build a distinct string per iteration, since
+/// `+` no longer turns a number into a string.
+const DECIMAL: &str = "let digits = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\"];\n\
+    function decimal(n) { return n < 10 ? digits[n] : decimal(Math.floor(n / 10)) + digits[n % 10]; }\n";
+
 #[test]
 fn garbage_strings_are_swept_and_slots_reused() {
     let mut rt = Runtime::new();
     // Each iteration builds a distinct string that is garbage by the next
     // iteration. Cont/env churn trips the GC threshold repeatedly, so the
     // pool must stay far below the ~20k distinct strings created.
-    rt.eval(
-        "let i = 0;\n\
-         while (i < 20000) { let s = \"x\" + i; i = i + 1; }",
-    )
+    rt.eval(&format!(
+        "{DECIMAL}let i = 0;\n\
+         while (i < 20000) {{ let s = \"x\" + decimal(i); i = i + 1; }}"
+    ))
     .unwrap();
     assert!(
         rt.interpreter.strings.len() < 5000,
@@ -22,10 +28,10 @@ fn garbage_strings_are_swept_and_slots_reused() {
 fn string_gc_is_deterministic_across_runs() {
     let mk = || {
         let mut rt = Runtime::new();
-        rt.eval(
-            "let i = 0;\n\
-             while (i < 5000) { let s = \"x\" + i; i = i + 1; }",
-        )
+        rt.eval(&format!(
+            "{DECIMAL}let i = 0;\n\
+             while (i < 5000) {{ let s = \"x\" + decimal(i); i = i + 1; }}"
+        ))
         .unwrap();
         rt.interpreter.strings.len()
     };
@@ -40,11 +46,11 @@ fn dynamic_object_keys_survive_gc() {
     let v = rt
         .eval(
             "let o = {};\n\
-             let key = \"k\" + 123;\n\
+             let key = \"k\" + \"123\";\n\
              o[key] = 42;\n\
              let i = 0;\n\
              while (i < 5000) { let t = { a: 1 }; i = i + 1; }\n\
-             o[\"k\" + 123];",
+             o[\"k\" + \"123\"];",
         )
         .unwrap();
     assert_eq!(v, vuzol::value::JSValue::Int(42));

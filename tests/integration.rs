@@ -343,6 +343,33 @@ fn relational_operators_fault_across_kinds() {
 }
 
 #[test]
+fn plus_adds_numbers_and_joins_strings() {
+    assert_eq!(run_js("1 + 2.5").unwrap(), JSValue::Float(3.5));
+    assert_eq!(
+        run_js("\"a\" + \"b\" == \"ab\"").unwrap(),
+        JSValue::Bool(true)
+    );
+}
+
+#[test]
+fn integers_and_floats_compare_as_numbers() {
+    assert_eq!(run_js("1 == 1.0").unwrap(), JSValue::Bool(true));
+    assert_eq!(run_js("2 != 2.5").unwrap(), JSValue::Bool(true));
+}
+
+#[test]
+fn logical_operators_skip_the_right_operand_when_the_left_decides() {
+    assert_eq!(run_js("false && 1").unwrap(), JSValue::Bool(false));
+    assert_eq!(run_js("true || 1").unwrap(), JSValue::Bool(true));
+}
+
+#[test]
+fn a_literal_pattern_of_another_kind_falls_through() {
+    let result = run_js("match (1) { \"1\" => \"text\", 1 => \"number\" } == \"number\"");
+    assert_eq!(result.unwrap(), JSValue::Bool(true));
+}
+
+#[test]
 fn strict_equality_spellings_are_syntax_errors() {
     assert_syntax_errors(&["1 === 1", "1 !== 2", "let a = 1; a === a"]);
 }
@@ -388,7 +415,7 @@ fn test_eval_survives_syntax_error() {
     runtime.eval("let msg = 'hello'").unwrap();
     assert!(runtime.eval("let ] nonsense").is_err());
     assert_eq!(
-        runtime.eval("msg === 'hello'").unwrap(),
+        runtime.eval("msg == 'hello'").unwrap(),
         JSValue::Bool(true),
         "session state must survive a failed parse"
     );
@@ -464,7 +491,7 @@ fn test_match_object_pattern_requires_keys() {
         let a = match ({err: "boom"}) { {ok} => 1, {err} => 2 };
         let b = match ({ok: 5}) { {ok} => ok, {err} => 0 };
         let c = match ({}) { {ok} => 1, {err} => 2, _ => 3 };
-        a === 2 && b === 5 && c === 3
+        a == 2 && b == 5 && c == 3
         "#,
         "match_object_pattern_requires_keys",
     );
@@ -493,7 +520,7 @@ fn test_handler_abort_replaces_catch() {
         } with {
             Fail!(msg, resume) -> msg
         };
-        r === "boom"
+        r == "boom"
         "#,
         "handler_abort_replaces_catch",
     );
@@ -718,7 +745,7 @@ fn test_snapshot_mid_resume_across_inner_handler() {
         let r = handle {
             let a = handle {
                 let x = perform Outer!();
-                if (x === 1) { perform Snapshot!("__SNAP_PATH__"); }
+                if (x == 1) { perform Snapshot!("__SNAP_PATH__"); }
                 x + perform Inner!()
             } with { Inner!(resume) -> resume(5) };
             a + 100
@@ -803,9 +830,7 @@ fn test_budgeted_subtasks_survive_recording_crash_and_recovery() {
                   let good = perform Fork!(() => perform Llm!(\"q\"), { fuel: 20000 });\n\
                   let rb = perform Join!(bad);\n\
                   let rg = perform Join!(good);\n\
-                  let verdict = \"runaway was not contained\";\n\
-                  if (rb.err) { verdict = rg.ok; }\n\
-                  verdict;";
+                  match (rb) { {err} => rg.ok, _ => \"runaway was not contained\" };";
 
     // "Process 1": record, run to the pending tool call, answer it
     // (write-ahead), then die before continuing.

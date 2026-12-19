@@ -5,14 +5,14 @@ let t1 = handle {
     perform Get!()
 } with {
     Get!(resume) -> resume(42)
-} === 42;
+} == 42;
 
 // Effect with argument
 let t2 = handle {
     perform Double!(21)
 } with {
     Double!(x, resume) -> resume(x * 2)
-} === 42;
+} == 42;
 
 // Multiple performs
 let t3 = handle {
@@ -21,7 +21,7 @@ let t3 = handle {
     a + b
 } with {
     Get!(resume) -> resume(10)
-} === 20;
+} == 20;
 
 // Sequential effects
 let t4 = handle {
@@ -31,7 +31,7 @@ let t4 = handle {
 } with {
     Get!(resume) -> resume(5),
     Put!(v, resume) -> resume(v * 2)
-} === 5;
+} == 5;
 
 // Return clause
 let t5 = handle {
@@ -39,7 +39,7 @@ let t5 = handle {
 } with {
     Get!(resume) -> resume(10),
     return(x) -> x * 2
-} === 20;
+} == 20;
 
 // Effect in function
 function useEffect() {
@@ -49,7 +49,7 @@ let t6 = handle {
     useEffect() + useEffect()
 } with {
     Get!(resume) -> resume(7)
-} === 14;
+} == 14;
 
 // Nested handle
 let t7 = handle {
@@ -60,14 +60,14 @@ let t7 = handle {
     }
 } with {
     Outer!(resume) -> resume(100)
-} === 100;
+} == 100;
 
 // Effect with multiple args
 let t8 = handle {
     perform Add!(3, 4)
 } with {
     Add!(a, b, resume) -> resume(a + b)
-} === 7;
+} == 7;
 
 // State-like pattern
 let t9 = handle {
@@ -79,7 +79,7 @@ let t9 = handle {
     Inc!(resume) -> (s) => resume(undefined)(s + 1),
     Read!(resume) -> (s) => resume(s)(s),
     return(x) -> (s) => x
-}(0) === 3;
+}(0) == 3;
 
 // Mutable cell pattern
 let t10 = handle {
@@ -91,6 +91,6 @@ let t10 = handle {
     Set!(v, resume) -> (s) => resume(undefined)(v),
     Read!(resume) -> (s) => resume(s)(s),
     return(x) -> (s) => x
-}(0) === 20;
+}(0) == 20;
 
 t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8 && t9 && t10

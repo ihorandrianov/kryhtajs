@@ -133,17 +133,50 @@ pub enum BinaryOp {
     NullishCoalesce,
 }
 
+impl BinaryOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Mul => "*",
+            BinaryOp::Div => "/",
+            BinaryOp::Mod => "%",
+            BinaryOp::Pow => "**",
+            BinaryOp::Eq => "==",
+            BinaryOp::Ne => "!=",
+            BinaryOp::Lt => "<",
+            BinaryOp::Le => "<=",
+            BinaryOp::Gt => ">",
+            BinaryOp::Ge => ">=",
+            BinaryOp::And => "&&",
+            BinaryOp::Or => "||",
+            BinaryOp::BitAnd => "&",
+            BinaryOp::BitOr => "|",
+            BinaryOp::BitXor => "^",
+            BinaryOp::Shl => "<<",
+            BinaryOp::Shr => ">>",
+            BinaryOp::UShr => ">>>",
+            BinaryOp::NullishCoalesce => "??",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum UnaryOp {
     Neg,
     Not,
     BitNot,
-    Plus,
-    PreInc,
-    PreDec,
-    PostInc,
-    PostDec,
+}
+
+impl UnaryOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            UnaryOp::Neg => "-",
+            UnaryOp::Not => "!",
+            UnaryOp::BitNot => "~",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -164,6 +197,12 @@ pub enum Expr {
     Unary {
         op: UnaryOp,
         operand: ExprId,
+    },
+    /// `++x`, `x++`, `--x`, `x--`. Only a variable can be updated.
+    Update {
+        name: StrId,
+        is_pre: bool,
+        is_inc: bool,
     },
     Call {
         callee: ExprId,

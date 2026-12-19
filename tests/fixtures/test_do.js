@@ -1,14 +1,14 @@
 // Test do block expressions
 
 // Basic do block
-let t1 = do { 42 } === 42;
+let t1 = do { 42 } == 42;
 
 // Do with statements
 let t2 = do {
     let a = 1;
     let b = 2;
     a + b
-} === 3;
+} == 3;
 
 // Do with loop
 let t3 = do {
@@ -19,7 +19,7 @@ let t3 = do {
         i = i + 1;
     }
     sum
-} === 15;
+} == 15;
 
 // Nested do
 let t4 = do {
@@ -28,7 +28,7 @@ let t4 = do {
         x * 2
     };
     inner + 5
-} === 25;
+} == 25;
 
 // Do in function
 function compute(n) {
@@ -42,11 +42,11 @@ function compute(n) {
         result
     };
 }
-let t5 = compute(5) === 120;
+let t5 = compute(5) == 120;
 
 // Do as argument
 function double(x) { return x * 2; }
-let t6 = double(do { 3 + 4 }) === 14;
+let t6 = double(do { 3 + 4 }) == 14;
 
 // Do with conditional
 let t7 = do {
@@ -55,18 +55,18 @@ let t7 = do {
         x = x * 2;
     }
     x
-} === 20;
+} == 20;
 
 // Do returning object/array
 let t8 = do {
     let obj = {a: 1, b: 2};
     obj.a + obj.b
-} === 3;
+} == 3;
 
 let t9 = do {
     let arr = [1, 2, 3];
     arr[0] + arr[2]
-} === 4;
+} == 4;
 
 // Complex nesting
 let t10 = do {
@@ -78,6 +78,6 @@ let t10 = do {
         };
     }
     result
-} === 9;
+} == 9;
 
 t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8 && t9 && t10

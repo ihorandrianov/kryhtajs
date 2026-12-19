@@ -449,8 +449,8 @@ impl<'a> Parser<'a> {
         let mut left = self.parse_comparison()?;
         loop {
             let op = match &self.current {
-                Token::EqEqEq | Token::EqEq => BinaryOp::Eq,
-                Token::BangEqEq | Token::BangEq => BinaryOp::Ne,
+                Token::EqEq => BinaryOp::Eq,
+                Token::BangEq => BinaryOp::Ne,
                 _ => break,
             };
             self.advance()?;
@@ -511,48 +511,52 @@ impl<'a> Parser<'a> {
 
     fn parse_unary(&mut self) -> Result<ExprId> {
         let op = match &self.current {
-            Token::Minus => Some(UnaryOp::Neg),
-            Token::Plus => Some(UnaryOp::Plus),
-            Token::Bang => Some(UnaryOp::Not),
-            Token::Tilde => Some(UnaryOp::BitNot),
-            Token::PlusPlus => Some(UnaryOp::PreInc),
-            Token::MinusMinus => Some(UnaryOp::PreDec),
-            _ => None,
+            Token::Minus => UnaryOp::Neg,
+            Token::Bang => UnaryOp::Not,
+            Token::Tilde => UnaryOp::BitNot,
+            Token::Plus => {
+                return Err(JSError::syntax(
+                    "unary '+' is not supported",
+                    self.lexer.line(),
+                    self.lexer.column(),
+                ));
+            }
+            Token::PlusPlus | Token::MinusMinus => {
+                let is_inc = self.check(&Token::PlusPlus);
+                self.advance()?;
+                let operand = self.parse_unary()?;
+                return self.update(operand, true, is_inc);
+            }
+            _ => return self.parse_postfix(),
         };
-
-        if let Some(op) = op {
-            self.advance()?;
-            let operand = self.parse_unary()?;
-            return Ok(self.arena.alloc_expr(Expr::Unary { op, operand }));
-        }
-
-        self.parse_postfix()
+        self.advance()?;
+        let operand = self.parse_unary()?;
+        Ok(self.arena.alloc_expr(Expr::Unary { op, operand }))
     }
 
     fn parse_postfix(&mut self) -> Result<ExprId> {
         let mut expr = self.parse_call()?;
-
-        loop {
-            match &self.current {
-                Token::PlusPlus => {
-                    self.advance()?;
-                    expr = self.arena.alloc_expr(Expr::Unary {
-                        op: UnaryOp::PostInc,
-                        operand: expr,
-                    });
-                }
-                Token::MinusMinus => {
-                    self.advance()?;
-                    expr = self.arena.alloc_expr(Expr::Unary {
-                        op: UnaryOp::PostDec,
-                        operand: expr,
-                    });
-                }
-                _ => break,
-            }
+        while matches!(self.current, Token::PlusPlus | Token::MinusMinus) {
+            let is_inc = self.check(&Token::PlusPlus);
+            self.advance()?;
+            expr = self.update(expr, false, is_inc)?;
         }
-
         Ok(expr)
+    }
+
+    fn update(&mut self, operand: ExprId, is_pre: bool, is_inc: bool) -> Result<ExprId> {
+        let Some(Expr::Identifier(name)) = self.arena.get_expr(operand) else {
+            return Err(JSError::syntax(
+                "'++' and '--' only update a variable",
+                self.lexer.line(),
+                self.lexer.column(),
+            ));
+        };
+        Ok(self.arena.alloc_expr(Expr::Update {
+            name,
+            is_pre,
+            is_inc,
+        }))
     }
 
     fn parse_call(&mut self) -> Result<ExprId> {
@@ -1234,7 +1238,7 @@ impl<'a> Parser<'a> {
                 return_body,
             }))
         } else {
-            // Use parse_call to avoid consuming binary operators like ===
+            // Use parse_call to avoid consuming binary operators like ==
             let handler = self.parse_call()?;
             Ok(self.arena.alloc_expr(Expr::HandleWith { body, handler }))
         }

@@ -69,7 +69,7 @@ The guest-visible value kinds are:
 - `undefined`
 - `null`
 - booleans
-- signed 32-bit integers and 64-bit floating-point numbers
+- numbers, stored as signed 32-bit integers or 64-bit floating-point values
 - strings
 - objects
 - arrays
@@ -77,9 +77,10 @@ The guest-visible value kinds are:
 - handlers
 - captured continuations supplied to effect clauses
 
-The following values are falsy: `undefined`, `null`, `false`, numeric zero,
-`NaN`, and the empty string. All objects, arrays, functions, handlers, and
-continuations are truthy.
+No value is truthy or falsy. A condition must be `true` or `false`, and any
+other value faults the fiber. For example, `if (1) {}` faults with
+`condition must be a boolean, got number`. Operators never convert a value to
+another kind. Integers and floats are one kind, `number`.
 
 There is no `typeof` operator and no `this`. Both are syntax errors.
 
@@ -185,7 +186,7 @@ without `return` produces `undefined`.
 
 Vuzol supports `if`/`else`, `while`, classic three-part `for`, `break`,
 `continue`, `return`, and the conditional expression `test ? yes : no`.
-`for...in` and `for...of` are not supported.
+Each test must be a boolean. `for...in` and `for...of` are not supported.
 
 `do` turns a block into an expression. Its final unterminated expression is
 the block's value:
@@ -215,30 +216,50 @@ Supported operators, from lower to higher precedence, are:
 | Conditional | `? :` |
 | Logical OR | `||` |
 | Logical AND | `&&` |
-| Equality | `==`, `===`, `!=`, `!==` |
+| Equality | `==`, `!=` |
 | Comparison | `<`, `<=`, `>`, `>=` |
 | Additive | `+`, `-` |
 | Multiplicative | `*`, `/`, `%`, `**` |
-| Prefix | `+`, `-`, `!`, `~`, `++`, `--` |
+| Prefix | `-`, `!`, `~`, `++`, `--` |
 | Postfix | `++`, `--` |
 | Access and call | `.`, `[]`, `()` |
 
-`&&` and `||` short-circuit and return operand values. `+` concatenates when
-either operand is a string and performs numeric addition otherwise. Other
-arithmetic and relational operators convert operands to numbers.
+Operators never convert their operands. An operand of the wrong kind faults
+the fiber, and the message names the operator or the kinds involved:
 
-Both loose-looking and strict-looking equality spellings currently perform
-the same strict comparison: `==` is identical to `===`, and `!=` is identical
-to `!==`. Integers and floats compare numerically with one another, but values
-of unrelated kinds are never coerced for equality.
+- `!` takes a boolean. `&&` and `||` take booleans and return a boolean. They
+  short-circuit, so `false && x` and `true || x` do not evaluate `x`. When
+  the right operand is evaluated, it must be a boolean too.
+- `+` adds two numbers or joins two strings. Any other pair faults, so
+  `"total: " + 3` faults with `cannot add string and number`. To print text
+  next to a number, pass both to `Print!`, as in
+  `perform Print!("total:", 3)`.
+- `-`, `*`, `/`, `%`, `**`, unary `-`, and `~` take numbers. For example,
+  `"6" - 1` faults with `` `-` takes numbers, got string and number ``.
+- `<`, `<=`, `>`, and `>=` take two numbers or two strings. Strings compare
+  by Unicode code point, so `"10" < "9"` is `true`.
+- `==` and `!=` take two values of the same kind. Numbers compare by value,
+  so `1 == 1.0` is `true`. Strings compare by content. Objects, arrays,
+  functions, handlers, and continuations compare by identity. Values of
+  different kinds fault instead of comparing unequal: `1 == "1"` faults with
+  `cannot compare number with string`, and so does `undefined == null`.
+
+`===`, `!==`, and unary `+` are syntax errors. Use `==` and `!=`.
+
+```vuzol
+let total = 2 + 3;
+perform Print!("total:", total);
+"a" + "b" == "ab" && "10" < "9" && 1 == 1.0
+```
 
 Unlike JavaScript, `**` currently shares precedence and left associativity
 with `*`, `/`, and `%`. Use parentheses when chaining exponentiation.
 
 Compound assignments, binary bitwise operators, shifts, nullish coalescing,
 optional chaining, and the comma operator are not currently parsed. Unary
-bitwise NOT (`~`) is supported. Increment and decrement mutate identifiers;
-using them on another expression computes a value without updating the source.
+bitwise NOT (`~`) is supported. `++` and `--` update a variable that holds a
+number. Any other value in the variable faults, and applying them to anything
+but a variable name, such as `point.x++`, is a syntax error.
 
 ## Pattern matching
 
@@ -263,6 +284,10 @@ Patterns may be:
 - an `undefined`, `null`, boolean, number, or string literal
 - an exact-length array pattern such as `[head, tail]`
 - a structural object pattern such as `{ok}` or `{point: {x, y}}`
+
+A literal pattern matches a value of the same kind that `==` finds equal. A
+value of another kind does not fault. It fails to match, and the next arm is
+tried, so `match (1) { "1" => "text", 1 => "number" }` is `"number"`.
 
 Object patterns require every named property to exist but allow additional
 properties. This makes `{ok}` and `{err}` useful discriminators. Array patterns
@@ -349,8 +374,10 @@ Vuzol intentionally has no `try`, `catch`, or `throw`:
   `{err: reason}`, inspected with `match`.
 - Recoverable failures are effects. A handler may resume with a fallback or
   abort the handled block by returning without calling `resume`.
-- Faults include calling a non-function, failing to match, and performing an
-  unhandled effect. A fault kills the current fiber.
+- Faults include calling a non-function, failing to match, applying an
+  operator to a value of the wrong kind, testing a condition that is not a
+  boolean, and performing an unhandled effect. A fault kills the current
+  fiber.
 
 A root-fiber fault ends the run. A child-fiber fault is contained and appears
 as `{err: reason}` when joined.
@@ -427,7 +454,7 @@ and pending host calls.
 ```vuzol,no_run
 let timeline = perform Snapshot!("runs/job-42/checkpoint");
 
-if (timeline === "restored") {
+if (timeline == "restored") {
     perform Print!("recovered at the checkpoint");
 }
 ```
@@ -469,7 +496,9 @@ The `Math` global currently provides:
   `cos`, `log`, `exp`, `trunc`, `sign`
 - two-argument functions: `pow`, `min`, `max`
 
-A call with a different number of arguments faults the fiber.
+A call with a different number of arguments faults the fiber. Every argument
+must be a number, so `Math.floor("3")` faults with
+`` `Math.floor` takes numbers, got string ``.
 
 There is no ambient clock, randomness, filesystem, network, or process API.
 Those operations must be explicit host effects, which keeps execution
@@ -493,6 +522,9 @@ The following table is a product boundary, not merely a missing-feature list:
 | `var`, `this`, `typeof` | Removed; each is a syntax error |
 | Implicit globals and reading undeclared names | Removed; each faults the fiber |
 | Missing and extra call arguments | Removed; a count mismatch faults the fiber |
+| Truthiness | Removed; conditions, `!`, `&&`, and `||` take booleans |
+| Implicit conversion in operators | Removed; an operand of the wrong kind faults the fiber |
+| `===`, `!==`, unary `+` | Removed; each is a syntax error |
 | Destructuring declarations, spread, rest | Not supported |
 | Template strings, regex literals, symbols, bigint | Not supported |
 | Optional chaining and nullish coalescing | Not supported |

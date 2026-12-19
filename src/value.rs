@@ -1,5 +1,7 @@
 //! JavaScript value representation
 
+use std::fmt;
+
 use crate::arena::ArenaId;
 use crate::object::Object;
 use crate::string_pool::StrId;
@@ -38,34 +40,55 @@ pub enum JSValue {
     Continuation(ContId, EnvId, ContId),
 }
 
-impl JSValue {
-    pub fn is_truthy(&self) -> bool {
-        match self {
-            JSValue::Undefined | JSValue::Null => false,
-            JSValue::Bool(b) => *b,
-            JSValue::Int(n) => *n != 0,
-            JSValue::Float(f) => *f != 0.0 && !f.is_nan(),
-            JSValue::String(s) => s.0 != 0,
-            JSValue::Object(_) | JSValue::Function(_) | JSValue::Array(_) => true,
-            JSValue::Continuation(..) => true,
-            JSValue::Handler(_) => true,
-        }
-    }
+/// What the operators tell apart. `Int` and `Float` are one kind, `number`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Undefined,
+    Null,
+    Boolean,
+    Number,
+    String,
+    Object,
+    Array,
+    Function,
+    Handler,
+    Continuation,
+}
 
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Kind::Undefined => "undefined",
+            Kind::Null => "null",
+            Kind::Boolean => "boolean",
+            Kind::Number => "number",
+            Kind::String => "string",
+            Kind::Object => "object",
+            Kind::Array => "array",
+            Kind::Function => "function",
+            Kind::Handler => "handler",
+            Kind::Continuation => "continuation",
+        })
+    }
+}
+
+impl JSValue {
     pub fn is_nullish(&self) -> bool {
         matches!(self, JSValue::Undefined | JSValue::Null)
     }
 
-    pub fn type_of(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> Kind {
         match self {
-            JSValue::Undefined => "undefined",
-            JSValue::Null => "object",
-            JSValue::Bool(_) => "boolean",
-            JSValue::Int(_) | JSValue::Float(_) => "number",
-            JSValue::String(_) => "string",
-            JSValue::Object(_) | JSValue::Array(_) => "object",
-            JSValue::Function(_) | JSValue::Continuation(..) => "function",
-            JSValue::Handler(_) => "handler",
+            JSValue::Undefined => Kind::Undefined,
+            JSValue::Null => Kind::Null,
+            JSValue::Bool(_) => Kind::Boolean,
+            JSValue::Int(_) | JSValue::Float(_) => Kind::Number,
+            JSValue::String(_) => Kind::String,
+            JSValue::Object(_) => Kind::Object,
+            JSValue::Array(_) => Kind::Array,
+            JSValue::Function(_) => Kind::Function,
+            JSValue::Handler(_) => Kind::Handler,
+            JSValue::Continuation(..) => Kind::Continuation,
         }
     }
 

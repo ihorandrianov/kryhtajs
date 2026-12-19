@@ -720,11 +720,6 @@ fn read_unary_op(r: &mut ByteReader) -> Result<UnaryOp> {
         0 => UnaryOp::Neg,
         1 => UnaryOp::Not,
         2 => UnaryOp::BitNot,
-        3 => UnaryOp::Plus,
-        4 => UnaryOp::PreInc,
-        5 => UnaryOp::PreDec,
-        6 => UnaryOp::PostInc,
-        7 => UnaryOp::PostDec,
         tag => {
             return Err(JSError::Message(format!(
                 "snapshot: bad unary op tag {tag}"
@@ -791,20 +786,6 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
         Kont::AssignVarK { name, env, k } => {
             w.u8(10);
             w.u32(name.0);
-            w.u32(env.index() as u32);
-            w.u32(k.index() as u32);
-        }
-        Kont::UpdateVarK {
-            name,
-            is_pre,
-            is_inc,
-            env,
-            k,
-        } => {
-            w.u8(11);
-            w.u32(name.0);
-            w.bool_(*is_pre);
-            w.bool_(*is_inc);
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
         }
@@ -1174,13 +1155,6 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
             env: EnvId::new(r.u32()?),
             k: ContId::new(r.u32()?),
         },
-        11 => Kont::UpdateVarK {
-            name: StrId(r.u32()?),
-            is_pre: r.bool_()?,
-            is_inc: r.bool_()?,
-            env: EnvId::new(r.u32()?),
-            k: ContId::new(r.u32()?),
-        },
         12 => Kont::AssignMemberObjK {
             property: StrId(r.u32()?),
             value: ExprId(r.u32()?),
@@ -1404,6 +1378,16 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
             w.u8(9);
             write_unary_op(w, *op);
             w.u32(operand.0);
+        }
+        Expr::Update {
+            name,
+            is_pre,
+            is_inc,
+        } => {
+            w.u8(26);
+            w.u32(name.0);
+            w.bool_(*is_pre);
+            w.bool_(*is_inc);
         }
         Expr::Call {
             callee,
@@ -1636,6 +1620,11 @@ fn read_expr(r: &mut ByteReader) -> Result<Expr> {
         25 => Expr::HandleWith {
             body: ExprId(r.u32()?),
             handler: ExprId(r.u32()?),
+        },
+        26 => Expr::Update {
+            name: StrId(r.u32()?),
+            is_pre: r.bool_()?,
+            is_inc: r.bool_()?,
         },
         tag => return Err(JSError::Message(format!("snapshot: bad expr tag {tag}"))),
     })
@@ -1981,7 +1970,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 6;
+pub const VERSION: u8 = 7;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();
@@ -2729,16 +2718,7 @@ mod tests {
         for op in bin_ops {
             write_binary_op(&mut w, op);
         }
-        let unary_ops = [
-            UnaryOp::Neg,
-            UnaryOp::Not,
-            UnaryOp::BitNot,
-            UnaryOp::Plus,
-            UnaryOp::PreInc,
-            UnaryOp::PreDec,
-            UnaryOp::PostInc,
-            UnaryOp::PostDec,
-        ];
+        let unary_ops = [UnaryOp::Neg, UnaryOp::Not, UnaryOp::BitNot];
         for op in unary_ops {
             write_unary_op(&mut w, op);
         }
@@ -2797,13 +2777,6 @@ mod tests {
                 k,
             },
             Kont::AssignVarK { name, env, k },
-            Kont::UpdateVarK {
-                name,
-                is_pre: true,
-                is_inc: false,
-                env,
-                k,
-            },
             Kont::AssignMemberObjK {
                 property: name,
                 value: e,
@@ -2962,7 +2935,7 @@ mod tests {
             Kont::HandleWithK { body: e3, env, k },
         ];
 
-        assert_eq!(variants.len(), 40, "expected all 40 Kont variants covered");
+        assert_eq!(variants.len(), 39, "expected all 39 Kont variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -3005,6 +2978,11 @@ mod tests {
             Expr::Unary {
                 op: UnaryOp::Neg,
                 operand: e,
+            },
+            Expr::Update {
+                name,
+                is_pre: false,
+                is_inc: true,
             },
             Expr::Call {
                 callee: e,
@@ -3082,7 +3060,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(variants.len(), 25, "expected all 25 Expr variants covered");
+        assert_eq!(variants.len(), 26, "expected all 26 Expr variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -3214,7 +3192,7 @@ mod tests {
         let mut rt2 = Runtime::from_snapshot(&bytes).unwrap();
         // restored session state is fully usable: closure + heap survive
         assert_eq!(
-            rt2.eval("state.count === 42 && inc(1) === 2").unwrap(),
+            rt2.eval("state.count == 42 && inc(1) == 2").unwrap(),
             crate::JSValue::Bool(true)
         );
     }

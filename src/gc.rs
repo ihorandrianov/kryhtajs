@@ -254,7 +254,7 @@ impl GC {
                 self.work_list.push(WorkItem::Cont(k));
             }
 
-            Kont::AssignVarK { env, k, .. } | Kont::UpdateVarK { env, k, .. } => {
+            Kont::AssignVarK { env, k, .. } => {
                 self.work_list.push(WorkItem::Env(env));
                 self.work_list.push(WorkItem::Cont(k));
             }

@@ -12,7 +12,7 @@ use crate::storage::StorageRef;
 // Legacy wire identifier retained so logs created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub(crate) const LOG_MAGIC: &[u8; 4] = b"KRLG";
-pub(crate) const LOG_VERSION: u8 = 4;
+pub(crate) const LOG_VERSION: u8 = 5;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LogHeader {
@@ -746,7 +746,9 @@ mod tests {
         // both host answer orderings, proving StrId reuse is
         // schedule-independent, not just GC-free-path independent.
         use crate::host::{HostValue, RunOutcome, to_host_value};
-        let source = "let w = 0; while (w < 5000) { let s = \"x\" + w; w = w + 1; }\n\
+        let source = "let digits = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\"];\n\
+                      function decimal(n) { return n < 10 ? digits[n] : decimal(Math.floor(n / 10)) + digits[n % 10]; }\n\
+                      let w = 0; while (w < 5000) { let s = \"x\" + decimal(w); w = w + 1; }\n\
                       let a = perform Fork!(() => perform Ask!(\"first\"));\n\
                       let b = perform Fork!(() => perform Ask!(\"second\"));\n\
                       let ra = perform Join!(a);\n\
