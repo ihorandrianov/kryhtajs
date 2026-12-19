@@ -190,11 +190,15 @@ impl Env {
         }
     }
 
-    /// Create an environment with a slice of bindings (avoids HashMap allocation)
-    pub fn with_binding_slice(bindings: &[(StrId, JSValue)], parent: Option<EnvId>) -> Self {
-        if bindings.len() <= SMALL_ENV_CAPACITY {
+    /// Create an environment from name-value pairs. A small frame stays
+    /// inline; only a large one allocates its map.
+    pub fn with_pairs(
+        pairs: impl ExactSizeIterator<Item = (StrId, JSValue)>,
+        parent: Option<EnvId>,
+    ) -> Self {
+        if pairs.len() <= SMALL_ENV_CAPACITY {
             let mut small_bindings = Bindings::new();
-            for &(k, v) in bindings {
+            for (k, v) in pairs {
                 small_bindings.insert(k, v);
             }
             Self {
@@ -202,7 +206,7 @@ impl Env {
                 parent,
             }
         } else {
-            let map: HashMap<_, _> = bindings.iter().copied().collect();
+            let map: HashMap<_, _> = pairs.collect();
             Self {
                 bindings: Bindings::Large(map),
                 parent,
@@ -303,16 +307,19 @@ impl EnvArena {
         self.arena.alloc(Env::with_bindings(bindings, Some(parent)))
     }
 
-    /// Allocate a new environment with bindings from a slice (avoids HashMap allocation)
-    pub fn extend_with_slice(&mut self, parent: EnvId, bindings: &[(StrId, JSValue)]) -> EnvId {
-        self.arena
-            .alloc(Env::with_binding_slice(bindings, Some(parent)))
+    /// Allocate a new environment with bindings from name-value pairs
+    pub fn extend_with_pairs(
+        &mut self,
+        parent: EnvId,
+        pairs: impl ExactSizeIterator<Item = (StrId, JSValue)>,
+    ) -> EnvId {
+        self.arena.alloc(Env::with_pairs(pairs, Some(parent)))
     }
 
     /// Create a child environment with a single binding
     pub fn bind(&mut self, parent: EnvId, name: StrId, value: JSValue) -> EnvId {
         self.arena
-            .alloc(Env::with_binding_slice(&[(name, value)], Some(parent)))
+            .alloc(Env::with_pairs([(name, value)].into_iter(), Some(parent)))
     }
 
     /// Look up a variable, walking the environment chain

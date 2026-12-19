@@ -9,6 +9,7 @@
 pub mod wasm;
 
 pub mod arena;
+pub(crate) mod arity;
 pub mod ast;
 pub mod builtins;
 pub mod cekh;

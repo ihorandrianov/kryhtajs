@@ -168,10 +168,14 @@ let counter = makeCounter(10);
 counter() + square(4)
 ```
 
-Functions are lexical closures. Missing arguments become `undefined`; extra
-arguments are ignored. The current runtime binds at most the first eight
-declared parameters. There is no `arguments` object, rest parameter, default
-parameter, generator, or async function.
+Functions are lexical closures. A function can declare any number of
+parameters, and a call must pass exactly that many arguments. Too few or too
+many arguments fault the fiber, and the message names the function and both
+counts. For example, `makeCounter()` faults with
+`` `makeCounter` takes 1 argument, got 0 ``. Arrow functions and unnamed
+function expressions appear as `function` in the message. There is no
+`arguments` object, rest parameter, default parameter, generator, or async
+function.
 
 Named function declarations and expressions support recursion. Arrow bodies
 may be expressions or blocks. A function that reaches the end of a block
@@ -292,8 +296,12 @@ The syntax is `perform EffectName!(arguments...)`. The `!` makes effects
 visually distinct from ordinary function calls.
 
 A handler clause names the effect arguments followed by its continuation
-parameter, conventionally `resume`. Calling `resume(value)` continues the
-handled computation as if the `perform` expression had produced `value`.
+parameter, conventionally `resume`. The clause declares one parameter for each
+`perform` argument, plus the continuation. A different count faults at the
+`perform`, and the message names the effect and both counts. Calling
+`resume(value)` continues the handled computation as if the `perform`
+expression had produced `value`. The continuation takes exactly one argument,
+so `resume()` faults. To resume without a meaningful value, pass `undefined`.
 Not calling `resume` aborts the handled block and makes the clause body's value
 the result of the entire `handle` expression.
 
@@ -403,6 +411,10 @@ them:
 | `Gc!()` | `undefined` | Request a full garbage collection. |
 | `Snapshot!(key)` | string | Store the whole runtime and return `"saved"`; restoration sees `"restored"`. |
 
+Each runtime effect takes the arguments that its row shows. A different count
+faults the fiber at the `perform`. The function passed to `Fork!` must declare
+no parameters.
+
 A language handler with the same effect name takes precedence over the
 runtime implementation.
 
@@ -457,6 +469,8 @@ The `Math` global currently provides:
   `cos`, `log`, `exp`, `trunc`, `sign`
 - two-argument functions: `pow`, `min`, `max`
 
+A call with a different number of arguments faults the fiber.
+
 There is no ambient clock, randomness, filesystem, network, or process API.
 Those operations must be explicit host effects, which keeps execution
 deterministic and auditable.
@@ -478,6 +492,7 @@ The following table is a product boundary, not merely a missing-feature list:
 | Classes, constructors, prototypes | Not supported |
 | `var`, `this`, `typeof` | Removed; each is a syntax error |
 | Implicit globals and reading undeclared names | Removed; each faults the fiber |
+| Missing and extra call arguments | Removed; a count mismatch faults the fiber |
 | Destructuring declarations, spread, rest | Not supported |
 | Template strings, regex literals, symbols, bigint | Not supported |
 | Optional chaining and nullish coalescing | Not supported |
@@ -497,7 +512,6 @@ for these `0.1` limitations:
 - Snapshot and replay formats are versioned but do not yet have migrations.
 - `const` immutability is not enforced.
 - Match guards are parsed but ignored.
-- Function calls bind at most eight parameters.
 - String escapes are retained rather than decoded.
 - Full ECMAScript numeric and operator syntax is not supported.
 

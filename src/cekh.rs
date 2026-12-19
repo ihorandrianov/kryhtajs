@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 
 use crate::arena::Arena;
+use crate::arity::Arity;
 use crate::ast::{AstArena, BinaryOp, Expr, ExprId, Pattern, PatternId, Stmt, StmtId, UnaryOp};
 use crate::builtins::call_native;
 use crate::cont::{ContArena, ContId, Kont};
@@ -1549,7 +1550,8 @@ impl CEKH {
         let obj_id = match callee {
             JSValue::Function(id) => id,
             JSValue::Continuation(cont_id, env_id, handler) => {
-                let value = args.first().copied().unwrap_or(JSValue::Undefined);
+                Arity::Exactly(1).check(args.len(), || "continuation".to_string())?;
+                let value = args[0];
 
                 // Rebase the captured continuation so that when it reaches
                 // the matched HandlerK, it returns to our current continuation
@@ -1570,9 +1572,10 @@ impl CEKH {
 
         match &obj.kind {
             ObjectKind::NativeFunction(native_fn) => {
-                let arg0 = args.first().copied().unwrap_or(JSValue::Undefined);
-                let arg1 = args.get(1).copied().unwrap_or(JSValue::Undefined);
-                let result = call_native(native_fn, arg0, arg1, &self.strings);
+                native_fn
+                    .arity()
+                    .check(args.len(), || format!("`Math.{}`", native_fn.name()))?;
+                let result = call_native(native_fn, &args, &self.strings);
                 self.control = Control::Value(result);
                 self.cont = k;
             }
@@ -1580,18 +1583,11 @@ impl CEKH {
             ObjectKind::Function(func_data) => {
                 let func_data = *func_data;
 
+                self.check_function_arity(&func_data, args.len())?;
                 let params = ast.get_param_list(func_data.params_start, func_data.params_count);
-
-                let mut bindings_buf: [(StrId, JSValue); 8] = Default::default();
-                let binding_count = params.len().min(8);
-                for (i, param) in params.iter().enumerate().take(8) {
-                    let arg = args.get(i).copied().unwrap_or(JSValue::Undefined);
-                    bindings_buf[i] = (*param, arg);
-                }
-
                 let call_env = self
                     .envs
-                    .extend_with_slice(func_data.env, &bindings_buf[..binding_count]);
+                    .extend_with_pairs(func_data.env, params.iter().copied().zip(args));
 
                 self.cont = self.conts.alloc(Kont::ReturnK { env: self.env, k });
 
@@ -1612,6 +1608,16 @@ impl CEKH {
         }
 
         Ok(())
+    }
+
+    /// Faults unless `func` declares exactly `got` parameters.
+    pub(crate) fn check_function_arity(&self, func: &FunctionData, got: usize) -> Result<()> {
+        Arity::Exactly(func.params_count as usize).check(got, || {
+            match func.name.and_then(|name| self.strings.get(name)) {
+                Some(name) => format!("`{name}`"),
+                None => "function".to_string(),
+            }
+        })
     }
 
     fn apply_unary(&mut self, op: UnaryOp, val: JSValue) -> Result<JSValue> {
@@ -2153,17 +2159,23 @@ impl CEKH {
                             continue;
                         };
                         let params = ast.get_param_list(clause.params_start, clause.params_count);
-                        let resume = JSValue::Continuation(self.cont, self.env, k);
-                        let mut bindings = HashMap::new();
-                        for (i, param) in params.iter().enumerate() {
-                            if i < args.len() {
-                                bindings.insert(*param, args[i].clone());
-                            }
-                        }
-                        if let Some(last) = params.last() {
-                            bindings.insert(*last, resume);
-                        }
+                        let handler_name =
+                            || format!("`{}!` handler", self.strings.get(effect).unwrap_or("?"));
+                        let Some((&resume_param, arg_params)) = params.split_last() else {
+                            return Err(JSError::Message(format!(
+                                "{} has no resume parameter",
+                                handler_name()
+                            )));
+                        };
+                        Arity::Exactly(arg_params.len()).check(args.len(), handler_name)?;
 
+                        let resume = JSValue::Continuation(self.cont, self.env, k);
+                        let bindings = arg_params
+                            .iter()
+                            .copied()
+                            .zip(args)
+                            .chain([(resume_param, resume)])
+                            .collect();
                         let clause_env = self.envs.extend_with(env, bindings);
                         self.env = clause_env;
                         self.control = Control::Expr(clause.body);
@@ -2554,118 +2566,14 @@ impl CEKH {
     fn setup_builtins(&mut self) {
         let mut math_obj = Object::new();
 
-        let add_fn = |obj: &mut Object,
-                      objects: &mut Arena<Object>,
-                      strings: &mut StringPool,
-                      name: &str,
-                      native_fn: NativeFn| {
-            let name_id = strings.intern(name);
-            let fn_obj = Object::native_function(native_fn);
-            let fn_id = objects.alloc(fn_obj);
-            obj.properties.insert(
+        for native_fn in NativeFn::ALL {
+            let name_id = self.strings.intern(native_fn.name());
+            let fn_id = self.objects.alloc(Object::native_function(native_fn));
+            math_obj.properties.insert(
                 name_id,
                 Property::readonly(JSValue::Function(ObjId(fn_id.index() as u32))),
             );
-        };
-
-        add_fn(
-            &mut math_obj,
-            &mut self.objects,
-            &mut self.strings,
-            "floor",
-            NativeFn::MathFloor,
-        );
-        add_fn(
-            &mut math_obj,
-            &mut self.objects,
-            &mut self.strings,
-            "ceil",
-            NativeFn::MathCeil,
-        );
-        add_fn(
-            &mut math_obj,
-            &mut self.objects,
-            &mut self.strings,
-            "round",
-            NativeFn::MathRound,
-        );
-        add_fn(
-            &mut math_obj,
-            &mut self.objects,
-            &mut self.strings,
-            "abs",
-            NativeFn::MathAbs,
-        );
-        add_fn(
-            &mut math_obj,
-            &mut self.objects,
-            &mut self.strings,
-            "sqrt",
-            NativeFn::MathSqrt,
-        );
-        add_fn(
-            &mut math_obj,
-            &mut self.objects,
-            &mut self.strings,
-            "pow",
-            NativeFn::MathPow,
-        );
-        add_fn(
-            &mut math_obj,
-            &mut self.objects,
-            &mut self.strings,
-            "min",
-            NativeFn::MathMin,
-        );
-        add_fn(
-            &mut math_obj,
-            &mut self.objects,
-            &mut self.strings,
-            "max",
-            NativeFn::MathMax,
-        );
-        add_fn(
-            &mut math_obj,
-            &mut self.objects,
-            &mut self.strings,
-            "sin",
-            NativeFn::MathSin,
-        );
-        add_fn(
-            &mut math_obj,
-            &mut self.objects,
-            &mut self.strings,
-            "cos",
-            NativeFn::MathCos,
-        );
-        add_fn(
-            &mut math_obj,
-            &mut self.objects,
-            &mut self.strings,
-            "log",
-            NativeFn::MathLog,
-        );
-        add_fn(
-            &mut math_obj,
-            &mut self.objects,
-            &mut self.strings,
-            "exp",
-            NativeFn::MathExp,
-        );
-        add_fn(
-            &mut math_obj,
-            &mut self.objects,
-            &mut self.strings,
-            "trunc",
-            NativeFn::MathTrunc,
-        );
-        add_fn(
-            &mut math_obj,
-            &mut self.objects,
-            &mut self.strings,
-            "sign",
-            NativeFn::MathSign,
-        );
+        }
 
         let pi_id = self.strings.intern("PI");
         math_obj.properties.insert(

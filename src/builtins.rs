@@ -30,15 +30,11 @@ fn num_result(n: f64) -> JSValue {
     }
 }
 
-/// Call a native function with up to 2 arguments
-pub fn call_native(
-    native_fn: &NativeFn,
-    arg0: JSValue,
-    arg1: JSValue,
-    strings: &StringPool,
-) -> JSValue {
-    let n0 = to_number(arg0, strings);
-    let n1 = to_number(arg1, strings);
+/// Call a native function. The caller has checked `args` against its arity.
+pub fn call_native(native_fn: &NativeFn, args: &[JSValue], strings: &StringPool) -> JSValue {
+    debug_assert!(native_fn.arity().check(args.len(), String::new).is_ok());
+    let n0 = to_number(args[0], strings);
+    let n1 = || to_number(args[1], strings);
 
     match native_fn {
         NativeFn::MathFloor => num_result(n0.floor()),
@@ -46,8 +42,9 @@ pub fn call_native(
         NativeFn::MathRound => num_result((n0 + 0.5).floor()),
         NativeFn::MathAbs => num_result(n0.abs()),
         NativeFn::MathSqrt => num_result(n0.sqrt()),
-        NativeFn::MathPow => num_result(n0.powf(n1)),
+        NativeFn::MathPow => num_result(n0.powf(n1())),
         NativeFn::MathMin => {
+            let n1 = n1();
             if n0.is_nan() || n1.is_nan() {
                 JSValue::Float(f64::NAN)
             } else {
@@ -55,6 +52,7 @@ pub fn call_native(
             }
         }
         NativeFn::MathMax => {
+            let n1 = n1();
             if n0.is_nan() || n1.is_nan() {
                 JSValue::Float(f64::NAN)
             } else {

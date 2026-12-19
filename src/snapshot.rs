@@ -491,7 +491,7 @@ fn read_env(r: &mut ByteReader) -> Result<Env> {
         pairs.push((k, v));
     }
     let parent = read_opt_u32(r)?.map(EnvId::new);
-    Ok(Env::with_binding_slice(&pairs, parent))
+    Ok(Env::with_pairs(pairs.into_iter(), parent))
 }
 
 fn write_handler(w: &mut ByteWriter, h: &Handler) {
@@ -2507,8 +2507,8 @@ mod tests {
 
     #[test]
     fn env_round_trip() {
-        let env = Env::with_binding_slice(
-            &[(StrId(1), JSValue::Int(5)), (StrId(2), JSValue::Bool(true))],
+        let env = Env::with_pairs(
+            [(StrId(1), JSValue::Int(5)), (StrId(2), JSValue::Bool(true))].into_iter(),
             Some(EnvId::new(3)),
         );
         let mut w = ByteWriter::new();

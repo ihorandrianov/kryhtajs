@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::arity::Arity;
 use crate::ast::{ExprId, StmtId};
 use crate::env::EnvId;
 use crate::string_pool::StrId;
@@ -58,6 +59,63 @@ pub enum NativeFn {
     MathExp,
     MathTrunc,
     MathSign,
+}
+
+impl NativeFn {
+    /// Every native, in the order `setup_builtins` installs them on `Math`.
+    pub(crate) const ALL: [NativeFn; 14] = [
+        NativeFn::MathFloor,
+        NativeFn::MathCeil,
+        NativeFn::MathRound,
+        NativeFn::MathAbs,
+        NativeFn::MathSqrt,
+        NativeFn::MathPow,
+        NativeFn::MathMin,
+        NativeFn::MathMax,
+        NativeFn::MathSin,
+        NativeFn::MathCos,
+        NativeFn::MathLog,
+        NativeFn::MathExp,
+        NativeFn::MathTrunc,
+        NativeFn::MathSign,
+    ];
+
+    /// Property name on the `Math` global.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            NativeFn::MathFloor => "floor",
+            NativeFn::MathCeil => "ceil",
+            NativeFn::MathRound => "round",
+            NativeFn::MathAbs => "abs",
+            NativeFn::MathSqrt => "sqrt",
+            NativeFn::MathPow => "pow",
+            NativeFn::MathMin => "min",
+            NativeFn::MathMax => "max",
+            NativeFn::MathSin => "sin",
+            NativeFn::MathCos => "cos",
+            NativeFn::MathLog => "log",
+            NativeFn::MathExp => "exp",
+            NativeFn::MathTrunc => "trunc",
+            NativeFn::MathSign => "sign",
+        }
+    }
+
+    pub(crate) fn arity(self) -> Arity {
+        match self {
+            NativeFn::MathPow | NativeFn::MathMin | NativeFn::MathMax => Arity::Exactly(2),
+            NativeFn::MathFloor
+            | NativeFn::MathCeil
+            | NativeFn::MathRound
+            | NativeFn::MathAbs
+            | NativeFn::MathSqrt
+            | NativeFn::MathSin
+            | NativeFn::MathCos
+            | NativeFn::MathLog
+            | NativeFn::MathExp
+            | NativeFn::MathTrunc
+            | NativeFn::MathSign => Arity::Exactly(1),
+        }
+    }
 }
 
 #[derive(Clone)]

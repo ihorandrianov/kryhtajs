@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::Kont;
+use crate::arity::Arity;
 use crate::ast::AstArena;
 use crate::cekh::{CEKH, Control};
 use crate::cont::ContId;
@@ -38,6 +39,17 @@ pub enum BuiltinEffect {
     Join,
     Gc,
     Snapshot,
+}
+
+impl BuiltinEffect {
+    pub(crate) fn arity(self) -> Arity {
+        match self {
+            BuiltinEffect::Print => Arity::Variadic,
+            BuiltinEffect::Fork => Arity::Between(1, 2),
+            BuiltinEffect::Join | BuiltinEffect::Snapshot => Arity::Exactly(1),
+            BuiltinEffect::Gc => Arity::Exactly(0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -847,13 +859,18 @@ impl Runtime {
         }
 
         match self.effects.get(&effect).copied() {
-            Some(EffectKind::Builtin(b)) => match b {
-                BuiltinEffect::Print => self.handle_print(args),
-                BuiltinEffect::Fork => self.handle_fork(args, ast),
-                BuiltinEffect::Join => self.handle_join(args),
-                BuiltinEffect::Gc => self.handle_gc(),
-                BuiltinEffect::Snapshot => self.handle_snapshot(args, ast),
-            },
+            Some(EffectKind::Builtin(b)) => {
+                b.arity().check(args.len(), || {
+                    format!("`{}!`", self.interpreter.strings.get(effect).unwrap_or("?"))
+                })?;
+                match b {
+                    BuiltinEffect::Print => self.handle_print(args),
+                    BuiltinEffect::Fork => self.handle_fork(args, ast),
+                    BuiltinEffect::Join => self.handle_join(args),
+                    BuiltinEffect::Gc => self.handle_gc(),
+                    BuiltinEffect::Snapshot => self.handle_snapshot(args, ast),
+                }
+            }
             Some(EffectKind::Host) => self.handle_host_effect(effect, args),
             None => {
                 let name = self.interpreter.strings.get(effect).unwrap_or("?");
@@ -896,7 +913,7 @@ impl Runtime {
     }
 
     fn handle_fork(&mut self, args: Vec<JSValue>, _ast: &AstArena) -> Result<EffectResult> {
-        let JSValue::Function(k) = args.first().copied().unwrap_or(JSValue::Undefined) else {
+        let JSValue::Function(k) = args[0] else {
             return Err(JSError::type_error("Fork: expected function"));
         };
 
@@ -911,6 +928,7 @@ impl Runtime {
         };
 
         let func_data = func_data.clone();
+        self.interpreter.check_function_arity(&func_data, 0)?;
 
         let control = if let Some(expr_body) = func_data.expr_body {
             Control::Expr(expr_body)
@@ -953,7 +971,7 @@ impl Runtime {
     }
 
     fn handle_join(&mut self, args: Vec<JSValue>) -> Result<EffectResult> {
-        let JSValue::Int(id) = args.first().copied().unwrap_or(JSValue::Undefined) else {
+        let JSValue::Int(id) = args[0] else {
             return Err(JSError::type_error("Join: expected fiber id"));
         };
 
@@ -1024,7 +1042,7 @@ impl Runtime {
     }
 
     fn handle_snapshot(&mut self, args: Vec<JSValue>, ast: &AstArena) -> Result<EffectResult> {
-        let JSValue::String(key_id) = args.first().copied().unwrap_or(JSValue::Undefined) else {
+        let JSValue::String(key_id) = args[0] else {
             return Err(JSError::type_error("Snapshot: expected storage key string"));
         };
         let key = self
