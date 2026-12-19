@@ -1830,7 +1830,6 @@ fn write_ast(w: &mut ByteWriter, ast: &AstArena) {
     w.u32(ast.arms.len() as u32);
     for a in &ast.arms {
         w.u32(a.pattern.0);
-        w.u32(a.guard.0);
         w.u32(a.body.0);
     }
     w.u32(ast.effect_clauses.len() as u32);
@@ -1913,13 +1912,8 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
     ast.arms = Vec::with_capacity(n.min(1 << 16));
     for _ in 0..n {
         let pattern = PatternId(r.u32()?);
-        let guard = ExprId(r.u32()?);
         let body = ExprId(r.u32()?);
-        ast.arms.push(MatchArm {
-            pattern,
-            guard,
-            body,
-        });
+        ast.arms.push(MatchArm { pattern, body });
     }
 
     let n = r.u32()? as usize;
@@ -1952,7 +1946,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 8;
+pub const VERSION: u8 = 9;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();

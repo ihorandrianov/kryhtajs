@@ -1702,9 +1702,14 @@ impl CEKH {
             .ok_or(JSError::InternalError("Invalid object"))?;
 
         if let ObjectKind::Array(ref data) = object.kind {
+            debug_assert!(
+                object.properties.is_empty(),
+                "set_property refuses named writes on arrays"
+            );
             if self.is_length(property) {
                 return Ok(JSValue::Int(data.elements.len() as i32));
             }
+            return Err(self.property_fault(obj, property));
         }
 
         object
@@ -1722,7 +1727,13 @@ impl CEKH {
 
     fn set_property(&mut self, obj: JSValue, property: StrId, value: JSValue) -> Result<()> {
         let obj_id = match obj {
-            JSValue::Object(id) | JSValue::Array(id) | JSValue::Function(id) => id,
+            JSValue::Object(id) | JSValue::Function(id) => id,
+            JSValue::Array(_) => {
+                let name = self.strings.get(property).unwrap_or("?");
+                return Err(JSError::Message(format!(
+                    "cannot set property `{name}` of an array"
+                )));
+            }
             _ => return Err(JSError::type_error("Cannot set property of non-object")),
         };
 
@@ -1851,15 +1862,6 @@ impl CEKH {
 
             if let Some(bindings) = self.match_pattern(arm.pattern, val, ast)? {
                 let match_env = self.envs.extend_with(env, bindings);
-
-                if arm.guard.is_some() {
-                    // TODO: Handle guards
-                    self.env = match_env;
-                    self.control = Control::Expr(arm.body);
-                    self.cont = k;
-                    return Ok(());
-                }
-
                 self.env = match_env;
                 self.control = Control::Expr(arm.body);
                 self.cont = k;

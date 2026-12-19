@@ -874,8 +874,8 @@ impl<'a> Parser<'a> {
         let mut arms_count = 0u16;
 
         while !self.check(&Token::RBrace) {
-            let (pattern, guard, body) = self.parse_match_arm()?;
-            self.arena.push_arm(pattern, guard, body);
+            let (pattern, body) = self.parse_match_arm()?;
+            self.arena.push_arm(pattern, body);
             arms_count += 1;
 
             if self.check(&Token::Comma) {
@@ -892,21 +892,22 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse: pattern => expr  or  pattern if guard => expr
-    fn parse_match_arm(&mut self) -> Result<(PatternId, ExprId, ExprId)> {
+    /// Parse: pattern => expr
+    fn parse_match_arm(&mut self) -> Result<(PatternId, ExprId)> {
         let pattern = self.parse_pattern()?;
 
-        let guard = if self.check(&Token::If) {
-            self.advance()?;
-            self.parse_expression()?
-        } else {
-            ExprId::NONE
-        };
+        if self.check(&Token::If) {
+            return Err(JSError::syntax(
+                "match guards are not supported; test the condition inside the arm body",
+                self.lexer.line(),
+                self.lexer.column(),
+            ));
+        }
 
         self.consume(Token::Arrow)?;
         let body = self.parse_expression()?;
 
-        Ok((pattern, guard, body))
+        Ok((pattern, body))
     }
 
     /// Parse a pattern: _, literal, identifier, [patterns], {fields}

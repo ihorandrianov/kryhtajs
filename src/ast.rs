@@ -94,7 +94,6 @@ pub struct PatternField {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MatchArm {
     pub pattern: PatternId,
-    pub guard: ExprId, // ExprId::NONE if no guard
     pub body: ExprId,
 }
 
@@ -550,12 +549,8 @@ impl AstArena {
         self.arms.len() as u32
     }
 
-    pub fn push_arm(&mut self, pattern: PatternId, guard: ExprId, body: ExprId) {
-        self.arms.push(MatchArm {
-            pattern,
-            guard,
-            body,
-        });
+    pub fn push_arm(&mut self, pattern: PatternId, body: ExprId) {
+        self.arms.push(MatchArm { pattern, body });
     }
 
     pub fn get_arm_list(&self, start: u32, count: u16) -> &[MatchArm] {

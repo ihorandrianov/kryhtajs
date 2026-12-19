@@ -157,8 +157,11 @@ the length minus one, and anything else faults, as in
 `index 5 is out of range for an array of length 3`. A string or fractional
 key such as `scores["length"]` or `scores[0.5]` faults. Writing at the length
 appends one element, and writing further out faults, so an array has no
-holes. `.length` reads the element count. Standard JavaScript array methods
-are not provided.
+holes. `.length` reads the element count. An array has no named properties.
+Writing one faults, as in `` cannot set property `label` of an array ``, and
+so does writing `.length`. Reading any named property other than `.length`
+faults with `` array has no property `label` ``. Standard JavaScript array
+methods are not provided.
 
 To ask whether an object has a key, match it against an object pattern:
 
@@ -323,8 +326,18 @@ pattern is how a program asks whether a key exists. Array patterns
 must have exactly the same length as the value. Arms are tried from left to
 right. Failure to match any arm faults the current fiber.
 
-Match guards are recognized by the parser but are not enforced by the current
-evaluator. Treat guarded arms as unsupported for now.
+An arm cannot carry a guard. `n if n > 0 => ...` is a syntax error. Test the
+condition inside the arm body instead:
+
+```vuzol
+let reading = -4;
+let label = match (reading) {
+    0 => "zero",
+    n => n > 0 ? "positive" : "negative"
+};
+
+label == "negative"
+```
 
 ## Algebraic effects
 
@@ -546,6 +559,7 @@ The following table is a product boundary, not merely a missing-feature list:
 | Primitive expressions and familiar control flow | Supported subset |
 | Objects, arrays, closures, recursion | Supported subset |
 | Pattern matching, algebraic effects, handlers | Vuzol extensions |
+| Match guards | Not supported; a guarded arm is a syntax error |
 | Fibers, snapshots, host capabilities | Vuzol runtime extensions |
 | Exceptions | Intentionally replaced by values, effects, and fiber faults |
 | Modules and imports | Not supported |
@@ -557,6 +571,7 @@ The following table is a product boundary, not merely a missing-feature list:
 | `let` without an initializer | Removed; a syntax error |
 | Reading a missing property or an index out of range | Removed; each faults the fiber |
 | Array holes and non-integer array keys | Removed; writing past the end or using such a key faults |
+| Named properties on arrays, writing `.length` | Removed; each faults the fiber |
 | Implicit globals and reading undeclared names | Removed; each faults the fiber |
 | Missing and extra call arguments | Removed; a count mismatch faults the fiber |
 | Truthiness | Removed; conditions, `!`, `&&`, and `||` take booleans |
@@ -580,7 +595,6 @@ for these `0.1` limitations:
 - Source semantics and public Rust APIs are not frozen.
 - Snapshot and replay formats are versioned but do not yet have migrations.
 - `const` immutability is not enforced.
-- Match guards are parsed but ignored.
 - There is no `Option` type yet. Model an absent value with object keys, such
   as `{ok}` against `{err}`, and match on them. Do not use `()` for it.
 - String escapes are retained rather than decoded.
