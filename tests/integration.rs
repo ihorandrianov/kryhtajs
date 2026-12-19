@@ -237,6 +237,151 @@ fn runtime_effects_fault_on_the_wrong_argument_count() {
     ]);
 }
 
+fn assert_syntax_errors(sources: &[&str]) {
+    let accepted: Vec<_> = sources
+        .iter()
+        .map(|source| (source, run_js(source)))
+        .filter(|(_, result)| !matches!(result, Err(JSError::SyntaxError(_))))
+        .collect();
+    assert!(
+        accepted.is_empty(),
+        "accepted without a syntax error: {accepted:?}"
+    );
+}
+
+#[test]
+fn if_and_ternary_conditions_must_be_booleans() {
+    assert_faults_with(&[
+        ("if (1) { 2 }", "condition must be a boolean, got number"),
+        ("if (\"\") { 2 }", "condition must be a boolean, got string"),
+        ("1 ? 2 : 3", "condition must be a boolean, got number"),
+    ]);
+}
+
+#[test]
+fn loop_conditions_must_be_booleans() {
+    assert_faults_with(&[
+        (
+            "while (\"x\") { break; }",
+            "condition must be a boolean, got string",
+        ),
+        (
+            "for (let i = 0; i; i = i + 1) {}",
+            "condition must be a boolean, got number",
+        ),
+    ]);
+}
+
+#[test]
+fn not_takes_a_boolean() {
+    assert_faults_with(&[
+        ("!0", "`!` takes a boolean, got number"),
+        ("!\"\"", "`!` takes a boolean, got string"),
+    ]);
+}
+
+#[test]
+fn logical_operators_take_booleans() {
+    assert_faults_with(&[
+        ("true && 1", "`&&` takes booleans, got number"),
+        ("1 && true", "`&&` takes booleans, got number"),
+        ("false || \"x\"", "`||` takes booleans, got string"),
+        ("null || true", "`||` takes booleans, got null"),
+    ]);
+}
+
+#[test]
+fn plus_faults_on_a_string_and_a_number() {
+    assert_faults_with(&[
+        ("\"a\" + 1", "cannot add string and number"),
+        ("1 + \"a\"", "cannot add number and string"),
+        ("true + 1", "cannot add boolean and number"),
+    ]);
+}
+
+#[test]
+fn arithmetic_takes_numbers() {
+    assert_faults_with(&[
+        ("\"6\" - 1", "`-` takes numbers, got string and number"),
+        ("2 * \"3\"", "`*` takes numbers, got number and string"),
+        ("true / 1", "`/` takes numbers, got boolean and number"),
+        ("-\"1\"", "`-` takes a number, got string"),
+        ("~true", "`~` takes a number, got boolean"),
+    ]);
+}
+
+#[test]
+fn equality_across_kinds_faults() {
+    assert_faults_with(&[
+        ("1 == \"1\"", "cannot compare number with string"),
+        ("\"1\" != 1", "cannot compare string with number"),
+        ("null == undefined", "cannot compare null with undefined"),
+        ("0 == false", "cannot compare number with boolean"),
+    ]);
+}
+
+#[test]
+fn relational_operators_order_strings_lexicographically() {
+    let cases = [
+        ("\"a\" < \"b\"", true),
+        ("\"b\" <= \"a\"", false),
+        ("\"10\" < \"9\"", true),
+        ("\"apple\" >= \"apple\"", true),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(run_js(source).unwrap(), JSValue::Bool(expected), "{source}");
+    }
+}
+
+#[test]
+fn relational_operators_fault_across_kinds() {
+    assert_faults_with(&[
+        ("\"a\" < 1", "cannot compare string with number"),
+        ("1 >= \"1\"", "cannot compare number with string"),
+        ("true > false", "cannot compare boolean with boolean"),
+    ]);
+}
+
+#[test]
+fn strict_equality_spellings_are_syntax_errors() {
+    assert_syntax_errors(&["1 === 1", "1 !== 2", "let a = 1; a === a"]);
+}
+
+#[test]
+fn unary_plus_is_a_syntax_error() {
+    assert_syntax_errors(&["let x = 1; +x", "+\"42\""]);
+}
+
+#[test]
+fn increment_and_decrement_need_a_variable() {
+    assert_syntax_errors(&[
+        "let a = { b: 1 }; a.b++",
+        "let a = { b: 1 }; --a.b",
+        "let a = [1]; a[0]--",
+        "let f = () => 1; f()++",
+    ]);
+}
+
+#[test]
+fn increment_faults_unless_the_variable_holds_a_number() {
+    assert_faults_with(&[
+        ("let s = \"a\"; s++", "`++` takes a number, got string"),
+        ("let b = true; --b", "`--` takes a number, got boolean"),
+    ]);
+}
+
+#[test]
+fn math_functions_take_numbers() {
+    assert_faults_with(&[
+        (
+            "Math.floor(\"3\")",
+            "`Math.floor` takes numbers, got string",
+        ),
+        ("Math.max(1, \"2\")", "`Math.max` takes numbers, got string"),
+        ("Math.abs(true)", "`Math.abs` takes numbers, got boolean"),
+    ]);
+}
+
 #[test]
 fn test_eval_survives_syntax_error() {
     let mut runtime = Runtime::new();
