@@ -1291,6 +1291,15 @@ fn lists_past_65535_entries_are_syntax_errors_naming_the_limit() {
 }
 
 #[test]
+fn underscore_parameters_may_repeat() {
+    assert_eq!(run_js("let f = (_, _) => 1; f(2, 3)").unwrap(), JSValue::Int(1));
+    assert_eq!(
+        run_js("handle { perform A!(1, 2) } with { A!(_, _, k) -> k(7) }").unwrap(),
+        JSValue::Int(7)
+    );
+}
+
+#[test]
 fn lists_of_65535_entries_still_parse() {
     let n = OVER_LIST_LIMIT - 1;
     let array = format!("[{}].length == 65535", listed(n, |_| "0".to_string()));
