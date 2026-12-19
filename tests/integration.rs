@@ -238,6 +238,69 @@ fn test_handlers() {
     run_test_file(include_str!("fixtures/test_handlers.js"), "handlers");
 }
 
+// Resuming an outer effect must run every frame up to the handler that
+// caught it, including an inner handler for a different effect on the way.
+#[test]
+fn test_resume_runs_frames_past_inner_handler() {
+    let source = r#"
+        let r = handle {
+            let a = handle { perform Outer!() } with { Inner!(resume) -> resume(0) };
+            a + 100
+        } with { Outer!(resume) -> resume(1) * 10 };
+        r
+    "#;
+    assert_eq!(run_js(source).unwrap(), JSValue::Int(1010));
+}
+
+#[test]
+fn test_inner_handler_survives_outer_resume() {
+    let source = r#"
+        let r = handle {
+            let a = handle {
+                let x = perform Outer!();
+                x + perform Inner!()
+            } with { Inner!(resume) -> resume(5) };
+            a + 100
+        } with { Outer!(resume) -> resume(1) * 10 };
+        r
+    "#;
+    assert_eq!(run_js(source).unwrap(), JSValue::Int(1060));
+}
+
+#[test]
+fn test_outer_return_clause_runs_once_across_inner_handler() {
+    let mut runtime = Runtime::new();
+    let source = r#"
+        let returns = 0;
+        function onReturn(v) {
+            returns = returns + 1;
+            return v + 1;
+        }
+        let r = handle {
+            let a = handle { perform Outer!() } with { Inner!(resume) -> resume(0) };
+            a + 100
+        } with {
+            Outer!(resume) -> resume(1) * 10,
+            return(v) -> onReturn(v)
+        };
+        r
+    "#;
+    assert_eq!(eval(&mut runtime, source).unwrap(), JSValue::Int(1020));
+    assert_eq!(eval(&mut runtime, "returns").unwrap(), JSValue::Int(1));
+}
+
+#[test]
+fn test_multi_shot_resume_across_inner_handler() {
+    let source = r#"
+        let r = handle {
+            let a = handle { perform Outer!() } with { Inner!(resume) -> resume(0) };
+            a + 100
+        } with { Outer!(resume) -> resume(1) + resume(2) };
+        r
+    "#;
+    assert_eq!(run_js(source).unwrap(), JSValue::Int(203));
+}
+
 #[test]
 fn test_snapshot_saved_and_restored() {
     let dir = std::env::temp_dir().join("vuzol_snap_test");
@@ -305,6 +368,41 @@ fn test_snapshot_round_trip_equivalence() {
         JSValue::Int(52),
         "restored run must produce the identical result"
     );
+}
+
+#[test]
+fn test_snapshot_mid_resume_across_inner_handler() {
+    let path = std::env::temp_dir()
+        .join(format!("vuzol_nested_resume_{}.snap", std::process::id()))
+        .to_string_lossy()
+        .to_string();
+
+    // The snapshot lands inside the first resume, so the restored run still
+    // has to call the second resume from the decoded continuation value.
+    let source = r#"
+        let r = handle {
+            let a = handle {
+                let x = perform Outer!();
+                if (x === 1) { perform Snapshot!("__SNAP_PATH__"); }
+                x + perform Inner!()
+            } with { Inner!(resume) -> resume(5) };
+            a + 100
+        } with { Outer!(resume) -> resume(1) + resume(2) };
+        r
+    "#
+    .replace("__SNAP_PATH__", &path);
+
+    let mut original = Runtime::new();
+    assert_eq!(eval(&mut original, &source).unwrap(), JSValue::Int(213));
+
+    let bytes = std::fs::read(&path).unwrap();
+    let mut restored = Runtime::from_snapshot(&bytes).unwrap();
+    let RunOutcome::Done(resumed) = restored.run_resumed().unwrap() else {
+        panic!("this program never pends on a host effect");
+    };
+    assert_eq!(resumed, JSValue::Int(213));
+
+    std::fs::remove_file(&path).ok();
 }
 
 #[test]
