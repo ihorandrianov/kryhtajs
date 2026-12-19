@@ -461,6 +461,11 @@ fn read_object(r: &mut ByteReader) -> Result<Object> {
             )));
         }
     };
+    if matches!(kind, ObjectKind::Array(_)) && !properties.is_empty() {
+        return Err(JSError::Message(
+            "snapshot: array with named properties".to_string(),
+        ));
+    }
     Ok(Object {
         properties,
         prototype,
@@ -2468,6 +2473,22 @@ mod tests {
         let bytes2 = w2.finish();
         let mut r2 = ByteReader::new(&bytes2);
         assert!(read_object(&mut r2).is_err());
+    }
+
+    #[test]
+    fn an_array_with_named_properties_is_rejected() {
+        let mut array = Object::array();
+        array.set(StrId(1), JSValue::Int(2));
+        let mut w = ByteWriter::new();
+        write_object(&mut w, &array);
+        let bytes = w.finish();
+        let Err(err) = read_object(&mut ByteReader::new(&bytes)) else {
+            panic!("decoded an array that carries named properties");
+        };
+        assert!(
+            err.to_string().contains("array with named properties"),
+            "{err}"
+        );
     }
 
     #[test]
