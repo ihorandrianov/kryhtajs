@@ -1300,6 +1300,33 @@ fn underscore_parameters_may_repeat() {
 }
 
 #[test]
+fn parenthesized_expressions_may_start_with_a_name() {
+    for source in [
+        "let x = 1; (x + 1) * 2 == 4",
+        "let x = 3; (x) == 3",
+        "let f = (a) => a; (f(2)) == 2",
+        "let f = (a, b) => a - b; f(5, 2) == 3",
+    ] {
+        assert_eq!(run_js(source).unwrap(), JSValue::Bool(true), "{source}");
+    }
+}
+
+#[test]
+fn underscore_cannot_be_read() {
+    for source in ["function f(_, _) { return _; } f(1, 2)", "let _ = 1; _ + 1"] {
+        match run_js(source) {
+            Err(JSError::SyntaxError(error)) => assert!(
+                error.message.contains("`_`"),
+                "{source}: {}",
+                error.message
+            ),
+            other => panic!("{source}: expected a syntax error, got {other:?}"),
+        }
+    }
+    assert_eq!(run_js("let _ = 1; 2 == 2").unwrap(), JSValue::Bool(true));
+}
+
+#[test]
 fn lists_of_65535_entries_still_parse() {
     let n = OVER_LIST_LIMIT - 1;
     let array = format!("[{}].length == 65535", listed(n, |_| "0".to_string()));
