@@ -679,6 +679,13 @@ impl<'a> Parser<'a> {
                 Ok(self.arena.alloc_expr(Expr::String(str_id)))
             }
             Token::Identifier(s) => {
+                if s == "_" {
+                    return Err(JSError::syntax(
+                        "`_` cannot be read; it marks a binding nothing uses",
+                        self.lexer.line(),
+                        self.lexer.column(),
+                    ));
+                }
                 let str_id = self.strings.intern(s);
                 Ok(self.arena.alloc_expr(Expr::Identifier(str_id)))
             }
@@ -793,89 +800,44 @@ impl<'a> Parser<'a> {
             return Ok(self.arena.alloc_expr(Expr::Unit));
         }
 
-        // Try to collect identifiers as potential arrow params
+        // An arrow's parameter list is only known once `=>` follows the `)`,
+        // so scan ahead and rewind to parse a parenthesized expression.
+        let rewind = (self.lexer.clone(), self.current.clone());
+        if let Some(params) = self.scan_arrow_params()? {
+            let (params_start, params_count) =
+                self.push_params(&params, "a function takes at most 65535 parameters")?;
+            return self.parse_arrow_body(params_start, params_count);
+        }
+        (self.lexer, self.current) = rewind;
+        let expr = self.parse_expression()?;
+        self.consume(Token::RParen)?;
+        Ok(expr)
+    }
+
+    /// Consumes `a, b) =>` and returns the names, or None at the first
+    /// token that rules out an arrow parameter list.
+    fn scan_arrow_params(&mut self) -> Result<Option<Vec<StrId>>> {
         let mut params = Vec::new();
-        let mut is_arrow_params = true;
-
-        // First token must be identifier for arrow params
-        let first_ident = match &self.current {
-            Token::Identifier(s) => {
-                let id = self.strings.intern(s);
+        loop {
+            let Token::Identifier(name) = &self.current else {
+                return Ok(None);
+            };
+            params.push(self.strings.intern(name));
+            self.advance()?;
+            if self.check(&Token::Comma) {
                 self.advance()?;
-                Some(id)
-            }
-            _ => None,
-        };
-
-        if let Some(first_id) = first_ident {
-            params.push(first_id);
-
-            // Collect more params separated by commas
-            while self.check(&Token::Comma) && is_arrow_params {
-                self.advance()?;
-                match &self.current {
-                    Token::Identifier(s) => {
-                        let id = self.strings.intern(s);
-                        params.push(id);
-                        self.advance()?;
-                    }
-                    _ => {
-                        is_arrow_params = false;
-                    }
-                }
-            }
-
-            // Check for ) followed by =>
-            if is_arrow_params && self.check(&Token::RParen) {
-                self.advance()?;
-                if self.check(&Token::Arrow) {
-                    self.advance()?;
-                    let (params_start, params_count) =
-                        self.push_params(&params, "a function takes at most 65535 parameters")?;
-                    return self.parse_arrow_body(params_start, params_count);
-                } else {
-                    // Not an arrow function - reconstruct as expression
-                    // For single identifier, return it as identifier expr
-                    if params.len() == 1 {
-                        return Ok(self.arena.alloc_expr(Expr::Identifier(first_id)));
-                    }
-                    // Multiple identifiers without => is a syntax error (no comma operator)
-                    return Err(JSError::syntax(
-                        "Unexpected comma in expression",
-                        self.lexer.line(),
-                        self.lexer.column(),
-                    ));
-                }
+            } else if self.check(&Token::RParen) {
+                break;
+            } else {
+                return Ok(None);
             }
         }
-
-        // Not valid arrow params - parse as expression
-        // We need to handle partial consumption... this is tricky
-        // For now, fall back to error if we got here in a weird state
-        if !is_arrow_params || first_ident.is_none() {
-            // Parse the rest as an expression from current position
-            // If first_ident was consumed but we're not in arrow mode,
-            // we need to handle it differently
-            if first_ident.is_some() {
-                // We consumed an identifier and maybe some commas
-                // This is an error state for now
-                return Err(JSError::syntax(
-                    "Invalid parenthesized expression",
-                    self.lexer.line(),
-                    self.lexer.column(),
-                ));
-            }
-            // First token wasn't identifier - parse as regular expression
-            let expr = self.parse_expression()?;
-            self.consume(Token::RParen)?;
-            return Ok(expr);
+        self.advance()?;
+        if !self.check(&Token::Arrow) {
+            return Ok(None);
         }
-
-        Err(JSError::syntax(
-            "Unexpected token in parentheses",
-            self.lexer.line(),
-            self.lexer.column(),
-        ))
+        self.advance()?;
+        Ok(Some(params))
     }
 
     /// Parse arrow function body (expression or block)

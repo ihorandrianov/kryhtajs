@@ -88,6 +88,7 @@ pub enum Token<'a> {
     Eof,
 }
 
+#[derive(Clone)]
 pub struct Lexer<'a> {
     source: &'a str,
     chars: std::str::Chars<'a>,

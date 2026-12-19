@@ -221,7 +221,7 @@ function.
 
 Parameter names must be distinct, so `function f(a, a) {}` is a syntax error.
 The one exception is `_`, which marks a parameter the body ignores and may
-repeat, as in `(_, _) => 1`.
+repeat, as in `(_, _) => 1`. Reading `_` is a syntax error.
 
 Named function declarations and expressions support recursion. A function
 expression's name is bound only inside its own body, so
@@ -308,9 +308,10 @@ Unlike JavaScript, `**` currently shares precedence and left associativity
 with `*`, `/`, and `%`. Use parentheses when chaining exponentiation.
 
 Compound assignments, bitwise operators, shifts, nullish coalescing, optional
-chaining, and the comma operator are not currently parsed. `++` and `--` update a variable that holds a
-number. Any other value in the variable faults, and applying them to anything
-but a variable name, such as `point.x++`, is a syntax error.
+chaining, and the comma operator are not currently parsed. `++` and `--`
+update a variable that holds a number. Any other value in the variable faults,
+and applying them to anything but a variable name, such as `point.x++`, is a
+syntax error.
 
 ## Pattern matching
 
