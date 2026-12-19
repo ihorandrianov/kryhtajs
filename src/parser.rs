@@ -1,5 +1,7 @@
 //! JavaScript parser
 
+use std::collections::HashSet;
+
 use crate::ast::{AstArena, BinaryOp, Expr, ExprId, Pattern, PatternId, Stmt, StmtId, UnaryOp};
 use crate::error::{JSError, Result};
 use crate::lexer::{Lexer, Token};
@@ -53,6 +55,30 @@ impl<'a> Parser<'a> {
         }
         self.advance()?;
         Ok(())
+    }
+
+    /// AST nodes store list lengths as u16, so a longer list is rejected here
+    /// instead of wrapping.
+    fn list_len(&self, len: usize, too_long: &'static str) -> Result<u16> {
+        u16::try_from(len)
+            .map_err(|_| JSError::syntax(too_long, self.lexer.line(), self.lexer.column()))
+    }
+
+    fn push_params(&mut self, params: &[StrId], too_long: &'static str) -> Result<(u32, u16)> {
+        let count = self.list_len(params.len(), too_long)?;
+        let mut seen = HashSet::with_capacity(params.len());
+        if !params.iter().all(|name| seen.insert(*name)) {
+            return Err(JSError::syntax(
+                "duplicate parameter name",
+                self.lexer.line(),
+                self.lexer.column(),
+            ));
+        }
+        let start = self.arena.start_param_list();
+        for name in params {
+            self.arena.push_param_list(*name);
+        }
+        Ok((start, count))
     }
 
     pub fn parse_program(mut self) -> Result<(AstArena, StringPool)> {
@@ -264,15 +290,11 @@ impl<'a> Parser<'a> {
 
     fn parse_function_params_body(&mut self) -> Result<(u32, u16, StmtId)> {
         self.consume(Token::LParen)?;
-        let params_start = self.arena.start_param_list();
-        let mut params_count = 0u16;
+        let mut params = Vec::new();
         if !self.check(&Token::RParen) {
             loop {
                 match self.advance()? {
-                    Token::Identifier(s) => {
-                        self.arena.push_param_list(self.strings.intern(s));
-                        params_count += 1;
-                    }
+                    Token::Identifier(s) => params.push(self.strings.intern(s)),
                     _ => {
                         return Err(JSError::syntax(
                             "Expected parameter name",
@@ -288,6 +310,8 @@ impl<'a> Parser<'a> {
             }
         }
         self.consume(Token::RParen)?;
+        let (params_start, params_count) =
+            self.push_params(&params, "a function takes at most 65535 parameters")?;
         let body = self.parse_block()?;
         Ok((params_start, params_count, body))
     }
@@ -516,7 +540,13 @@ impl<'a> Parser<'a> {
         let op = match &self.current {
             Token::Minus => UnaryOp::Neg,
             Token::Bang => UnaryOp::Not,
-            Token::Tilde => UnaryOp::BitNot,
+            Token::Tilde => {
+                return Err(JSError::syntax(
+                    "unary '~' is not supported",
+                    self.lexer.line(),
+                    self.lexer.column(),
+                ));
+            }
             Token::Plus => {
                 return Err(JSError::syntax(
                     "unary '+' is not supported",
@@ -583,7 +613,8 @@ impl<'a> Parser<'a> {
                     }
                     self.consume(Token::RParen)?;
                     let args_start = self.arena.start_expr_list();
-                    let args_count = args.len() as u16;
+                    let args_count =
+                        self.list_len(args.len(), "a call passes at most 65535 arguments")?;
                     for arg in args {
                         self.arena.push_expr_list(arg);
                     }
@@ -666,7 +697,8 @@ impl<'a> Parser<'a> {
                 }
                 self.consume(Token::RBracket)?;
                 let elems_start = self.arena.start_expr_list();
-                let elems_count = elems.len() as u16;
+                let elems_count =
+                    self.list_len(elems.len(), "an array literal holds at most 65535 elements")?;
                 for elem in elems {
                     self.arena.push_expr_list(elem);
                 }
@@ -702,7 +734,8 @@ impl<'a> Parser<'a> {
                 }
                 self.consume(Token::RBrace)?;
                 let props_start = self.arena.start_prop_list();
-                let props_count = props.len() as u16;
+                let props_count =
+                    self.list_len(props.len(), "an object literal holds at most 65535 fields")?;
                 for (key, value) in props {
                     self.arena.push_prop_list(key, value);
                 }
@@ -756,9 +789,7 @@ impl<'a> Parser<'a> {
         }
 
         // Try to collect identifiers as potential arrow params
-        let params_start = self.arena.start_param_list();
-        #[allow(unused_assignments)]
-        let mut params_count = 0u16;
+        let mut params = Vec::new();
         let mut is_arrow_params = true;
 
         // First token must be identifier for arrow params
@@ -772,8 +803,7 @@ impl<'a> Parser<'a> {
         };
 
         if let Some(first_id) = first_ident {
-            self.arena.push_param_list(first_id);
-            params_count = 1;
+            params.push(first_id);
 
             // Collect more params separated by commas
             while self.check(&Token::Comma) && is_arrow_params {
@@ -781,8 +811,7 @@ impl<'a> Parser<'a> {
                 match &self.current {
                     Token::Identifier(s) => {
                         let id = self.strings.intern(s);
-                        self.arena.push_param_list(id);
-                        params_count += 1;
+                        params.push(id);
                         self.advance()?;
                     }
                     _ => {
@@ -796,11 +825,13 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 if self.check(&Token::Arrow) {
                     self.advance()?;
+                    let (params_start, params_count) =
+                        self.push_params(&params, "a function takes at most 65535 parameters")?;
                     return self.parse_arrow_body(params_start, params_count);
                 } else {
                     // Not an arrow function - reconstruct as expression
                     // For single identifier, return it as identifier expr
-                    if params_count == 1 {
+                    if params.len() == 1 {
                         return Ok(self.arena.alloc_expr(Expr::Identifier(first_id)));
                     }
                     // Multiple identifiers without => is a syntax error (no comma operator)
@@ -870,13 +901,11 @@ impl<'a> Parser<'a> {
         self.consume(Token::RParen)?;
         self.consume(Token::LBrace)?;
 
-        let arms_start = self.arena.start_arm_list();
-        let mut arms_count = 0u16;
-
+        // Arm bodies can hold nested matches that push their own arms, so the
+        // outer arms are collected first to keep their list contiguous.
+        let mut arms = Vec::new();
         while !self.check(&Token::RBrace) {
-            let (pattern, body) = self.parse_match_arm()?;
-            self.arena.push_arm(pattern, body);
-            arms_count += 1;
+            arms.push(self.parse_match_arm()?);
 
             if self.check(&Token::Comma) {
                 self.advance()?;
@@ -884,6 +913,12 @@ impl<'a> Parser<'a> {
         }
 
         self.consume(Token::RBrace)?;
+
+        let arms_count = self.list_len(arms.len(), "a match holds at most 65535 arms")?;
+        let arms_start = self.arena.start_arm_list();
+        for (pattern, body) in arms {
+            self.arena.push_arm(pattern, body);
+        }
 
         Ok(self.arena.alloc_expr(Expr::Match {
             scrutinee,
@@ -976,7 +1011,8 @@ impl<'a> Parser<'a> {
                 self.consume(Token::RBracket)?;
 
                 let elems_start = self.arena.start_pattern_list();
-                let elems_count = elems.len() as u16;
+                let elems_count =
+                    self.list_len(elems.len(), "an array pattern holds at most 65535 elements")?;
                 for elem in elems {
                     self.arena.push_pattern_list(elem);
                 }
@@ -1032,7 +1068,8 @@ impl<'a> Parser<'a> {
                 self.consume(Token::RBrace)?;
 
                 let fields_start = self.arena.start_pattern_field_list();
-                let fields_count = fields.len() as u16;
+                let fields_count =
+                    self.list_len(fields.len(), "an object pattern holds at most 65535 fields")?;
                 for (key, pattern) in fields {
                     self.arena.push_pattern_field(key, pattern);
                 }
@@ -1088,7 +1125,7 @@ impl<'a> Parser<'a> {
         self.consume(Token::RParen)?;
 
         let args_start = self.arena.start_expr_list();
-        let args_count = args.len() as u16;
+        let args_count = self.list_len(args.len(), "a perform passes at most 65535 arguments")?;
         for arg in args {
             self.arena.push_expr_list(arg);
         }
@@ -1114,8 +1151,9 @@ impl<'a> Parser<'a> {
     fn parse_handler_clauses(&mut self) -> Result<(u32, u16, StrId, ExprId)> {
         self.consume(Token::LBrace)?;
 
-        let clauses_start = self.arena.start_effect_clause_list();
-        let mut clauses_count = 0u16;
+        // Clause bodies can hold nested handlers that push their own clauses,
+        // so the outer clauses are collected first to keep their list contiguous.
+        let mut clauses = Vec::new();
         let mut return_param = StrId::EMPTY;
         let mut return_body = ExprId::NONE;
 
@@ -1162,8 +1200,7 @@ impl<'a> Parser<'a> {
 
                 self.consume(Token::LParen)?;
 
-                let params_start = self.arena.start_param_list();
-                let mut params_count = 0u16;
+                let mut params = Vec::new();
 
                 if !self.check(&Token::RParen) {
                     loop {
@@ -1181,8 +1218,7 @@ impl<'a> Parser<'a> {
                                 ));
                             }
                         };
-                        self.arena.push_param_list(param);
-                        params_count += 1;
+                        params.push(param);
                         if !self.check(&Token::Comma) {
                             break;
                         }
@@ -1191,6 +1227,8 @@ impl<'a> Parser<'a> {
                 }
 
                 self.consume(Token::RParen)?;
+                let (params_start, params_count) =
+                    self.push_params(&params, "an effect clause takes at most 65535 parameters")?;
                 self.consume(Token::ThinArrow)?;
 
                 let clause_body = if self.check(&Token::LBrace) {
@@ -1199,9 +1237,7 @@ impl<'a> Parser<'a> {
                     self.parse_expression()?
                 };
 
-                self.arena
-                    .push_effect_clause(effect, params_start, params_count, clause_body);
-                clauses_count += 1;
+                clauses.push((effect, params_start, params_count, clause_body));
             }
 
             if self.check(&Token::Comma) {
@@ -1211,7 +1247,15 @@ impl<'a> Parser<'a> {
 
         self.consume(Token::RBrace)?;
 
-        return Ok((clauses_start, clauses_count, return_param, return_body));
+        let clauses_count =
+            self.list_len(clauses.len(), "a handler holds at most 65535 clauses")?;
+        let clauses_start = self.arena.start_effect_clause_list();
+        for (effect, params_start, params_count, clause_body) in clauses {
+            self.arena
+                .push_effect_clause(effect, params_start, params_count, clause_body);
+        }
+
+        Ok((clauses_start, clauses_count, return_param, return_body))
     }
 
     /// Parse: handle { body } with { effect_clauses }

@@ -62,6 +62,11 @@ Strings use single or double quotes. Template literals and interpolation are
 not supported. Escape sequences are not decoded yet: backslashes remain part
 of the stored string.
 
+A list in source holds at most 65535 entries. That covers call and `perform`
+arguments, parameters, array and object literals, array and object patterns,
+match arms, and handler clauses. A longer list is a syntax error that names
+the limit.
+
 ## Values
 
 The guest-visible value kinds are:
@@ -79,7 +84,11 @@ The guest-visible value kinds are:
 No value is truthy or falsy. A condition must be `true` or `false`, and any
 other value faults the fiber. For example, `if (1) {}` faults with
 `condition must be a boolean, got number`. Operators never convert a value to
-another kind. Integers and floats are one kind, `number`.
+another kind. Integers and floats share one kind, `number`. Equality,
+ordering, and arithmetic treat them alike, so `1 == 1.0` is `true`, and `/`
+always returns a float. An array index accepts an integral float, so
+`scores[4 / 2]` reads index 2. `Fork!` fuel and `Join!` fiber ids still need
+integer values, so `{fuel: 10000 / 2}` faults.
 
 `()` is the only unit value. Statements, `return;`, a function that ends
 without `return`, `Print!`, and `Gc!` produce it. There is no `undefined` and
@@ -163,6 +172,9 @@ so does writing `.length`. Reading any named property other than `.length`
 faults with `` array has no property `label` ``. Standard JavaScript array
 methods are not provided.
 
+Functions have no properties. Writing one faults, as in
+`` cannot set property `label` of a function ``.
+
 To ask whether an object has a key, match it against an object pattern:
 
 ```vuzol
@@ -207,7 +219,12 @@ function expressions appear as `function` in the message. There is no
 `arguments` object, rest parameter, default parameter, generator, or async
 function.
 
-Named function declarations and expressions support recursion. Arrow bodies
+Parameter names must be distinct, so `function f(a, a) {}` is a syntax error.
+
+Named function declarations and expressions support recursion. A function
+expression's name is bound only inside its own body, so
+`let f = function g(n) { return n == 0 ? 0 : g(n - 1) }` recurses through
+`g`, while `g` is unknown outside it. Arrow bodies
 may be expressions or blocks. An expression body returns its value. A block
 body returns a value only through `return value`. `return;` and reaching the
 end of the block both return `()`, so `function f() { 5; }` returns `()`.
@@ -216,7 +233,9 @@ end of the block both return `()`, so `function f() { 5; }` returns `()`.
 
 Vuzol supports `if`/`else`, `while`, classic three-part `for`, `break`,
 `continue`, `return`, and the conditional expression `test ? yes : no`.
-Each test must be a boolean. `for...in` and `for...of` are not supported.
+Each test must be a boolean. Any part of a `for` header may be empty, and an
+empty test means `true`, so `for (;;)` runs until `break` or `return`.
+`for...in` and `for...of` are not supported.
 
 `do` turns a block into an expression. Its final unterminated expression is
 the block's value, and a block without one produces `()`:
@@ -250,7 +269,7 @@ Supported operators, from lower to higher precedence, are:
 | Comparison | `<`, `<=`, `>`, `>=` |
 | Additive | `+`, `-` |
 | Multiplicative | `*`, `/`, `%`, `**` |
-| Prefix | `-`, `!`, `~`, `++`, `--` |
+| Prefix | `-`, `!`, `++`, `--` |
 | Postfix | `++`, `--` |
 | Access and call | `.`, `[]`, `()` |
 
@@ -264,7 +283,7 @@ the fiber, and the message names the operator or the kinds involved:
   `"total: " + 3` faults with `cannot add string and number`. To print text
   next to a number, pass both to `Print!`, as in
   `perform Print!("total:", 3)`.
-- `-`, `*`, `/`, `%`, `**`, unary `-`, and `~` take numbers. For example,
+- `-`, `*`, `/`, `%`, `**`, and unary `-` take numbers. For example,
   `"6" - 1` faults with `` `-` takes numbers, got string and number ``.
 - `<`, `<=`, `>`, and `>=` take two numbers or two strings. Strings compare
   by Unicode code point, so `"10" < "9"` is `true`.
@@ -275,7 +294,7 @@ the fiber, and the message names the operator or the kinds involved:
   `cannot compare number with string`. `() == ()` is `true`, and `() == 0`
   faults with `cannot compare unit with number`.
 
-`===`, `!==`, and unary `+` are syntax errors. Use `==` and `!=`.
+`===`, `!==`, unary `+`, and `~` are syntax errors. Use `==` and `!=`.
 
 ```vuzol
 let total = 2 + 3;
@@ -286,9 +305,8 @@ perform Print!("total:", total);
 Unlike JavaScript, `**` currently shares precedence and left associativity
 with `*`, `/`, and `%`. Use parentheses when chaining exponentiation.
 
-Compound assignments, binary bitwise operators, shifts, nullish coalescing,
-optional chaining, and the comma operator are not currently parsed. Unary
-bitwise NOT (`~`) is supported. `++` and `--` update a variable that holds a
+Compound assignments, bitwise operators, shifts, nullish coalescing, optional
+chaining, and the comma operator are not currently parsed. `++` and `--` update a variable that holds a
 number. Any other value in the variable faults, and applying them to anything
 but a variable name, such as `point.x++`, is a syntax error.
 
@@ -324,7 +342,8 @@ Object patterns require every named property to exist but allow additional
 properties. This makes `{ok}` and `{err}` useful discriminators, and an object
 pattern is how a program asks whether a key exists. Array patterns
 must have exactly the same length as the value. Arms are tried from left to
-right. Failure to match any arm faults the current fiber.
+right. Failure to match any arm faults the current fiber and names the
+value's kind, as in `no match arm matched number`.
 
 An arm cannot carry a guard. `n if n > 0 => ...` is a syntax error. Test the
 condition inside the arm body instead:
@@ -542,6 +561,9 @@ The `Math` global currently provides:
   `cos`, `log`, `exp`, `trunc`, `sign`
 - two-argument functions: `pow`, `min`, `max`
 
+These properties are read-only. Writing one faults, as in
+`` cannot set read-only property `PI` ``.
+
 A call with a different number of arguments faults the fiber. Every argument
 must be a number, so `Math.floor("3")` faults with
 `` `Math.floor` takes numbers, got string ``.
@@ -576,7 +598,8 @@ The following table is a product boundary, not merely a missing-feature list:
 | Missing and extra call arguments | Removed; a count mismatch faults the fiber |
 | Truthiness | Removed; conditions, `!`, `&&`, and `||` take booleans |
 | Implicit conversion in operators | Removed; an operand of the wrong kind faults the fiber |
-| `===`, `!==`, unary `+` | Removed; each is a syntax error |
+| `===`, `!==`, unary `+`, `~` | Removed; each is a syntax error |
+| Properties on functions | Removed; writing one faults the fiber |
 | Destructuring declarations, spread, rest | Not supported |
 | Template strings, regex literals, symbols, bigint | Not supported |
 | Optional chaining and nullish coalescing | Not supported |

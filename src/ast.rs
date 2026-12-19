@@ -163,7 +163,6 @@ impl BinaryOp {
 pub enum UnaryOp {
     Neg,
     Not,
-    BitNot,
 }
 
 impl UnaryOp {
@@ -171,7 +170,6 @@ impl UnaryOp {
         match self {
             UnaryOp::Neg => "-",
             UnaryOp::Not => "!",
-            UnaryOp::BitNot => "~",
         }
     }
 }

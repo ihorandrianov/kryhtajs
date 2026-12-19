@@ -719,7 +719,6 @@ fn read_unary_op(r: &mut ByteReader) -> Result<UnaryOp> {
     Ok(match r.u8()? {
         0 => UnaryOp::Neg,
         1 => UnaryOp::Not,
-        2 => UnaryOp::BitNot,
         tag => {
             return Err(JSError::Message(format!(
                 "snapshot: bad unary op tag {tag}"
@@ -1951,7 +1950,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 9;
+pub const VERSION: u8 = 10;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();
@@ -2714,7 +2713,7 @@ mod tests {
         for op in bin_ops {
             write_binary_op(&mut w, op);
         }
-        let unary_ops = [UnaryOp::Neg, UnaryOp::Not, UnaryOp::BitNot];
+        let unary_ops = [UnaryOp::Neg, UnaryOp::Not];
         for op in unary_ops {
             write_unary_op(&mut w, op);
         }

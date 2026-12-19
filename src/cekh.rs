@@ -416,16 +416,20 @@ impl CEKH {
                 params_count,
                 body,
             } => {
-                let func_data = FunctionData::new(
-                    params_start,
-                    params_count,
-                    body,
-                    self.env, // Capture current environment
-                    if name.0 != 0 { Some(name) } else { None },
-                );
-                let func_obj = Object::closure(func_data);
-                let func_id = self.objects.alloc(func_obj);
-                self.control = Control::Value(JSValue::Function(ObjId(func_id.index() as u32)));
+                let name = (name != StrId::EMPTY).then_some(name);
+                // A named function expression sees its own name, bound in a
+                // scope between the function and its surroundings.
+                let captured = match name {
+                    Some(_) => self.envs.extend(self.env),
+                    None => self.env,
+                };
+                let func_data = FunctionData::new(params_start, params_count, body, captured, name);
+                let func_id = self.objects.alloc(Object::closure(func_data));
+                let func_val = JSValue::Function(ObjId(func_id.index() as u32));
+                if let Some(name) = name {
+                    self.envs.define(captured, name, func_val);
+                }
+                self.control = Control::Value(func_val);
             }
 
             Expr::Arrow {
@@ -631,27 +635,20 @@ impl CEKH {
             } => {
                 let loop_env = self.envs.extend(self.env);
 
-                if init.is_some() {
-                    self.control = Control::Stmt(init);
-                    self.env = loop_env;
-                    self.cont = self.conts.alloc(Kont::ForTestK {
-                        test,
-                        update,
-                        body,
-                        env: loop_env,
-                        k: self.cont,
-                    });
+                // ForTestK evaluates the test itself, so it receives a value it ignores.
+                self.control = if init.is_some() {
+                    Control::Stmt(init)
                 } else {
-                    self.control = Control::Expr(test);
-                    self.env = loop_env;
-                    self.cont = self.conts.alloc(Kont::ForTestK {
-                        test,
-                        update,
-                        body,
-                        env: loop_env,
-                        k: self.cont,
-                    });
-                }
+                    Control::Value(JSValue::Unit)
+                };
+                self.env = loop_env;
+                self.cont = self.conts.alloc(Kont::ForTestK {
+                    test,
+                    update,
+                    body,
+                    env: loop_env,
+                    k: self.cont,
+                });
             }
 
             Stmt::Block {
@@ -973,11 +970,7 @@ impl CEKH {
                         k,
                     });
                 } else {
-                    if test.is_some() {
-                        self.control = Control::Expr(test);
-                    } else {
-                        self.control = Control::Value(JSValue::Bool(true));
-                    }
+                    self.control = Control::Value(JSValue::Unit);
                     self.env = env;
                     self.cont = self.conts.alloc(Kont::ForTestK {
                         test,
@@ -996,11 +989,7 @@ impl CEKH {
                 env,
                 k,
             } => {
-                if test.is_some() {
-                    self.control = Control::Expr(test);
-                } else {
-                    self.control = Control::Value(JSValue::Bool(true));
-                }
+                self.control = Control::Value(JSValue::Unit);
                 self.env = env;
                 self.cont = self.conts.alloc(Kont::ForTestK {
                     test,
@@ -1437,18 +1426,8 @@ impl CEKH {
                                 env,
                                 k: outer,
                             });
-                        } else if test.is_some() {
-                            self.control = Control::Expr(test);
-                            self.env = env;
-                            self.cont = self.conts.alloc(Kont::ForTestK {
-                                test,
-                                update,
-                                body,
-                                env,
-                                k: outer,
-                            });
                         } else {
-                            self.control = Control::Value(JSValue::Bool(true));
+                            self.control = Control::Value(JSValue::Unit);
                             self.env = env;
                             self.cont = self.conts.alloc(Kont::ForTestK {
                                 test,
@@ -1559,7 +1538,6 @@ impl CEKH {
     fn apply_unary(&mut self, op: UnaryOp, val: JSValue) -> Result<JSValue> {
         match op {
             UnaryOp::Neg => Ok(JSValue::Float(-number_operand(op, val)?)),
-            UnaryOp::BitNot => Ok(JSValue::Int(!(number_operand(op, val)? as i32))),
             UnaryOp::Not => match val {
                 JSValue::Bool(b) => Ok(JSValue::Bool(!b)),
                 _ => Err(JSError::Message(format!(
@@ -1726,23 +1704,36 @@ impl CEKH {
     }
 
     fn set_property(&mut self, obj: JSValue, property: StrId, value: JSValue) -> Result<()> {
+        let name = self.strings.get(property).unwrap_or("?");
         let obj_id = match obj {
-            JSValue::Object(id) | JSValue::Function(id) => id,
+            JSValue::Object(id) => id,
             JSValue::Array(_) => {
-                let name = self.strings.get(property).unwrap_or("?");
                 return Err(JSError::Message(format!(
                     "cannot set property `{name}` of an array"
+                )));
+            }
+            JSValue::Function(_) => {
+                return Err(JSError::Message(format!(
+                    "cannot set property `{name}` of a function"
                 )));
             }
             _ => return Err(JSError::type_error("Cannot set property of non-object")),
         };
 
-        let obj = self
+        let object = self
             .objects
             .get_mut(obj_id.into_arena_id())
             .ok_or(JSError::InternalError("Invalid object"))?;
-
-        obj.set(property, value);
+        if object
+            .properties
+            .get(&property)
+            .is_some_and(|p| !p.writable)
+        {
+            return Err(JSError::Message(format!(
+                "cannot set read-only property `{name}`"
+            )));
+        }
+        object.set(property, value);
         Ok(())
     }
 
@@ -1869,9 +1860,10 @@ impl CEKH {
             }
         }
 
-        Err(JSError::runtime_error(
-            "No pattern matched in match expression",
-        ))
+        Err(JSError::Message(format!(
+            "no match arm matched {}",
+            val.kind()
+        )))
     }
 
     fn match_pattern(
