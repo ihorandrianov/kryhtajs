@@ -67,7 +67,12 @@ impl<'a> Parser<'a> {
     fn push_params(&mut self, params: &[StrId], too_long: &'static str) -> Result<(u32, u16)> {
         let count = self.list_len(params.len(), too_long)?;
         let mut seen = HashSet::with_capacity(params.len());
-        if !params.iter().all(|name| seen.insert(*name)) {
+        // `_` marks a parameter the body ignores, so it may repeat.
+        let repeats = params
+            .iter()
+            .filter(|name| self.strings.get(**name) != Some("_"))
+            .any(|name| !seen.insert(*name));
+        if repeats {
             return Err(JSError::syntax(
                 "duplicate parameter name",
                 self.lexer.line(),
