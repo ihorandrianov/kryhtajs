@@ -33,7 +33,9 @@ pub enum JSValue {
     Function(ObjId),
     Array(ObjId),
     Handler(HandlerId),
-    Continuation(ContId, EnvId),
+    /// Captured stack, its environment, and the HandlerK that caught the
+    /// effect. Resume rebuilds the stack up to and including that handler.
+    Continuation(ContId, EnvId, ContId),
 }
 
 impl JSValue {
@@ -45,7 +47,7 @@ impl JSValue {
             JSValue::Float(f) => *f != 0.0 && !f.is_nan(),
             JSValue::String(s) => s.0 != 0,
             JSValue::Object(_) | JSValue::Function(_) | JSValue::Array(_) => true,
-            JSValue::Continuation(_, _) => true,
+            JSValue::Continuation(..) => true,
             JSValue::Handler(_) => true,
         }
     }
@@ -62,7 +64,7 @@ impl JSValue {
             JSValue::Int(_) | JSValue::Float(_) => "number",
             JSValue::String(_) => "string",
             JSValue::Object(_) | JSValue::Array(_) => "object",
-            JSValue::Function(_) | JSValue::Continuation(_, _) => "function",
+            JSValue::Function(_) | JSValue::Continuation(..) => "function",
             JSValue::Handler(_) => "handler",
         }
     }

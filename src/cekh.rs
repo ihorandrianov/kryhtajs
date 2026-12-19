@@ -1574,13 +1574,13 @@ impl CEKH {
     ) -> Result<()> {
         let obj_id = match callee {
             JSValue::Function(id) => id,
-            JSValue::Continuation(cont_id, env_id) => {
+            JSValue::Continuation(cont_id, env_id, handler) => {
                 let value = args.first().copied().unwrap_or(JSValue::Undefined);
 
                 // Rebase the captured continuation so that when it reaches
-                // the HandlerK, it returns to our current continuation (k)
-                // instead of continuing past the handler.
-                let rebased_cont = self.rebase_continuation(cont_id, k);
+                // the matched HandlerK, it returns to our current continuation
+                // (k) instead of continuing past the handler.
+                let rebased_cont = self.rebase_continuation(cont_id, handler, k)?;
                 self.cont = rebased_cont;
                 self.env = env_id;
                 self.control = Control::Value(value);
@@ -1663,7 +1663,7 @@ impl CEKH {
                     JSValue::Int(_) | JSValue::Float(_) => "number",
                     JSValue::String(_) => "string",
                     JSValue::Object(_) | JSValue::Array(_) => "object",
-                    JSValue::Function(_) | JSValue::Continuation(_, _) => "function",
+                    JSValue::Function(_) | JSValue::Continuation(..) => "function",
                     JSValue::Handler(_) => "handler",
                 };
                 let str_id = self.strings.intern(type_str);
@@ -1929,7 +1929,7 @@ impl CEKH {
             JSValue::Object(_)
             | JSValue::Array(_)
             | JSValue::Function(_)
-            | JSValue::Continuation(_, _)
+            | JSValue::Continuation(..)
             | JSValue::Handler(_) => true,
         }
     }
@@ -1983,7 +1983,7 @@ impl CEKH {
             JSValue::Object(_) => "[object Object]".to_string(),
             JSValue::Array(_) => "[object Array]".to_string(),
             JSValue::Function(_) => "[object Function]".to_string(),
-            JSValue::Continuation(_, _) => "[cont Continuation]".to_string(),
+            JSValue::Continuation(..) => "[cont Continuation]".to_string(),
             JSValue::Handler(_) => "[handler Handler]".to_string(),
         }
     }
@@ -2001,7 +2001,7 @@ impl CEKH {
             (JSValue::Object(a), JSValue::Object(b)) => a == b,
             (JSValue::Array(a), JSValue::Array(b)) => a == b,
             (JSValue::Function(a), JSValue::Function(b)) => a == b,
-            (JSValue::Continuation(a, _), JSValue::Continuation(b, _)) => a == b,
+            (JSValue::Continuation(a, ..), JSValue::Continuation(b, ..)) => a == b,
             (JSValue::Handler(a), JSValue::Handler(b)) => a == b,
             _ => false,
         }
@@ -2193,7 +2193,7 @@ impl CEKH {
                             continue;
                         };
                         let params = ast.get_param_list(clause.params_start, clause.params_count);
-                        let resume = JSValue::Continuation(self.cont, self.env);
+                        let resume = JSValue::Continuation(self.cont, self.env, k);
                         let mut bindings = HashMap::new();
                         for (i, param) in params.iter().enumerate() {
                             if i < args.len() {
@@ -2218,64 +2218,49 @@ impl CEKH {
         }
     }
 
-    /// Rebase a captured continuation so that when it reaches the HandlerK,
-    /// it returns to `new_return_k` after applying the return clause.
-    /// This implements proper delimited continuation semantics for resume:
-    /// - The resumed value flows through the continuation up to the handler
-    /// - The handler's return clause transforms the value
-    /// - Then the transformed value returns to the resume call site
-    fn rebase_continuation(&mut self, cont: ContId, new_return_k: ContId) -> ContId {
-        // Walk the continuation chain and rebuild it with HandlerK's k replaced
-        let mut stack = Vec::new();
+    /// Rebase a captured continuation so that when it reaches `handler`, the
+    /// HandlerK that caught the effect, it returns to `new_return_k` after
+    /// applying the return clause. Every frame in between is rebuilt,
+    /// including inner handlers for other effects, so the resumed value flows
+    /// through all of them before the handler's return clause sees it.
+    fn rebase_continuation(
+        &mut self,
+        cont: ContId,
+        handler: ContId,
+        new_return_k: ContId,
+    ) -> Result<ContId> {
+        let mut frames = Vec::new();
         let mut current = cont;
-
-        // Collect continuations until we find HandlerK
         loop {
-            let Some(kont) = self.conts.get(current).cloned() else {
-                break;
+            let step = self
+                .conts
+                .get(current)
+                .and_then(|kont| Some((kont.clone(), kont.outer()?)));
+            debug_assert!(
+                step.is_some(),
+                "handler {handler:?} is not on the chain captured at {cont:?}"
+            );
+            let Some((kont, outer)) = step else {
+                return Err(JSError::InternalError(
+                    "resumed continuation does not reach its handler",
+                ));
             };
-
-            match &kont {
-                Kont::Halt => {
-                    // No handler found, just return original
-                    // (shouldn't happen in well-formed code)
-                    return cont;
-                }
-                Kont::HandlerK {
-                    clauses_start,
-                    clauses_count,
-                    env,
-                    return_body,
-                    return_param,
-                    k: _,
-                } => {
-                    // Found the handler - rebuild with k pointing to resume call site
-                    let new_handler = Kont::HandlerK {
-                        clauses_start: *clauses_start,
-                        clauses_count: *clauses_count,
-                        env: *env,
-                        return_body: *return_body,
-                        return_param: *return_param,
-                        k: new_return_k,
-                    };
-                    let mut result = self.conts.alloc(new_handler);
-
-                    // Rebuild the stack in reverse order
-                    while let Some(k) = stack.pop() {
-                        result = self.rebuild_kont_with_k(k, result);
-                    }
-
-                    return result;
-                }
-                _ => {
-                    stack.push(kont.clone());
-                    current = kont.outer().unwrap_or(self.conts.halt());
-                }
+            frames.push(kont);
+            if current == handler {
+                break;
             }
+            current = outer;
         }
+        debug_assert!(
+            matches!(frames.last(), Some(Kont::HandlerK { .. })),
+            "resume delimiter {handler:?} is not a handler frame"
+        );
 
-        // No handler found, return original
-        cont
+        let mut result = new_return_k;
+        while let Some(kont) = frames.pop() {
+            result = self.rebuild_kont_with_k(kont, result);
+        }
+        Ok(result)
     }
 
     /// Rebuild a continuation with a new outer continuation k

@@ -176,10 +176,11 @@ fn write_value(w: &mut ByteWriter, v: JSValue) {
             w.u8(9);
             w.u32(h.index() as u32);
         }
-        JSValue::Continuation(k, e) => {
+        JSValue::Continuation(k, e, h) => {
             w.u8(10);
             w.u32(k.index() as u32);
             w.u32(e.index() as u32);
+            w.u32(h.index() as u32);
         }
     }
 }
@@ -199,7 +200,8 @@ fn read_value(r: &mut ByteReader) -> Result<JSValue> {
         10 => {
             let k = ContId::new(r.u32()?);
             let e = EnvId::new(r.u32()?);
-            JSValue::Continuation(k, e)
+            let h = ContId::new(r.u32()?);
+            JSValue::Continuation(k, e, h)
         }
         tag => return Err(JSError::Message(format!("snapshot: bad value tag {tag}"))),
     })
@@ -2002,7 +2004,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 4;
+pub const VERSION: u8 = 5;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();
@@ -2438,7 +2440,11 @@ mod tests {
         let mut w = ByteWriter::new();
         write_value(
             &mut w,
-            JSValue::Continuation(crate::ContId::new(3), crate::EnvId::new(9)),
+            JSValue::Continuation(
+                crate::ContId::new(3),
+                crate::EnvId::new(9),
+                crate::ContId::new(5),
+            ),
         );
         write_value(&mut w, JSValue::Float(6.25));
 
@@ -2452,7 +2458,11 @@ mod tests {
         let mut r = ByteReader::new(&bytes);
         assert_eq!(
             read_value(&mut r).unwrap(),
-            JSValue::Continuation(crate::ContId::new(3), crate::EnvId::new(9))
+            JSValue::Continuation(
+                crate::ContId::new(3),
+                crate::EnvId::new(9),
+                crate::ContId::new(5),
+            )
         );
         assert_eq!(read_value(&mut r).unwrap(), JSValue::Float(6.25));
         let obj2 = read_object(&mut r).unwrap();

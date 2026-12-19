@@ -172,9 +172,10 @@ impl GC {
             JSValue::Handler(handler_id) => {
                 self.trace_handler(handler_id, interpreter);
             }
-            JSValue::Continuation(cont_id, env_id) => {
+            JSValue::Continuation(cont_id, env_id, handler) => {
                 self.work_list.push(WorkItem::Env(env_id));
                 self.work_list.push(WorkItem::Cont(cont_id));
+                self.work_list.push(WorkItem::Cont(handler));
             }
             JSValue::Undefined
             | JSValue::Null

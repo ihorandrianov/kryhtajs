@@ -100,7 +100,7 @@ fn convert_out(interp: &CEKH, v: JSValue, visiting: &mut HashSet<u32>) -> Result
             visiting.remove(&id.0);
             out
         }
-        JSValue::Function(_) | JSValue::Handler(_) | JSValue::Continuation(_, _) => {
+        JSValue::Function(_) | JSValue::Handler(_) | JSValue::Continuation(..) => {
             return Err(JSError::Message(
                 "host boundary: cannot convert code (function/handler/continuation) to a host value"
                     .to_string(),
