@@ -220,6 +220,8 @@ function expressions appear as `function` in the message. There is no
 function.
 
 Parameter names must be distinct, so `function f(a, a) {}` is a syntax error.
+The one exception is `_`, which marks a parameter the body ignores and may
+repeat, as in `(_, _) => 1`.
 
 Named function declarations and expressions support recursion. A function
 expression's name is bound only inside its own body, so
