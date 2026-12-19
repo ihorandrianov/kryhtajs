@@ -1054,3 +1054,44 @@ fn indexing_a_non_object_faults() {
         ("let n = 1; n[0]", "cannot index number"),
     ]);
 }
+
+#[test]
+fn a_guarded_match_arm_is_a_syntax_error() {
+    for source in [
+        "match (1) { x if x > 0 => \"positive\", _ => \"other\" }",
+        "match (-1) { x if x > 0 => \"positive\", _ => \"other\" }",
+    ] {
+        match run_js(source) {
+            Err(JSError::SyntaxError(error)) => assert!(
+                error.message.contains("match guards are not supported"),
+                "{source}: {}",
+                error.message
+            ),
+            other => panic!("{source}: expected a syntax error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn arrays_have_no_named_properties() {
+    assert_faults_with(&[
+        (
+            "let a = [1]; a.foo = 2",
+            "cannot set property `foo` of an array",
+        ),
+        (
+            "let a = [1, 2]; a.length = 0",
+            "cannot set property `length` of an array",
+        ),
+        ("let a = [1]; a.foo", "array has no property `foo`"),
+    ]);
+}
+
+#[test]
+fn array_length_and_index_writes_still_work() {
+    assert_eq!(
+        run_js("let a = [1, 2]; a[0] = 7; a[2] = 9; a.length == 3 && a[0] == 7 && a[2] == 9")
+            .unwrap(),
+        JSValue::Bool(true)
+    );
+}
