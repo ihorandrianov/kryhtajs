@@ -34,7 +34,7 @@ factorial(6)
 ```
 
 The value of a program is the value produced by its final statement. The CLI
-prints a final value unless it is `undefined`.
+prints the final value unless it is `()`, the unit value.
 
 ## Source text
 
@@ -66,8 +66,7 @@ of the stored string.
 
 The guest-visible value kinds are:
 
-- `undefined`
-- `null`
+- unit, written `()`
 - booleans
 - numbers, stored as signed 32-bit integers or 64-bit floating-point values
 - strings
@@ -81,6 +80,12 @@ No value is truthy or falsy. A condition must be `true` or `false`, and any
 other value faults the fiber. For example, `if (1) {}` faults with
 `condition must be a boolean, got number`. Operators never convert a value to
 another kind. Integers and floats are one kind, `number`.
+
+`()` is the only unit value. Statements, `return;`, a function that ends
+without `return`, `Print!`, and `Gc!` produce it. There is no `undefined` and
+no `null`. Each is a syntax error whose message points to `()`. The `??`
+operator is a syntax error too. Nothing produces `()` to stand for a missing
+value: reading a missing property or an index out of range faults instead.
 
 There is no `typeof` operator and no `this`. Both are syntax errors.
 
@@ -100,8 +105,8 @@ const named = 40;
 mutable + named
 ```
 
-- `let` creates a lexical binding. An omitted initializer produces
-  `undefined`.
+- `let` creates a lexical binding and requires an initializer, so `let x;`
+  is a syntax error.
 - `const` creates a lexical binding and requires an initializer.
 - `var` is a syntax error. Use `let`.
 - A function declaration binds its name in the enclosing block or function
@@ -132,19 +137,40 @@ route.selected = true;
 
 let scores = [81, 82, 0];
 scores[2] = 75;
+scores[3] = 90;
 
-route.metrics.distance + scores[1]
+route.metrics.distance + scores[1] + scores.length
 ```
 
 Object literal keys may be identifiers or quoted strings and always require a
 colon and value. Object shorthand, computed literal keys, methods, getters,
 setters, and spread syntax are not supported.
 
-Properties can be read and written with `object.name` or `object[key]` when
-the key is a string. Missing properties return `undefined`. Arrays support
-integer indexing and `.length`. Writing beyond the end grows an array and
-fills intermediate positions with `undefined`. Standard JavaScript array
-methods are not provided.
+Properties can be read and written with `object.name` or `object[key]`. The
+key must be a string, and any other key faults. Reading a missing property
+faults and names it, as in `` object has no property `speed` ``. Reading a
+property of a number, boolean, string, or `()` faults too. The one exception
+is `.length` on a string, which counts its characters.
+
+An array index must be an integer number. Reads take an index from `0` to
+the length minus one, and anything else faults, as in
+`index 5 is out of range for an array of length 3`. A string or fractional
+key such as `scores["length"]` or `scores[0.5]` faults. Writing at the length
+appends one element, and writing further out faults, so an array has no
+holes. `.length` reads the element count. Standard JavaScript array methods
+are not provided.
+
+To ask whether an object has a key, match it against an object pattern:
+
+```vuzol
+let config = { retries: 3 };
+let timeout = match (config) {
+    {timeout} => timeout,
+    _ => 30
+};
+
+timeout
+```
 
 Objects and arrays have identity: equality compares references, not their
 contents. Prototype mutation exists internally for serialization but the
@@ -179,8 +205,9 @@ function expressions appear as `function` in the message. There is no
 function.
 
 Named function declarations and expressions support recursion. Arrow bodies
-may be expressions or blocks. A function that reaches the end of a block
-without `return` produces `undefined`.
+may be expressions or blocks. An expression body returns its value. A block
+body returns a value only through `return value`. `return;` and reaching the
+end of the block both return `()`, so `function f() { 5; }` returns `()`.
 
 ## Control flow and block expressions
 
@@ -189,7 +216,7 @@ Vuzol supports `if`/`else`, `while`, classic three-part `for`, `break`,
 Each test must be a boolean. `for...in` and `for...of` are not supported.
 
 `do` turns a block into an expression. Its final unterminated expression is
-the block's value:
+the block's value, and a block without one produces `()`:
 
 ```vuzol
 let total = do {
@@ -242,7 +269,8 @@ the fiber, and the message names the operator or the kinds involved:
   so `1 == 1.0` is `true`. Strings compare by content. Objects, arrays,
   functions, handlers, and continuations compare by identity. Values of
   different kinds fault instead of comparing unequal: `1 == "1"` faults with
-  `cannot compare number with string`, and so does `undefined == null`.
+  `cannot compare number with string`. `() == ()` is `true`, and `() == 0`
+  faults with `cannot compare unit with number`.
 
 `===`, `!==`, and unary `+` are syntax errors. Use `==` and `!=`.
 
@@ -281,7 +309,7 @@ Patterns may be:
 
 - `_`, which matches anything without binding it
 - an identifier, which matches anything and binds the value
-- an `undefined`, `null`, boolean, number, or string literal
+- a `()`, boolean, number, or string literal
 - an exact-length array pattern such as `[head, tail]`
 - a structural object pattern such as `{ok}` or `{point: {x, y}}`
 
@@ -290,7 +318,8 @@ value of another kind does not fault. It fails to match, and the next arm is
 tried, so `match (1) { "1" => "text", 1 => "number" }` is `"number"`.
 
 Object patterns require every named property to exist but allow additional
-properties. This makes `{ok}` and `{err}` useful discriminators. Array patterns
+properties. This makes `{ok}` and `{err}` useful discriminators, and an object
+pattern is how a program asks whether a key exists. Array patterns
 must have exactly the same length as the value. Arms are tried from left to
 right. Failure to match any arm faults the current fiber.
 
@@ -310,7 +339,7 @@ let result = handle {
     Read!(resume) -> resume(41),
     Write!(value, resume) -> {
         perform Print!("write:", value);
-        resume(undefined)
+        resume(())
     }
 };
 
@@ -326,7 +355,7 @@ parameter, conventionally `resume`. The clause declares one parameter for each
 `perform`, and the message names the effect and both counts. Calling
 `resume(value)` continues the handled computation as if the `perform`
 expression had produced `value`. The continuation takes exactly one argument,
-so `resume()` faults. To resume without a meaningful value, pass `undefined`.
+so `resume()` faults. To resume without a meaningful value, pass `()`.
 Not calling `resume` aborts the handled block and makes the clause body's value
 the result of the entire `handle` expression.
 
@@ -432,10 +461,10 @@ them:
 
 | Effect | Result | Meaning |
 |---|---|---|
-| `Print!(...values)` | `undefined` | Convert and print values separated by spaces. |
+| `Print!(...values)` | `()` | Convert and print values separated by spaces. |
 | `Fork!(function[, options])` | integer | Start a child fiber. `options.fuel` creates a fuel carve. |
 | `Join!(fiberId)` | object | Wait for and reap a child, returning `{ok}` or `{err}`. |
-| `Gc!()` | `undefined` | Request a full garbage collection. |
+| `Gc!()` | `()` | Request a full garbage collection. |
 | `Snapshot!(key)` | string | Store the whole runtime and return `"saved"`; restoration sees `"restored"`. |
 
 Each runtime effect takes the arguments that its row shows. A different count
@@ -482,10 +511,14 @@ match (approval) {
 }
 ```
 
-Values crossing the host boundary may contain `undefined`, `null`, booleans,
-numbers, strings, arrays, and objects. Functions, handlers, continuations, and
-cyclic object graphs cannot cross. Ungranted effects fault at the `perform`
-site, making grants an explicit capability boundary.
+Values crossing the host boundary may contain `()`, booleans, numbers,
+strings, arrays, and objects. `()` crosses as `HostValue::Unit`. Vuzol has no
+null, so a host whose data holds a JSON `null` decides what the program sees:
+`HostValue::Unit` when the null only means "nothing", or an object without
+that key, which the program can test with an object pattern. Functions,
+handlers, continuations, and cyclic object graphs cannot cross. Ungranted
+effects fault at the `perform` site, making grants an explicit capability
+boundary.
 
 ## Math
 
@@ -520,6 +553,10 @@ The following table is a product boundary, not merely a missing-feature list:
 | Promises and `async`/`await` | Not supported |
 | Classes, constructors, prototypes | Not supported |
 | `var`, `this`, `typeof` | Removed; each is a syntax error |
+| `undefined`, `null`, `??` | Removed; each is a syntax error, and `()` is the unit value |
+| `let` without an initializer | Removed; a syntax error |
+| Reading a missing property or an index out of range | Removed; each faults the fiber |
+| Array holes and non-integer array keys | Removed; writing past the end or using such a key faults |
 | Implicit globals and reading undeclared names | Removed; each faults the fiber |
 | Missing and extra call arguments | Removed; a count mismatch faults the fiber |
 | Truthiness | Removed; conditions, `!`, `&&`, and `||` take booleans |
@@ -544,6 +581,8 @@ for these `0.1` limitations:
 - Snapshot and replay formats are versioned but do not yet have migrations.
 - `const` immutability is not enforced.
 - Match guards are parsed but ignored.
+- There is no `Option` type yet. Model an absent value with object keys, such
+  as `{ok}` against `{err}`, and match on them. Do not use `()` for it.
 - String escapes are retained rather than decoded.
 - Full ECMAScript numeric and operator syntax is not supported.
 

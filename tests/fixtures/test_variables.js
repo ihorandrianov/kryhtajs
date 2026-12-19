@@ -72,9 +72,9 @@ let t18inner = false;
 }
 let t18 = x == 1 && t18inner;
 
-// Uninitialized let
-let u;
-let t19 = u == undefined;
+// A binding can hold unit
+let u = ();
+let t19 = u == ();
 
 // Final result
 t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8 && t9 && t10 &&

@@ -4,8 +4,6 @@ use crate::error::{JSError, Result};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token<'a> {
-    Undefined,
-    Null,
     True,
     False,
     Number(f64),
@@ -53,7 +51,6 @@ pub enum Token<'a> {
     PipePipe,
     Bang,
     Question,
-    QuestionQuestion,
     Amp,
     Pipe,
     Caret,
@@ -226,8 +223,8 @@ impl<'a> Lexer<'a> {
             "var" => return unsupported("'var' is not supported — use 'let'"),
             "this" => return unsupported("'this' is not supported"),
             "typeof" => return unsupported("'typeof' is not supported"),
-            "undefined" => Token::Undefined,
-            "null" => Token::Null,
+            "undefined" => return unsupported("'undefined' is not supported — use '()' for the unit value"),
+            "null" => return unsupported("'null' is not supported — use '()' for the unit value"),
             "true" => Token::True,
             "false" => Token::False,
             "let" => Token::Let,
@@ -502,14 +499,12 @@ impl<'a> Lexer<'a> {
                 }
             }
 
-            '?' => {
-                if self.peek() == Some('?') {
-                    self.advance();
-                    Ok(Token::QuestionQuestion)
-                } else {
-                    Ok(Token::Question)
-                }
-            }
+            '?' if self.peek() == Some('?') => Err(JSError::syntax(
+                "'??' is not supported — there is no null to fall back from",
+                self.start_line,
+                self.start_column,
+            )),
+            '?' => Ok(Token::Question),
 
             '"' | '\'' => self.string(c),
 

@@ -175,8 +175,7 @@ impl GC {
                 self.work_list.push(WorkItem::Cont(cont_id));
                 self.work_list.push(WorkItem::Cont(handler));
             }
-            JSValue::Undefined
-            | JSValue::Null
+            JSValue::Unit
             | JSValue::Bool(_)
             | JSValue::Int(_)
             | JSValue::Float(_) => {}
@@ -234,8 +233,7 @@ impl GC {
             }
 
             Kont::AndK { env, k, .. }
-            | Kont::OrK { env, k, .. }
-            | Kont::NullishK { env, k, .. } => {
+            | Kont::OrK { env, k, .. } => {
                 self.work_list.push(WorkItem::Env(env));
                 self.work_list.push(WorkItem::Cont(k));
             }

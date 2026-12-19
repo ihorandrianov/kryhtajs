@@ -160,6 +160,11 @@ fn main() -> Result<()> {
 - `rt.snapshot(path)` saves pending calls, and restoring the snapshot brings
   them back. A process can suspend on a tool call and exit. A later process
   restores the snapshot and gets the same pending call.
+- Effect arguments and host answers are `HostValue`s, and `HostValue::Unit`
+  is the unit value `()`. Vuzol has no null. When your data holds a JSON
+  `null`, choose what the script sees: `HostValue::Unit` when the null only
+  means "nothing", or an object without that key, which the script can test
+  with a pattern such as `{value}`.
 
 `cargo run --example host_effect` runs this loop end to end.
 

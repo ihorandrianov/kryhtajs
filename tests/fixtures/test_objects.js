@@ -1,8 +1,8 @@
 // Test objects and arrays
 
-// Empty object
+// An empty object has no keys, so a key pattern does not match
 let obj1 = {};
-let t1 = obj1.a == undefined;
+let t1 = match (obj1) { {a} => false, _ => true };
 
 // Object with properties
 let obj2 = { a: 1, b: 2, c: 3 };
@@ -60,8 +60,8 @@ arr4[1] = 99;
 let t13 = arr4[1] == 99;
 
 // Mixed array
-let arr5 = [1, "two", true, null];
-let t14 = arr5[0] == 1 && arr5[1] == "two" && arr5[2] == true && arr5[3] == null;
+let arr5 = [1, "two", true, ()];
+let t14 = arr5[0] == 1 && arr5[1] == "two" && arr5[2] == true && arr5[3] == ();
 
 // Nested arrays (using intermediate)
 let arr6a = [1, 2];

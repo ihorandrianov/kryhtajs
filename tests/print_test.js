@@ -11,6 +11,6 @@ handle {
 } with {
     Print!(msg, resume) -> {
         perform Print!("[CUSTOM]", msg)
-        resume(undefined)
+        resume(())
     }
 }

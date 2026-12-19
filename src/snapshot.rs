@@ -142,8 +142,7 @@ impl<'a> ByteReader<'a> {
 
 fn write_value(w: &mut ByteWriter, v: JSValue) {
     match v {
-        JSValue::Undefined => w.u8(0),
-        JSValue::Null => w.u8(1),
+        JSValue::Unit => w.u8(0),
         JSValue::Bool(b) => {
             w.u8(2);
             w.bool_(b);
@@ -187,8 +186,7 @@ fn write_value(w: &mut ByteWriter, v: JSValue) {
 
 fn read_value(r: &mut ByteReader) -> Result<JSValue> {
     Ok(match r.u8()? {
-        0 => JSValue::Undefined,
-        1 => JSValue::Null,
+        0 => JSValue::Unit,
         2 => JSValue::Bool(r.bool_()?),
         3 => JSValue::Int(r.i32()?),
         4 => JSValue::Float(r.f64()?),
@@ -227,8 +225,7 @@ fn read_seq_values(r: &mut ByteReader) -> Result<Vec<JSValue>> {
 // `write_value`/`read_value` this codec needs no runtime/interner access.
 pub(crate) fn write_host_value(w: &mut ByteWriter, v: &HostValue) {
     match v {
-        HostValue::Undefined => w.u8(0),
-        HostValue::Null => w.u8(1),
+        HostValue::Unit => w.u8(0),
         HostValue::Bool(b) => {
             w.u8(2);
             w.bool_(*b);
@@ -280,8 +277,7 @@ fn read_host_value_at(r: &mut ByteReader, depth: u32) -> Result<HostValue> {
         ));
     }
     Ok(match r.u8()? {
-        0 => HostValue::Undefined,
-        1 => HostValue::Null,
+        0 => HostValue::Unit,
         2 => HostValue::Bool(r.bool_()?),
         3 => HostValue::Int(r.i32()?),
         4 => HostValue::Float(r.f64()?),
@@ -702,7 +698,6 @@ fn read_binary_op(r: &mut ByteReader) -> Result<BinaryOp> {
         17 => BinaryOp::Shl,
         18 => BinaryOp::Shr,
         19 => BinaryOp::UShr,
-        20 => BinaryOp::NullishCoalesce,
         tag => {
             return Err(JSError::Message(format!(
                 "snapshot: bad binary op tag {tag}"
@@ -757,12 +752,6 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
         }
         Kont::OrK { right, env, k } => {
             w.u8(5);
-            w.u32(right.0);
-            w.u32(env.index() as u32);
-            w.u32(k.index() as u32);
-        }
-        Kont::NullishK { right, env, k } => {
-            w.u8(6);
             w.u32(right.0);
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
@@ -1132,11 +1121,6 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
             env: EnvId::new(r.u32()?),
             k: ContId::new(r.u32()?),
         },
-        6 => Kont::NullishK {
-            right: ExprId(r.u32()?),
-            env: EnvId::new(r.u32()?),
-            k: ContId::new(r.u32()?),
-        },
         7 => Kont::MemberK {
             property: StrId(r.u32()?),
             k: ContId::new(r.u32()?),
@@ -1346,8 +1330,7 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
 fn write_expr(w: &mut ByteWriter, e: &Expr) {
     match e {
         Expr::Empty => w.u8(0),
-        Expr::Undefined => w.u8(1),
-        Expr::Null => w.u8(2),
+        Expr::Unit => w.u8(1),
         Expr::Bool(b) => {
             w.u8(3);
             w.bool_(*b);
@@ -1531,8 +1514,7 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
 fn read_expr(r: &mut ByteReader) -> Result<Expr> {
     Ok(match r.u8()? {
         0 => Expr::Empty,
-        1 => Expr::Undefined,
-        2 => Expr::Null,
+        1 => Expr::Unit,
         3 => Expr::Bool(r.bool_()?),
         4 => Expr::Int(r.i32()?),
         5 => Expr::Float(r.u32()?),
@@ -1970,7 +1952,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 7;
+pub const VERSION: u8 = 8;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();
@@ -2422,7 +2404,7 @@ mod tests {
 
         let mut arr = Object::new();
         arr.kind = ObjectKind::Array(ArrayData {
-            elements: vec![JSValue::Int(1), JSValue::Undefined],
+            elements: vec![JSValue::Int(1), JSValue::Unit],
         });
 
         let mut func = Object::new();
@@ -2455,7 +2437,7 @@ mod tests {
         let mut r = ByteReader::new(&bytes);
         match read_object(&mut r).unwrap().kind {
             ObjectKind::Array(a) => {
-                assert_eq!(a.elements, vec![JSValue::Int(1), JSValue::Undefined])
+                assert_eq!(a.elements, vec![JSValue::Int(1), JSValue::Unit])
             }
             _ => panic!("expected Array"),
         }
@@ -2712,7 +2694,6 @@ mod tests {
             BinaryOp::Shl,
             BinaryOp::Shr,
             BinaryOp::UShr,
-            BinaryOp::NullishCoalesce,
         ];
         let mut w = ByteWriter::new();
         for op in bin_ops {
@@ -2769,11 +2750,10 @@ mod tests {
             },
             Kont::AndK { right: e, env, k },
             Kont::OrK { right: e, env, k },
-            Kont::NullishK { right: e, env, k },
             Kont::MemberK { property: name, k },
             Kont::IndexObjK { index: e, env, k },
             Kont::IndexKeyK {
-                obj: JSValue::Undefined,
+                obj: JSValue::Unit,
                 k,
             },
             Kont::AssignVarK { name, env, k },
@@ -2935,7 +2915,7 @@ mod tests {
             Kont::HandleWithK { body: e3, env, k },
         ];
 
-        assert_eq!(variants.len(), 39, "expected all 39 Kont variants covered");
+        assert_eq!(variants.len(), 38, "expected all 38 Kont variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -2963,8 +2943,7 @@ mod tests {
 
         let variants = vec![
             Expr::Empty,
-            Expr::Undefined,
-            Expr::Null,
+            Expr::Unit,
             Expr::Bool(true),
             Expr::Int(42),
             Expr::Float(3),
@@ -3060,7 +3039,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(variants.len(), 26, "expected all 26 Expr variants covered");
+        assert_eq!(variants.len(), 25, "expected all 25 Expr variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -3237,7 +3216,7 @@ mod tests {
                     HostValue::Int(1),
                     HostValue::Bool(true),
                     HostValue::Array(vec![HostValue::Str("nested".to_string())]),
-                    HostValue::Object(vec![("k".to_string(), HostValue::Null)]),
+                    HostValue::Object(vec![("k".to_string(), HostValue::Unit)]),
                 ],
             },
         );
@@ -3253,7 +3232,7 @@ mod tests {
                 HostValue::Int(1),
                 HostValue::Bool(true),
                 HostValue::Array(vec![HostValue::Str("nested".to_string())]),
-                HostValue::Object(vec![("k".to_string(), HostValue::Null)]),
+                HostValue::Object(vec![("k".to_string(), HostValue::Unit)]),
             ]
         );
     }

@@ -82,7 +82,7 @@ impl CEKH {
         let cont = conts.halt();
 
         let mut machine = Self {
-            control: Control::Value(JSValue::Undefined),
+            control: Control::Value(JSValue::Unit),
             env,
             cont,
             envs,
@@ -124,14 +124,16 @@ impl CEKH {
         JSError::Message(format!("{what} `{}`", name.unwrap_or("?")))
     }
 
-    pub fn fresh_exec_setup(&mut self, ast: &AstArena) -> Result<JSValue> {
+    pub fn fresh_exec_setup(&mut self, ast: &AstArena) {
         let stmts = ast.get_stmt_list(ast.root_start, ast.root_count);
+        self.env = self.envs.global();
         if stmts.is_empty() {
-            return Ok(JSValue::Undefined);
+            self.control = Control::Value(JSValue::Unit);
+            self.cont = self.conts.halt();
+            return;
         }
 
         self.control = Control::Stmt(stmts[0]);
-        self.env = self.envs.global();
         self.cont = if stmts.len() > 1 {
             self.conts.alloc(Kont::SeqK {
                 stmts_start: ast.root_start,
@@ -143,8 +145,6 @@ impl CEKH {
         } else {
             self.conts.halt()
         };
-
-        Ok(JSValue::Null)
     }
 
     pub fn run(&mut self, ast: &AstArena, allowance: u64) -> Result<Outcome> {
@@ -179,7 +179,7 @@ impl CEKH {
     }
 
     pub fn step(&mut self, ast: &AstArena) -> Result<()> {
-        match std::mem::replace(&mut self.control, Control::Value(JSValue::Undefined)) {
+        match std::mem::replace(&mut self.control, Control::Value(JSValue::Unit)) {
             Control::Expr(expr_id) => self.step_expr(expr_id, ast),
             Control::Stmt(stmt_id) => self.step_stmt(stmt_id, ast),
             Control::Value(val) => self.apply_cont(val, ast),
@@ -201,11 +201,8 @@ impl CEKH {
             .ok_or(JSError::InternalError("Invalid expression ID"))?;
 
         match expr {
-            Expr::Empty | Expr::Undefined => {
-                self.control = Control::Value(JSValue::Undefined);
-            }
-            Expr::Null => {
-                self.control = Control::Value(JSValue::Null);
+            Expr::Empty | Expr::Unit => {
+                self.control = Control::Value(JSValue::Unit);
             }
             Expr::Bool(b) => {
                 self.control = Control::Value(JSValue::Bool(b));
@@ -269,14 +266,6 @@ impl CEKH {
                     BinaryOp::Or => {
                         self.control = Control::Expr(left);
                         self.cont = self.conts.alloc(Kont::OrK {
-                            right,
-                            env: self.env,
-                            k: self.cont,
-                        });
-                    }
-                    BinaryOp::NullishCoalesce => {
-                        self.control = Control::Expr(left);
-                        self.cont = self.conts.alloc(Kont::NullishK {
                             right,
                             env: self.env,
                             k: self.cont,
@@ -464,7 +453,7 @@ impl CEKH {
             } => {
                 if stmts_count == 0 {
                     if final_expr.is_none() {
-                        self.control = Control::Value(JSValue::Undefined);
+                        self.control = Control::Value(JSValue::Unit);
                     } else {
                         self.control = Control::Expr(final_expr);
                     }
@@ -569,7 +558,7 @@ impl CEKH {
 
     fn step_stmt(&mut self, stmt_id: StmtId, ast: &AstArena) -> Result<()> {
         if stmt_id.is_none() {
-            self.control = Control::Value(JSValue::Undefined);
+            self.control = Control::Value(JSValue::Unit);
             return Ok(());
         }
 
@@ -579,7 +568,7 @@ impl CEKH {
 
         match stmt {
             Stmt::Empty => {
-                self.control = Control::Value(JSValue::Undefined);
+                self.control = Control::Value(JSValue::Unit);
             }
 
             Stmt::Expr(expr) => {
@@ -588,17 +577,13 @@ impl CEKH {
             }
 
             Stmt::Let { name, init } => {
-                if init.is_some() {
-                    self.control = Control::Expr(init);
-                    self.cont = self.conts.alloc(Kont::LetK {
-                        name,
-                        env: self.env,
-                        k: self.cont,
-                    });
-                } else {
-                    self.envs.define(self.env, name, JSValue::Undefined);
-                    self.control = Control::Value(JSValue::Undefined);
-                }
+                debug_assert!(init.is_some(), "the parser rejects `let` without an initializer");
+                self.control = Control::Expr(init);
+                self.cont = self.conts.alloc(Kont::LetK {
+                    name,
+                    env: self.env,
+                    k: self.cont,
+                });
             }
 
             Stmt::Const { name, init } => {
@@ -675,7 +660,7 @@ impl CEKH {
             } => {
                 let stmts = ast.get_stmt_list(stmts_start, stmts_count);
                 if stmts.is_empty() {
-                    self.control = Control::Value(JSValue::Undefined);
+                    self.control = Control::Value(JSValue::Unit);
                 } else {
                     let block_env = self.envs.extend(self.env);
                     self.control = Control::Stmt(stmts[0]);
@@ -698,7 +683,7 @@ impl CEKH {
             } => {
                 let stmts = ast.get_stmt_list(stmts_start, stmts_count);
                 if stmts.is_empty() {
-                    self.control = Control::Value(JSValue::Undefined);
+                    self.control = Control::Value(JSValue::Unit);
                 } else {
                     self.control = Control::Stmt(stmts[0]);
                     if stmts.len() > 1 {
@@ -718,7 +703,7 @@ impl CEKH {
                     self.control = Control::Expr(expr);
                     self.cont = self.conts.alloc(Kont::ReturnExprK { k: self.cont });
                 } else {
-                    self.control = Control::Returning(JSValue::Undefined);
+                    self.control = Control::Returning(JSValue::Unit);
                 }
             }
 
@@ -743,7 +728,7 @@ impl CEKH {
                 let func_val = JSValue::Function(ObjId(func_id.index() as u32));
 
                 self.envs.define(self.env, name, func_val);
-                self.control = Control::Value(JSValue::Undefined);
+                self.control = Control::Value(JSValue::Unit);
             }
         }
 
@@ -787,17 +772,6 @@ impl CEKH {
 
             Kont::OrK { right, env, k } => {
                 self.short_circuit(BinaryOp::Or, val, right, env, k)?;
-            }
-
-            Kont::NullishK { right, env, k } => {
-                if !matches!(val, JSValue::Null | JSValue::Undefined) {
-                    self.control = Control::Value(val);
-                    self.cont = k;
-                } else {
-                    self.control = Control::Expr(right);
-                    self.env = env;
-                    self.cont = k;
-                }
             }
 
             Kont::MemberK { property, k } => {
@@ -887,12 +861,12 @@ impl CEKH {
                     if consequent.is_some() {
                         self.control = Control::Stmt(consequent);
                     } else {
-                        self.control = Control::Value(JSValue::Undefined);
+                        self.control = Control::Value(JSValue::Unit);
                     }
                 } else if alternate.is_some() {
                     self.control = Control::Stmt(alternate);
                 } else {
-                    self.control = Control::Value(JSValue::Undefined);
+                    self.control = Control::Value(JSValue::Unit);
                 }
             }
 
@@ -917,7 +891,7 @@ impl CEKH {
                     self.env = env;
                     self.cont = self.conts.alloc(Kont::WhileBodyK { test, body, env, k });
                 } else {
-                    self.control = Control::Value(JSValue::Undefined);
+                    self.control = Control::Value(JSValue::Unit);
                     self.cont = k;
                 }
             }
@@ -976,7 +950,7 @@ impl CEKH {
                         k,
                     });
                 } else {
-                    self.control = Control::Value(JSValue::Undefined);
+                    self.control = Control::Value(JSValue::Unit);
                     self.cont = k;
                 }
             }
@@ -1112,10 +1086,13 @@ impl CEKH {
                 });
             }
 
+            // `return` and expression bodies reach the caller through
+            // handle_return, so a value arriving here fell off the end of a
+            // block body and is discarded.
             Kont::ReturnK { env, k } => {
                 self.env = env;
                 self.cont = k;
-                self.control = Control::Value(val);
+                self.control = Control::Value(JSValue::Unit);
             }
 
             Kont::ReturnExprK { k } => {
@@ -1193,7 +1170,7 @@ impl CEKH {
 
             Kont::LetK { name, env, k } | Kont::ConstK { name, env, k } => {
                 self.envs.define(env, name, val);
-                self.control = Control::Value(JSValue::Undefined);
+                self.control = Control::Value(JSValue::Unit);
                 self.cont = k;
             }
 
@@ -1253,7 +1230,7 @@ impl CEKH {
                 } else {
                     self.env = env;
                     if final_expr.is_none() {
-                        self.control = Control::Value(JSValue::Undefined);
+                        self.control = Control::Value(JSValue::Unit);
                         self.cont = k;
                     } else {
                         self.control = Control::Expr(final_expr);
@@ -1372,7 +1349,7 @@ impl CEKH {
                     | Kont::ForTestResultK { k: outer, .. }
                     | Kont::ForBodyK { k: outer, .. }
                     | Kont::ForUpdateK { k: outer, .. } => {
-                        self.control = Control::Value(JSValue::Undefined);
+                        self.control = Control::Value(JSValue::Unit);
                         self.cont = outer;
                         return Ok(());
                     }
@@ -1559,7 +1536,7 @@ impl CEKH {
                 } else if func_data.body.is_some() {
                     self.control = Control::Stmt(func_data.body);
                 } else {
-                    self.control = Control::Value(JSValue::Undefined);
+                    self.control = Control::Value(JSValue::Unit);
                 }
             }
 
@@ -1681,9 +1658,6 @@ impl CEKH {
             BinaryOp::UShr => int_operands(op, left, right)
                 .map(|(l, r)| JSValue::Int(((l as u32) >> (r as u32 & 0x1f)) as i32)),
 
-            BinaryOp::NullishCoalesce => {
-                unreachable!("?? short-circuits in step_expr")
-            }
         }
     }
 
@@ -1712,26 +1686,38 @@ impl CEKH {
     fn get_property(&self, obj: JSValue, property: StrId) -> Result<JSValue> {
         let obj_id = match obj {
             JSValue::Object(id) | JSValue::Array(id) | JSValue::Function(id) => id,
-            _ => return Ok(JSValue::Undefined),
+            JSValue::String(text) if self.is_length(property) => {
+                let text = self
+                    .strings
+                    .get(text)
+                    .ok_or(JSError::InternalError("dangling string id"))?;
+                return Ok(JSValue::Int(text.chars().count() as i32));
+            }
+            _ => return Err(self.property_fault(obj, property)),
         };
 
-        let obj = self
+        let object = self
             .objects
             .get(obj_id.into_arena_id())
             .ok_or(JSError::InternalError("Invalid object"))?;
 
-        if let ObjectKind::Array(ref data) = obj.kind {
-            if self
-                .strings
-                .get(property)
-                .map(|s| s == "length")
-                .unwrap_or(false)
-            {
+        if let ObjectKind::Array(ref data) = object.kind {
+            if self.is_length(property) {
                 return Ok(JSValue::Int(data.elements.len() as i32));
             }
         }
 
-        Ok(obj.get(property).unwrap_or(JSValue::Undefined))
+        object
+            .get(property)
+            .ok_or_else(|| self.property_fault(obj, property))
+    }
+
+    fn is_length(&self, property: StrId) -> bool {
+        self.strings.get(property) == Some("length")
+    }
+
+    fn property_fault(&self, obj: JSValue, property: StrId) -> JSError {
+        self.name_fault(&format!("{} has no property", obj.kind()), property)
     }
 
     fn set_property(&mut self, obj: JSValue, property: StrId, value: JSValue) -> Result<()> {
@@ -1750,128 +1736,53 @@ impl CEKH {
     }
 
     fn get_index(&self, obj: JSValue, key: JSValue) -> Result<JSValue> {
-        let obj_id = match obj {
+        let arr_id = match obj {
             JSValue::Array(id) => id,
-            JSValue::Object(id) | JSValue::Function(id) => {
-                if let JSValue::String(str_id) = key {
-                    return self.get_property(obj, str_id);
-                }
-                id
+            JSValue::Object(_) | JSValue::Function(_) => {
+                return self.get_property(obj, object_key(key)?);
             }
-            _ => return Ok(JSValue::Undefined),
+            _ => return Err(index_fault(obj)),
         };
-
-        let obj = self
+        let arr = self
             .objects
-            .get(obj_id.into_arena_id())
+            .get(arr_id.into_arena_id())
             .ok_or(JSError::InternalError("Invalid object"))?;
-
-        if let ObjectKind::Array(ref data) = obj.kind {
-            let idx = self.to_i32(key);
-            if idx >= 0 {
-                return Ok(data
-                    .elements
-                    .get(idx as usize)
-                    .copied()
-                    .unwrap_or(JSValue::Undefined));
-            }
-        }
-
-        Ok(JSValue::Undefined)
+        let ObjectKind::Array(data) = &arr.kind else {
+            return Err(JSError::InternalError("array value without array data"));
+        };
+        let len = data.elements.len();
+        Ok(data.elements[array_slot(key, len, len)?])
     }
 
     fn set_index(&mut self, obj: JSValue, key: JSValue, value: JSValue) -> Result<()> {
-        let obj_id = match obj {
+        let arr_id = match obj {
             JSValue::Array(id) => id,
-            JSValue::Object(id) | JSValue::Function(id) => {
-                if let JSValue::String(str_id) = key {
-                    return self.set_property(obj, str_id, value);
-                }
-                id
+            JSValue::Object(_) | JSValue::Function(_) => {
+                return self.set_property(obj, object_key(key)?, value);
             }
-            _ => return Err(JSError::type_error("Cannot set index of non-object")),
+            _ => return Err(index_fault(obj)),
         };
-
-        let idx = self.to_i32(key);
-
-        let cur_len = match &self
+        let arr = self
             .objects
-            .get(obj_id.into_arena_id())
-            .ok_or(JSError::InternalError("Invalid object"))?
-            .kind
-        {
-            ObjectKind::Array(data) => Some(data.elements.len()),
-            _ => None,
+            .get_mut(arr_id.into_arena_id())
+            .ok_or(JSError::InternalError("Invalid object"))?;
+        let ObjectKind::Array(data) = &mut arr.kind else {
+            return Err(JSError::InternalError("array value without array data"));
         };
-
-        if let Some(cur_len) = cur_len {
-            if idx >= 0 {
-                let idx = idx as usize;
-                if idx >= cur_len {
-                    let grown = (idx + 1 - cur_len) as u64;
-                    let growth_bytes = crate::heap::PER_ENTRY * grown;
-                    if let Some(limit) = self.heap.limit {
-                        // A single resize larger than the entire budget can never be
-                        // absorbed by the step-boundary pause (peak stays within ~2x
-                        // limit otherwise, the same envelope as string-concat overshoot).
-                        // Anything smaller is charged and handled by the normal pause.
-                        if growth_bytes > limit {
-                            return Err(JSError::Message(
-                                "array allocation exceeds memory limit".to_string(),
-                            ));
-                        }
-                    }
-                    self.array_growth_bytes += growth_bytes;
-                }
-                let obj = self
-                    .objects
-                    .get_mut(obj_id.into_arena_id())
-                    .ok_or(JSError::InternalError("Invalid object"))?;
-                if let ObjectKind::Array(ref mut data) = obj.kind {
-                    if idx >= data.elements.len() {
-                        data.elements.resize(idx + 1, JSValue::Undefined);
-                    }
-                    data.elements[idx] = value;
-                }
-            }
-            return Ok(());
+        let len = data.elements.len();
+        let slot = array_slot(key, len, len + 1)?;
+        if slot == len {
+            data.elements.push(value);
+            self.array_growth_bytes += crate::heap::PER_ENTRY;
+        } else {
+            data.elements[slot] = value;
         }
-        // non-array object/function fall-through: keep today's behavior
-        // (property path already returned above for string keys; numeric
-        // keys on plain objects were a silent no-op through the Array-only
-        // if-let — preserve that by doing nothing here).
         Ok(())
-    }
-
-    fn to_number(&self, val: JSValue) -> f64 {
-        match val {
-            JSValue::Undefined => f64::NAN,
-            JSValue::Null => 0.0,
-            JSValue::Bool(true) => 1.0,
-            JSValue::Bool(false) => 0.0,
-            JSValue::Int(n) => n as f64,
-            JSValue::Float(f) => f,
-            JSValue::String(str_id) => self
-                .strings
-                .get(str_id)
-                .and_then(|s| s.trim().parse::<f64>().ok())
-                .unwrap_or(f64::NAN),
-            _ => f64::NAN,
-        }
-    }
-
-    fn to_i32(&self, val: JSValue) -> i32 {
-        match val {
-            JSValue::Int(n) => n,
-            JSValue::Float(f) => f as i32,
-            _ => self.to_number(val) as i32,
-        }
     }
 
     pub fn to_string(&self, val: JSValue) -> String {
         match val {
-            JSValue::Undefined => "undefined".to_string(),
-            JSValue::Null => "null".to_string(),
+            JSValue::Unit => "()".to_string(),
             JSValue::Bool(true) => "true".to_string(),
             JSValue::Bool(false) => "false".to_string(),
             JSValue::Int(n) => n.to_string(),
@@ -1899,8 +1810,7 @@ impl CEKH {
 
     fn strict_equals(&self, a: JSValue, b: JSValue) -> bool {
         match (a, b) {
-            (JSValue::Undefined, JSValue::Undefined) => true,
-            (JSValue::Null, JSValue::Null) => true,
+            (JSValue::Unit, JSValue::Unit) => true,
             (JSValue::Bool(a), JSValue::Bool(b)) => a == b,
             (JSValue::Int(a), JSValue::Int(b)) => a == b,
             (JSValue::Float(a), JSValue::Float(b)) => a == b,
@@ -2066,8 +1976,7 @@ impl CEKH {
             .ok_or(JSError::InternalError("Invalid expression ID"))?;
 
         match expr {
-            Expr::Undefined => Ok(JSValue::Undefined),
-            Expr::Null => Ok(JSValue::Null),
+            Expr::Unit => Ok(JSValue::Unit),
             Expr::Bool(b) => Ok(JSValue::Bool(b)),
             Expr::Int(n) => Ok(JSValue::Int(n)),
             Expr::Float(idx) => {
@@ -2196,11 +2105,6 @@ impl CEKH {
                 k: new_k,
             },
             Kont::OrK { right, env, .. } => Kont::OrK {
-                right,
-                env,
-                k: new_k,
-            },
-            Kont::NullishK { right, env, .. } => Kont::NullishK {
                 right,
                 env,
                 k: new_k,
@@ -2576,6 +2480,48 @@ fn int_operands(op: BinaryOp, left: JSValue, right: JSValue) -> Result<(i32, i32
     number_operands(op, left, right).map(|(l, r)| (l as i32, r as i32))
 }
 
+/// The array slot that `key` names, if it lies in `0..limit`. Reads pass the
+/// length as the limit. Writes pass the length plus one, so writing at the
+/// length appends and there are no holes.
+fn array_slot(key: JSValue, len: usize, limit: usize) -> Result<usize> {
+    let index = match key {
+        JSValue::Int(n) => f64::from(n),
+        JSValue::Float(f) if f.fract() == 0.0 => f,
+        JSValue::Float(f) => {
+            return Err(JSError::Message(format!(
+                "array index must be an integer, got {f}"
+            )));
+        }
+        _ => {
+            return Err(JSError::Message(format!(
+                "array index must be an integer, got {}",
+                key.kind()
+            )));
+        }
+    };
+    if index >= 0.0 && index < limit as f64 {
+        Ok(index as usize)
+    } else {
+        Err(JSError::Message(format!(
+            "index {index} is out of range for an array of length {len}"
+        )))
+    }
+}
+
+fn object_key(key: JSValue) -> Result<StrId> {
+    match key {
+        JSValue::String(id) => Ok(id),
+        _ => Err(JSError::Message(format!(
+            "object key must be a string, got {}",
+            key.kind()
+        ))),
+    }
+}
+
+fn index_fault(obj: JSValue) -> JSError {
+    JSError::Message(format!("cannot index {}", obj.kind()))
+}
+
 fn compare_fault(left: JSValue, right: JSValue) -> JSError {
     JSError::Message(format!(
         "cannot compare {} with {}",
@@ -2606,7 +2552,7 @@ mod fuel_slice_tests {
         .unwrap();
         let (arena, strings) = parser.parse_program().unwrap();
         rt.interpreter.strings = strings;
-        rt.interpreter.fresh_exec_setup(&arena).unwrap();
+        rt.interpreter.fresh_exec_setup(&arena);
         (rt.interpreter, arena)
     }
 

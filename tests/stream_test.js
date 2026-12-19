@@ -16,7 +16,7 @@ handle {
 } with {
     Yield!(value, resume) -> {
         perform Print!("got", value)
-        resume(undefined)
+        resume(())
     }
 }
 
@@ -28,13 +28,13 @@ handle {
     } with {
         Yield!(value, resume) -> {
             perform Yield!(value * 2)
-            resume(undefined)
+            resume(())
         }
     }
 } with {
     Yield!(value, resume) -> {
         perform Print!("got", value)
-        resume(undefined)
+        resume(())
     }
 }
 
@@ -48,13 +48,13 @@ handle {
             if (value > 2) {
                 perform Yield!(value)
             }
-            resume(undefined)
+            resume(())
         }
     }
 } with {
     Yield!(value, resume) -> {
         perform Print!("got", value)
-        resume(undefined)
+        resume(())
     }
 }
 
@@ -66,7 +66,7 @@ handle {
     Yield!(value, resume) -> {
         perform Print!("got", value)
         if (value < 3) {
-            resume(undefined)
+            resume(())
         }
         // else don't resume - stops the stream
     }

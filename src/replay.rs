@@ -12,7 +12,7 @@ use crate::storage::StorageRef;
 // Legacy wire identifier retained so logs created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub(crate) const LOG_MAGIC: &[u8; 4] = b"KRLG";
-pub(crate) const LOG_VERSION: u8 = 5;
+pub(crate) const LOG_VERSION: u8 = 6;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LogHeader {
@@ -261,8 +261,7 @@ pub(crate) fn parse_log(bytes: &[u8]) -> Result<ParsedLog> {
 /// PartialEq (NaN != NaN) would produce false divergence errors.
 pub(crate) fn host_value_bit_eq(a: &HostValue, b: &HostValue) -> bool {
     match (a, b) {
-        (HostValue::Undefined, HostValue::Undefined) => true,
-        (HostValue::Null, HostValue::Null) => true,
+        (HostValue::Unit, HostValue::Unit) => true,
         (HostValue::Bool(x), HostValue::Bool(y)) => x == y,
         (HostValue::Int(x), HostValue::Int(y)) => x == y,
         (HostValue::Float(x), HostValue::Float(y)) => x.to_bits() == y.to_bits(),
@@ -665,12 +664,12 @@ mod tests {
         assert!(!host_value_bit_eq(&Float(0.0), &Float(-0.0)));
         assert!(!host_value_bit_eq(&Int(1), &Float(1.0)));
         assert!(host_value_bit_eq(
-            &Object(vec![("a".to_string(), Null)]),
-            &Object(vec![("a".to_string(), Null)])
+            &Object(vec![("a".to_string(), Unit)]),
+            &Object(vec![("a".to_string(), Unit)])
         ));
         assert!(!host_value_bit_eq(
-            &Object(vec![("a".to_string(), Null)]),
-            &Object(vec![("b".to_string(), Null)])
+            &Object(vec![("a".to_string(), Unit)]),
+            &Object(vec![("b".to_string(), Unit)])
         ));
     }
 

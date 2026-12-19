@@ -36,8 +36,10 @@ pub enum RunOutcome {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostValue {
-    Undefined,
-    Null,
+    /// `()`. The runtime has no null. A host whose data holds a JSON null
+    /// decides what to send: `Unit` when the null only means "nothing",
+    /// or a shape the program can match, such as an object without the key.
+    Unit,
     Bool(bool),
     Int(i32),
     Float(f64),
@@ -56,8 +58,7 @@ pub fn to_host_value(interp: &CEKH, v: JSValue) -> Result<HostValue> {
 
 fn convert_out(interp: &CEKH, v: JSValue, visiting: &mut HashSet<u32>) -> Result<HostValue> {
     Ok(match v {
-        JSValue::Undefined => HostValue::Undefined,
-        JSValue::Null => HostValue::Null,
+        JSValue::Unit => HostValue::Unit,
         JSValue::Bool(b) => HostValue::Bool(b),
         JSValue::Int(i) => HostValue::Int(i),
         JSValue::Float(f) => HostValue::Float(f),
@@ -112,8 +113,7 @@ fn convert_out(interp: &CEKH, v: JSValue, visiting: &mut HashSet<u32>) -> Result
 /// Materialize a host value into the runtime's arenas.
 pub fn from_host_value(interp: &mut CEKH, hv: &HostValue) -> JSValue {
     match hv {
-        HostValue::Undefined => JSValue::Undefined,
-        HostValue::Null => JSValue::Null,
+        HostValue::Unit => JSValue::Unit,
         HostValue::Bool(b) => JSValue::Bool(*b),
         HostValue::Int(i) => JSValue::Int(*i),
         HostValue::Float(f) => JSValue::Float(*f),
@@ -154,8 +154,7 @@ mod tests {
         let mut rt = Runtime::new();
         let interp = &mut rt.interpreter;
         for hv in [
-            HostValue::Undefined,
-            HostValue::Null,
+            HostValue::Unit,
             HostValue::Bool(true),
             HostValue::Int(-7),
             HostValue::Float(2.5),

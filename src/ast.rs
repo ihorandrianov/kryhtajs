@@ -64,7 +64,7 @@ impl PatternId {
 pub enum Pattern {
     /// Wildcard pattern: _
     Wildcard,
-    /// Literal pattern: 1, "hello", true, null, undefined
+    /// Literal pattern: 1, "hello", true, ()
     Literal(ExprId),
     /// Variable binding: x (binds matched value to name)
     Var(StrId),
@@ -130,7 +130,6 @@ pub enum BinaryOp {
     Shl,
     Shr,
     UShr,
-    NullishCoalesce,
 }
 
 impl BinaryOp {
@@ -156,7 +155,6 @@ impl BinaryOp {
             BinaryOp::Shl => "<<",
             BinaryOp::Shr => ">>",
             BinaryOp::UShr => ">>>",
-            BinaryOp::NullishCoalesce => "??",
         }
     }
 }
@@ -182,8 +180,7 @@ impl UnaryOp {
 #[derive(Debug, Clone, Copy)]
 pub enum Expr {
     Empty,
-    Undefined,
-    Null,
+    Unit,
     Bool(bool),
     Int(i32),
     Float(u32),
@@ -257,7 +254,7 @@ pub enum Expr {
     Block {
         stmts_start: u32,
         stmts_count: u32,
-        final_expr: ExprId, // ExprId::NONE means undefined
+        final_expr: ExprId, // ExprId::NONE means ()
     },
     /// Match expression: match (scrutinee) { arms }
     Match {

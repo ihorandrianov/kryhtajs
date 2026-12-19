@@ -76,7 +76,7 @@ let t9 = handle {
     perform Inc!();
     perform Read!()
 } with {
-    Inc!(resume) -> (s) => resume(undefined)(s + 1),
+    Inc!(resume) -> (s) => resume(())(s + 1),
     Read!(resume) -> (s) => resume(s)(s),
     return(x) -> (s) => x
 }(0) == 3;
@@ -88,7 +88,7 @@ let t10 = handle {
     perform Set!(x * 2);
     perform Read!()
 } with {
-    Set!(v, resume) -> (s) => resume(undefined)(v),
+    Set!(v, resume) -> (s) => resume(())(v),
     Read!(resume) -> (s) => resume(s)(s),
     return(x) -> (s) => x
 }(0) == 20;

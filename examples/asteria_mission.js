@@ -39,7 +39,7 @@ function surveyProbe(name, distance, radiation, calibration) {
         Calibrate!(raw, offset, resume) -> resume(raw + offset),
         Telemetry!(probe, message, resume) -> {
             perform Print!("  [probe", probe, "]", message);
-            resume(undefined)
+            resume(())
         }
     };
 }

@@ -25,8 +25,8 @@ impl ObjId {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum JSValue {
-    Undefined,
-    Null,
+    /// The unit value, written `()`.
+    Unit,
     Bool(bool),
     Int(i32),
     Float(f64),
@@ -43,8 +43,7 @@ pub enum JSValue {
 /// What the operators tell apart. `Int` and `Float` are one kind, `number`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
-    Undefined,
-    Null,
+    Unit,
     Boolean,
     Number,
     String,
@@ -58,8 +57,7 @@ pub(crate) enum Kind {
 impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Kind::Undefined => "undefined",
-            Kind::Null => "null",
+            Kind::Unit => "unit",
             Kind::Boolean => "boolean",
             Kind::Number => "number",
             Kind::String => "string",
@@ -73,14 +71,9 @@ impl fmt::Display for Kind {
 }
 
 impl JSValue {
-    pub fn is_nullish(&self) -> bool {
-        matches!(self, JSValue::Undefined | JSValue::Null)
-    }
-
     pub(crate) fn kind(&self) -> Kind {
         match self {
-            JSValue::Undefined => Kind::Undefined,
-            JSValue::Null => Kind::Null,
+            JSValue::Unit => Kind::Unit,
             JSValue::Bool(_) => Kind::Boolean,
             JSValue::Int(_) | JSValue::Float(_) => Kind::Number,
             JSValue::String(_) => Kind::String,
@@ -119,12 +112,6 @@ impl JSValue {
             JSValue::Bool(b) => Some(*b),
             _ => None,
         }
-    }
-}
-
-impl Default for JSValue {
-    fn default() -> Self {
-        JSValue::Undefined
     }
 }
 

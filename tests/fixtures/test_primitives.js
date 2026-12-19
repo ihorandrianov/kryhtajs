@@ -1,11 +1,8 @@
 // Test primitive values
 // Each test assigns a boolean, final expression is AND of all tests
 
-// Undefined
-let t1 = undefined == undefined;
-
-// Null
-let t2 = null == null;
+// Unit
+let t1 = () == ();
 
 // Booleans
 let t3 = true == true;
@@ -29,4 +26,4 @@ let t14 = 'world' == 'world';
 let t15 = "" == "";
 
 // Final result - all tests must pass
-t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8 && t9 && t10 && t11 && t12 && t13 && t14 && t15
+t1 && t3 && t4 && t5 && t6 && t7 && t8 && t9 && t10 && t11 && t12 && t13 && t14 && t15

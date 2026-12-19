@@ -55,13 +55,6 @@ pub enum Kont {
         k: ContId,
     },
 
-    /// ?? - short-circuit if left is not nullish
-    NullishK {
-        right: ExprId,
-        env: EnvId,
-        k: ContId,
-    },
-
     //Property/Index Access    /// obj.prop - have obj, access property
     MemberK {
         property: StrId,
@@ -331,7 +324,6 @@ impl Kont {
             | Kont::BinaryRightK { k, .. }
             | Kont::AndK { k, .. }
             | Kont::OrK { k, .. }
-            | Kont::NullishK { k, .. }
             | Kont::MemberK { k, .. }
             | Kont::IndexObjK { k, .. }
             | Kont::IndexKeyK { k, .. }

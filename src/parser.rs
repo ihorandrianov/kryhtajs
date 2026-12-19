@@ -135,12 +135,15 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-        let init = if self.check(&Token::Eq) {
-            self.advance()?;
-            self.parse_expression()?
-        } else {
-            ExprId::NONE
-        };
+        if !self.check(&Token::Eq) {
+            return Err(JSError::syntax(
+                "'let' needs an initializer",
+                self.lexer.line(),
+                self.lexer.column(),
+            ));
+        }
+        self.advance()?;
+        let init = self.parse_expression()?;
         if self.check(&Token::Semicolon) {
             self.advance()?;
         }
@@ -625,8 +628,6 @@ impl<'a> Parser<'a> {
 
     fn parse_primary(&mut self) -> Result<ExprId> {
         match self.advance()? {
-            Token::Undefined => Ok(self.arena.alloc_expr(Expr::Undefined)),
-            Token::Null => Ok(self.arena.alloc_expr(Expr::Null)),
             Token::True => Ok(self.arena.alloc_expr(Expr::Bool(true))),
             Token::False => Ok(self.arena.alloc_expr(Expr::Bool(false))),
             Token::Number(n) => {
@@ -744,19 +745,14 @@ impl<'a> Parser<'a> {
     /// Parse either (expr) or (params) => body
     /// Called after consuming '('
     fn try_parse_arrow_or_paren(&mut self) -> Result<ExprId> {
-        // Case 1: () => body (no params)
+        // Case 1: `() => body` is an arrow with no params, and a bare `()` is unit.
         if self.check(&Token::RParen) {
             self.advance()?;
             if self.check(&Token::Arrow) {
                 self.advance()?;
                 return self.parse_arrow_body(0, 0);
-            } else {
-                return Err(JSError::syntax(
-                    "Empty parentheses",
-                    self.lexer.line(),
-                    self.lexer.column(),
-                ));
             }
+            return Ok(self.arena.alloc_expr(Expr::Unit));
         }
 
         // Try to collect identifiers as potential arrow params
@@ -927,14 +923,10 @@ impl<'a> Parser<'a> {
                 Ok(self.arena.alloc_pattern(Pattern::Var(name)))
             }
 
-            Token::Undefined => {
+            Token::LParen => {
                 self.advance()?;
-                let expr_id = self.arena.alloc_expr(Expr::Undefined);
-                Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
-            }
-            Token::Null => {
-                self.advance()?;
-                let expr_id = self.arena.alloc_expr(Expr::Null);
+                self.consume(Token::RParen)?;
+                let expr_id = self.arena.alloc_expr(Expr::Unit);
                 Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
             }
             Token::True => {

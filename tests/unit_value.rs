@@ -21,9 +21,19 @@ fn functions_without_a_return_value_return_unit() {
         "function e() {} e()",
         "function r() { return; } r()",
         "let h = () => { let y = 2; }; h()",
+        "function v() { 5; } v()",
+        "function b() { if (true) { 7; } } b()",
+        "let a = () => { 9; }; a()",
     ] {
         assert_eq!(eval(source), JSValue::Unit, "{source}");
     }
+}
+
+#[test]
+fn a_forked_function_without_a_return_value_joins_with_unit() {
+    let source = "let f = perform Fork!(() => { 5; });\n\
+                  match (perform Join!(f)) { {ok} => ok, {err} => err }";
+    assert_eq!(eval(source), JSValue::Unit);
 }
 
 #[test]

@@ -405,7 +405,7 @@ impl Runtime {
         // interned so far (builtins, effect names, AST identifiers and
         // literals) is permanent. The AST is not traced by GC.
         self.interpreter.strings.pin_all();
-        self.interpreter.fresh_exec_setup(ast)?;
+        self.interpreter.fresh_exec_setup(ast);
 
         // Each run is a fresh top-level execution: fibers from a previous
         // run are dead (completed, failed, or abandoned blocked waiters).
@@ -618,7 +618,7 @@ impl Runtime {
     }
 
     fn run_scheduler(&mut self, ast: &AstArena) -> Result<RunOutcome> {
-        let mut main_result = JSValue::Undefined;
+        let mut main_result = JSValue::Unit;
 
         loop {
             if self.current.is_none() {
@@ -930,18 +930,21 @@ impl Runtime {
         let func_data = func_data.clone();
         self.interpreter.check_function_arity(&func_data, 0)?;
 
-        let control = if let Some(expr_body) = func_data.expr_body {
-            Control::Expr(expr_body)
-        } else {
-            Control::Stmt(func_data.body)
-        };
-
-        let cont = self.interpreter.conts.alloc(Kont::Halt);
         let env = func_data.env;
+        let halt = self.interpreter.conts.alloc(Kont::Halt);
+        // A block body gets the frame a call gives it, so falling off its end
+        // yields () as it does in a call.
+        let (control, cont) = match func_data.expr_body {
+            Some(expr_body) => (Control::Expr(expr_body), halt),
+            None => (
+                Control::Stmt(func_data.body),
+                self.interpreter.conts.alloc(Kont::ReturnK { env, k: halt }),
+            ),
+        };
 
         let parent_meter = self.current_fiber_meter();
         let child_meter = match args.get(1).copied() {
-            None | Some(JSValue::Undefined) => parent_meter,
+            None => parent_meter,
             Some(JSValue::Object(oid)) => {
                 let fuel_key = self.interpreter.strings.intern("fuel");
                 let obj = self
@@ -950,7 +953,7 @@ impl Runtime {
                     .get(oid.into_arena_id())
                     .ok_or(JSError::InternalError("Invalid options object"))?;
                 match obj.get(fuel_key) {
-                    None | Some(JSValue::Undefined) => parent_meter,
+                    None => parent_meter,
                     Some(JSValue::Int(n)) if n >= 0 => {
                         self.meters.carve(parent_meter, n as u64)?
                     }
@@ -1037,7 +1040,7 @@ impl Runtime {
     fn handle_gc(&mut self) -> Result<EffectResult> {
         self.gc
             .collect(&mut self.interpreter, &self.fibers, &self.effects);
-        self.interpreter.control = Control::Value(JSValue::Undefined);
+        self.interpreter.control = Control::Value(JSValue::Unit);
         Ok(EffectResult::Resume)
     }
 
@@ -1093,7 +1096,7 @@ impl Runtime {
         #[cfg(not(feature = "wasm"))]
         println!("{}", msg);
 
-        self.interpreter.control = Control::Value(JSValue::Undefined);
+        self.interpreter.control = Control::Value(JSValue::Unit);
         Ok(EffectResult::Resume)
     }
 
@@ -1336,7 +1339,7 @@ mod host_effect_tests {
         rt.grant("Ask").unwrap();
         // The root fiber forks a child that blocks on a host effect, then
         // completes on its own. run_hosted_continue must report the root's
-        // recorded result once the child is answered, not Undefined.
+        // recorded result once the child is answered, not the () placeholder.
         let outcome = rt
             .eval_hosted("let a = perform Fork!(() => perform Ask!(\"bg\")); 7")
             .unwrap();
@@ -1586,7 +1589,7 @@ mod fuel_fork_tests {
             "carve did not deduct up front: root has {mid_flight}"
         );
 
-        rt.resume_with(calls[0].id, HostValue::Undefined).unwrap();
+        rt.resume_with(calls[0].id, HostValue::Unit).unwrap();
         let RunOutcome::Done(_) = rt.run_hosted_continue().unwrap() else {
             panic!("expected Done after resuming Probe and joining");
         };

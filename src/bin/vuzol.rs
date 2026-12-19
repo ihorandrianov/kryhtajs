@@ -205,7 +205,7 @@ fn replay_log(path: &str) -> Result<()> {
 fn report_outcome(outcome: RunOutcome, runtime: &Runtime) {
     match outcome {
         RunOutcome::Done(result) => {
-            if !matches!(result, JSValue::Undefined) {
+            if !matches!(result, JSValue::Unit) {
                 print_value(&result, runtime);
             }
         }
@@ -251,9 +251,8 @@ fn repl() -> Result<()> {
                 }
 
                 match eval_line(&mut runtime, line) {
-                    Ok(result) => {
-                        print_value(&result, &runtime);
-                    }
+                    Ok(JSValue::Unit) => {}
+                    Ok(result) => print_value(&result, &runtime),
                     Err(e) => eprintln!("Error: {}", e),
                 }
             }
@@ -298,8 +297,7 @@ fn run(source: &str, fuel: Option<u64>, memory: Option<u64>) -> Result<()> {
 
 fn print_value(val: &JSValue, runtime: &Runtime) {
     match val {
-        JSValue::Undefined => println!("undefined"),
-        JSValue::Null => println!("null"),
+        JSValue::Unit => println!("()"),
         JSValue::Bool(b) => println!("{}", b),
         JSValue::Int(n) => println!("{}", n),
         JSValue::Float(f) => {
@@ -371,8 +369,7 @@ mod cli_tests {
 
 fn format_value(val: &JSValue, runtime: &Runtime) -> String {
     match val {
-        JSValue::Undefined => "undefined".to_string(),
-        JSValue::Null => "null".to_string(),
+        JSValue::Unit => "()".to_string(),
         JSValue::Bool(b) => b.to_string(),
         JSValue::Int(n) => n.to_string(),
         JSValue::Float(f) => {

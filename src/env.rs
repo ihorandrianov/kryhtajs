@@ -28,7 +28,7 @@ enum Bindings {
 impl Bindings {
     fn new() -> Self {
         Bindings::Small {
-            entries: [(StrId(0), JSValue::Undefined); SMALL_ENV_CAPACITY],
+            entries: [(StrId(0), JSValue::Unit); SMALL_ENV_CAPACITY],
             len: 0,
         }
     }

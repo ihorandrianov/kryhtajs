@@ -286,7 +286,7 @@ fn logical_operators_take_booleans() {
         ("true && 1", "`&&` takes booleans, got number"),
         ("1 && true", "`&&` takes booleans, got number"),
         ("false || \"x\"", "`||` takes booleans, got string"),
-        ("null || true", "`||` takes booleans, got null"),
+        ("() || true", "`||` takes booleans, got unit"),
     ]);
 }
 
@@ -315,7 +315,7 @@ fn equality_across_kinds_faults() {
     assert_faults_with(&[
         ("1 == \"1\"", "cannot compare number with string"),
         ("\"1\" != 1", "cannot compare string with number"),
-        ("null == undefined", "cannot compare null with undefined"),
+        ("() == \"\"", "cannot compare unit with string"),
         ("0 == false", "cannot compare number with boolean"),
     ]);
 }
@@ -927,6 +927,18 @@ fn unit_literal_pattern_matches_only_unit() {
         run_js("let r = match (1) { () => \"unit\", _ => \"other\" }; r == \"other\"").unwrap(),
         JSValue::Bool(true)
     );
+}
+
+#[test]
+fn nullish_coalescing_is_a_syntax_error() {
+    match run_js("let a = 1; a ?? 2") {
+        Err(JSError::SyntaxError(error)) => assert!(
+            error.message.contains("'??' is not supported"),
+            "{}",
+            error.message
+        ),
+        other => panic!("expected a syntax error, got {other:?}"),
+    }
 }
 
 #[test]
