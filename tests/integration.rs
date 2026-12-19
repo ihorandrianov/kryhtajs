@@ -306,7 +306,6 @@ fn arithmetic_takes_numbers() {
         ("2 * \"3\"", "`*` takes numbers, got number and string"),
         ("true / 1", "`/` takes numbers, got boolean and number"),
         ("-\"1\"", "`-` takes a number, got string"),
-        ("~true", "`~` takes a number, got boolean"),
     ]);
 }
 
@@ -1094,4 +1093,212 @@ fn array_length_and_index_writes_still_work() {
             .unwrap(),
         JSValue::Bool(true)
     );
+}
+
+#[test]
+fn unary_bitwise_not_is_a_syntax_error() {
+    assert_syntax_errors(&["~5", "let x = 1; ~x", "~true", "-~1"]);
+}
+
+#[test]
+fn writing_a_property_of_a_function_faults() {
+    assert_faults_with(&[
+        (
+            "function f() { 1 } f.x = 1",
+            "cannot set property `x` of a function",
+        ),
+        (
+            "let g = () => 1; g[\"y\"] = 2",
+            "cannot set property `y` of a function",
+        ),
+    ]);
+}
+
+#[test]
+fn writing_a_read_only_builtin_property_faults_and_keeps_its_value() {
+    assert_faults_with(&[
+        ("Math.PI = 3", "cannot set read-only property `PI`"),
+        ("Math.floor = 1", "cannot set read-only property `floor`"),
+        ("Math[\"E\"] = 1", "cannot set read-only property `E`"),
+    ]);
+    let mut runtime = Runtime::new();
+    assert!(runtime.eval("Math.PI = 3").is_err());
+    assert_eq!(
+        runtime
+            .eval("Math.PI > 3.14 && Math.floor(2.5) == 2")
+            .unwrap(),
+        JSValue::Bool(true)
+    );
+}
+
+#[test]
+fn a_named_function_expression_binds_its_name_inside_its_body() {
+    assert_eq!(
+        run_js("let f = function g(n) { return n == 0 ? 0 : g(n - 1) }; f(3)").unwrap(),
+        JSValue::Int(0)
+    );
+    assert_eq!(
+        run_js("let f = function g(n) { return n == 0 ? 7 : g(n - 1) }; let h = f; f = 5; h(2)")
+            .unwrap(),
+        JSValue::Int(7)
+    );
+    assert_faults_with(&[("let f = function g() { 1 }; g", "unknown name `g`")]);
+}
+
+#[test]
+fn a_for_loop_without_a_test_runs_until_break() {
+    assert_eq!(
+        run_js("let i = 0; for (;;) { i = i + 1; if (i == 3) { break; } } i").unwrap(),
+        JSValue::Int(3)
+    );
+    assert_eq!(
+        run_js("let n = 0; for (let i = 0; ; i++) { n = i; if (i == 4) { break; } } n").unwrap(),
+        JSValue::Int(4)
+    );
+}
+
+#[test]
+fn a_for_loop_evaluates_its_test_once_per_iteration() {
+    let counter = "let c = 0; function t() { c = c + 1; return c < 4 } ";
+    for header in [
+        "for (; t(); ) { }",
+        "for (let i = 0; t(); ) { }",
+        "for (let i = 0; t(); i++) { }",
+        "for (let i = 0; t(); i++) { continue; }",
+        "for (let i = 0; t(); ) { continue; }",
+    ] {
+        let source = format!("{counter}{header} c");
+        assert_eq!(run_js(&source).unwrap(), JSValue::Int(4), "{source}");
+    }
+}
+
+#[test]
+fn a_match_with_no_matching_arm_faults_naming_the_value_kind() {
+    assert_faults_with(&[
+        ("match (5) { 1 => \"one\" }", "no match arm matched number"),
+        (
+            "match (\"a\") { \"b\" => 1 }",
+            "no match arm matched string",
+        ),
+    ]);
+    let message = expect_fault("match ([1]) { [] => 0 }");
+    assert!(!message.contains("InternalError"), "{message}");
+}
+
+#[test]
+fn a_match_nested_in_an_arm_keeps_both_arm_lists_apart() {
+    let nested = |value, expected| {
+        format!(
+            "(match ({value}) {{ 1 => match (2) {{ 2 => \"inner\", _ => \"x\" }}, _ => \"outer\" }}) == \"{expected}\""
+        )
+    };
+    assert_eq!(run_js(&nested(1, "inner")).unwrap(), JSValue::Bool(true));
+    assert_eq!(run_js(&nested(3, "outer")).unwrap(), JSValue::Bool(true));
+}
+
+#[test]
+fn a_handler_nested_in_a_clause_keeps_both_clause_lists_apart() {
+    let source = "handle { perform C!(1) } with { \
+                  A!(x, k) -> handle { perform B!(2) } with { B!(y, k2) -> y + 100 }, \
+                  C!(z, k3) -> 7 }";
+    assert_eq!(run_js(source).unwrap(), JSValue::Int(7));
+}
+
+#[test]
+fn duplicate_parameter_names_are_syntax_errors() {
+    for source in [
+        "function f(a, a) { a }",
+        "let f = function (a, b, a) { a };",
+        "let f = (a, a) => a;",
+        "handle { perform A!(1, 2) } with { A!(x, x, k) -> x }",
+    ] {
+        match run_js(source) {
+            Err(JSError::SyntaxError(error)) => assert!(
+                error.message.contains("duplicate parameter name"),
+                "{source}: {}",
+                error.message
+            ),
+            other => panic!("{source}: expected a syntax error, got {other:?}"),
+        }
+    }
+}
+
+const OVER_LIST_LIMIT: usize = u16::MAX as usize + 1;
+
+fn listed(count: usize, item: impl Fn(usize) -> String) -> String {
+    (0..count).map(item).collect::<Vec<_>>().join(", ")
+}
+
+#[test]
+fn lists_past_65535_entries_are_syntax_errors_naming_the_limit() {
+    let n = OVER_LIST_LIMIT;
+    let zero = |_| "0".to_string();
+    let name = |i| format!("p{i}");
+    let cases = [
+        (
+            "call arguments",
+            format!("function f() {{ 1 }} f({})", listed(n, zero)),
+        ),
+        (
+            "function parameters",
+            format!("function f({}) {{ 1 }}", listed(n, name)),
+        ),
+        (
+            "arrow parameters",
+            format!("let f = ({}) => 1;", listed(n, name)),
+        ),
+        ("array elements", format!("[{}]", listed(n, zero))),
+        (
+            "object fields",
+            format!("let o = {{ {} }};", listed(n, |i| format!("k{i}: 0"))),
+        ),
+        (
+            "match arms",
+            format!("match (1) {{ {} }}", listed(n, |_| "0 => 0".to_string())),
+        ),
+        (
+            "array pattern",
+            format!("match (1) {{ [{}] => 1, _ => 0 }}", listed(n, zero)),
+        ),
+        (
+            "object pattern",
+            format!("match (1) {{ {{ {} }} => 1, _ => 0 }}", listed(n, name)),
+        ),
+        (
+            "perform arguments",
+            format!("perform Print!({})", listed(n, zero)),
+        ),
+        (
+            "handler clauses",
+            format!("handler {{ {} }}", listed(n, |i| format!("E{i}!(k) -> 1"))),
+        ),
+        (
+            "clause parameters",
+            format!("handler {{ E!({}) -> 1 }}", listed(n, name)),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (label, source) in &cases {
+        let outcome = std::panic::catch_unwind(|| run_js(source));
+        match outcome {
+            Ok(Err(JSError::SyntaxError(error))) if error.message.contains("65535") => {}
+            Ok(Err(error)) => wrong.push(format!("{label}: {error}")),
+            Ok(Ok(value)) => wrong.push(format!("{label}: accepted, got {value:?}")),
+            Err(_) => wrong.push(format!("{label}: panicked")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn lists_of_65535_entries_still_parse() {
+    let n = OVER_LIST_LIMIT - 1;
+    let array = format!("[{}].length == 65535", listed(n, |_| "0".to_string()));
+    assert_eq!(run_js(&array).unwrap(), JSValue::Bool(true));
+    let call = format!(
+        "function f({}) {{ return p65534 }} f({})",
+        listed(n, |i| format!("p{i}")),
+        listed(n, |i| i.to_string())
+    );
+    assert_eq!(run_js(&call).unwrap(), JSValue::Int(65534));
 }
