@@ -1,6 +1,6 @@
 //! Integration tests for Vuzol
 
-use vuzol::{JSValue, Result, RunOutcome, Runtime};
+use vuzol::{JSError, JSValue, Result, RunOutcome, Runtime};
 
 fn eval(runtime: &mut Runtime, source: &str) -> Result<JSValue> {
     runtime.eval(source)
@@ -45,6 +45,68 @@ fn test_functions_persist_across_evals() {
     let mut runtime = Runtime::new();
     runtime.eval("function inc(x) { return x + 1 }").unwrap();
     assert_eq!(runtime.eval("inc(41)").unwrap(), JSValue::Int(42));
+}
+
+#[test]
+fn reading_an_unknown_name_faults_naming_it() {
+    let err = run_js("let present = 1; present + missing").unwrap_err();
+    assert!(
+        err.to_string().contains("unknown name `missing`"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn assigning_an_undeclared_name_faults_instead_of_creating_a_global() {
+    let mut runtime = Runtime::new();
+    let err = runtime
+        .eval("function leak() { ghost = 5 } leak()")
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot assign to undeclared name `ghost`"),
+        "got: {err}"
+    );
+    let err = runtime.eval("ghost").unwrap_err();
+    assert!(
+        err.to_string().contains("unknown name `ghost`"),
+        "a failed assignment must not create a binding; got: {err}"
+    );
+}
+
+#[test]
+fn function_declared_inside_a_function_is_not_visible_outside_it() {
+    let err = run_js(
+        "function outer() { function inner() { return 7 } return inner() }\n\
+         outer();\n\
+         inner()",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("unknown name `inner`"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn var_this_and_typeof_are_syntax_errors() {
+    let sources = [
+        "var x = 1",
+        "for (var i = 0; i < 1; i++) {}",
+        "function f() { var y = 2; return y } f()",
+        "this",
+        "let o = { a: 1 }; this.a",
+        "typeof 1",
+        "let t = typeof 1; t",
+    ];
+    let accepted: Vec<_> = sources
+        .iter()
+        .filter(|source| !matches!(run_js(source), Err(JSError::SyntaxError(_))))
+        .collect();
+    assert!(
+        accepted.is_empty(),
+        "accepted without a syntax error: {accepted:?}"
+    );
 }
 
 #[test]
