@@ -893,3 +893,152 @@ fn test_out_of_fuel_run_parks_to_disk_and_resumes_after_refuel() {
 
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn unit_equals_unit_and_faults_against_other_kinds() {
+    assert_eq!(run_js("() == ()").unwrap(), JSValue::Bool(true));
+    assert_eq!(run_js("() != ()").unwrap(), JSValue::Bool(false));
+    assert_faults_with(&[
+        ("1 == ()", "cannot compare number with unit"),
+        ("() != false", "cannot compare unit with boolean"),
+    ]);
+}
+
+#[test]
+fn empty_parentheses_are_unit_unless_an_arrow_follows() {
+    assert_eq!(
+        run_js("let f = () => (); f() == ()").unwrap(),
+        JSValue::Bool(true)
+    );
+    assert_eq!(run_js("let g = () => 7; g()").unwrap(), JSValue::Int(7));
+    assert_eq!(
+        run_js("let pair = [(), ()]; pair[0] == pair[1]").unwrap(),
+        JSValue::Bool(true)
+    );
+}
+
+#[test]
+fn unit_literal_pattern_matches_only_unit() {
+    assert_eq!(
+        run_js("let r = match (()) { () => \"unit\" }; r == \"unit\"").unwrap(),
+        JSValue::Bool(true)
+    );
+    assert_eq!(
+        run_js("let r = match (1) { () => \"unit\", _ => \"other\" }; r == \"other\"").unwrap(),
+        JSValue::Bool(true)
+    );
+}
+
+#[test]
+fn undefined_and_null_are_syntax_errors_that_point_to_unit() {
+    for source in [
+        "undefined",
+        "null",
+        "let x = null;",
+        "let r = match (1) { undefined => 0, _ => 1 };",
+    ] {
+        match run_js(source) {
+            Err(JSError::SyntaxError(error)) => {
+                assert!(error.message.contains("()"), "{source}: {}", error.message)
+            }
+            other => panic!("{source}: expected a syntax error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn let_without_an_initializer_is_a_syntax_error() {
+    assert_syntax_errors(&["let x;", "let x", "let a = 1; let b;"]);
+}
+
+#[test]
+fn reading_a_missing_property_faults_naming_it() {
+    assert_faults_with(&[
+        ("let o = { a: 1 }; o.b", "no property `b`"),
+        ("let o = { a: 1 }; o[\"b\"]", "no property `b`"),
+        ("let a = [1]; a.first", "no property `first`"),
+    ]);
+}
+
+#[test]
+fn reading_a_property_of_a_non_object_faults() {
+    assert_faults_with(&[
+        ("let n = 5; n.x", "number has no property `x`"),
+        ("true.x", "boolean has no property `x`"),
+        ("().x", "unit has no property `x`"),
+        ("\"abc\".x", "string has no property `x`"),
+    ]);
+}
+
+#[test]
+fn string_length_counts_characters() {
+    assert_eq!(run_js("\"abc\".length").unwrap(), JSValue::Int(3));
+    assert_eq!(run_js("\"h\u{e9}llo\".length").unwrap(), JSValue::Int(5));
+}
+
+#[test]
+fn array_reads_take_an_integer_index_in_range() {
+    assert_faults_with(&[
+        (
+            "let a = [1, 2]; a[5]",
+            "index 5 is out of range for an array of length 2",
+        ),
+        (
+            "let a = [1, 2]; a[-1]",
+            "index -1 is out of range for an array of length 2",
+        ),
+        (
+            "let a = [9, 8]; a[\"length\"]",
+            "array index must be an integer, got string",
+        ),
+        (
+            "let a = [9, 8]; a[0.5]",
+            "array index must be an integer, got 0.5",
+        ),
+    ]);
+}
+
+#[test]
+fn array_writes_append_at_the_end_and_fault_past_it() {
+    assert_eq!(
+        run_js("let a = [1, 2]; a[2] = 3; a.length == 3 && a[2] == 3").unwrap(),
+        JSValue::Bool(true)
+    );
+    assert_faults_with(&[
+        (
+            "let a = [1, 2]; a[3] = 1",
+            "index 3 is out of range for an array of length 2",
+        ),
+        (
+            "let a = [1, 2]; a[-1] = 1",
+            "index -1 is out of range for an array of length 2",
+        ),
+        (
+            "let a = [1, 2]; a[\"x\"] = 1",
+            "array index must be an integer, got string",
+        ),
+    ]);
+}
+
+#[test]
+fn object_index_takes_a_string_key() {
+    assert_eq!(
+        run_js("let o = { a: 1 }; o[\"a\"] = 2; o[\"a\"]").unwrap(),
+        JSValue::Int(2)
+    );
+    assert_faults_with(&[
+        ("let o = { a: 1 }; o[0]", "object key must be a string, got number"),
+        (
+            "let o = { a: 1 }; o[true] = 2",
+            "object key must be a string, got boolean",
+        ),
+    ]);
+}
+
+#[test]
+fn indexing_a_non_object_faults() {
+    assert_faults_with(&[
+        ("let s = \"abc\"; s[0]", "cannot index string"),
+        ("let n = 1; n[0]", "cannot index number"),
+    ]);
+}
