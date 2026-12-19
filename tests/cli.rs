@@ -12,7 +12,7 @@ fn resume_continues_a_snapshotted_run() {
         &script,
         format!(
             r#"
-            var state = {{ count: 41 }};
+            let state = {{ count: 41 }};
             let outcome = perform Snapshot!("{}");
             state.count = state.count + 1;
             perform Print!(outcome, state.count);

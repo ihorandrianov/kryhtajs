@@ -96,12 +96,10 @@ impl GC {
         self.work_list.push(WorkItem::Env(env));
         self.work_list.push(WorkItem::Cont(cont));
 
-        // `var` declarations and assignments to undeclared names live only
-        // in the globals map — it is a root set of its own.
-        for (key, value) in interpreter.globals.iter() {
-            self.work_list.push(WorkItem::Value(JSValue::String(*key)));
-            self.work_list.push(WorkItem::Value(*value));
-        }
+        // Top-level bindings and builtins live in the global env. Root it
+        // directly: a restored or idle machine's env need not chain to it.
+        self.work_list
+            .push(WorkItem::Env(interpreter.envs.global()));
 
         for fiber in fibers {
             match &fiber.control {
@@ -349,7 +347,7 @@ impl GC {
                 self.work_list.push(WorkItem::Cont(k));
             }
 
-            Kont::LetK { env, k, .. } | Kont::ConstK { env, k, .. } | Kont::VarK { env, k, .. } => {
+            Kont::LetK { env, k, .. } | Kont::ConstK { env, k, .. } => {
                 self.work_list.push(WorkItem::Env(env));
                 self.work_list.push(WorkItem::Cont(k));
             }

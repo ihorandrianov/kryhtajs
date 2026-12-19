@@ -76,7 +76,6 @@ impl<'a> Parser<'a> {
         match &self.current {
             Token::Let => self.parse_let(),
             Token::Const => self.parse_const(),
-            Token::Var => self.parse_var(),
             Token::If => self.parse_if(),
             Token::While => self.parse_while(),
             Token::For => self.parse_for(),
@@ -168,30 +167,6 @@ impl<'a> Parser<'a> {
         Ok(self.arena.alloc_stmt(Stmt::Const { name, init }))
     }
 
-    fn parse_var(&mut self) -> Result<StmtId> {
-        self.consume(Token::Var)?;
-        let name = match self.advance()? {
-            Token::Identifier(s) => self.strings.intern(s),
-            _ => {
-                return Err(JSError::syntax(
-                    "Expected identifier",
-                    self.lexer.line(),
-                    self.lexer.column(),
-                ));
-            }
-        };
-        let init = if self.check(&Token::Eq) {
-            self.advance()?;
-            self.parse_expression()?
-        } else {
-            ExprId::NONE
-        };
-        if self.check(&Token::Semicolon) {
-            self.advance()?;
-        }
-        Ok(self.arena.alloc_stmt(Stmt::Var { name, init }))
-    }
-
     fn parse_if(&mut self) -> Result<StmtId> {
         self.consume(Token::If)?;
         self.consume(Token::LParen)?;
@@ -229,9 +204,6 @@ impl<'a> Parser<'a> {
             StmtId::NONE
         } else if self.check(&Token::Let) {
             let stmt = self.parse_let()?;
-            stmt
-        } else if self.check(&Token::Var) {
-            let stmt = self.parse_var()?;
             stmt
         } else {
             let expr = self.parse_expression()?;
@@ -364,7 +336,6 @@ impl<'a> Parser<'a> {
                 &self.current,
                 Token::Let
                     | Token::Const
-                    | Token::Var
                     | Token::If
                     | Token::While
                     | Token::For
@@ -544,7 +515,6 @@ impl<'a> Parser<'a> {
             Token::Plus => Some(UnaryOp::Plus),
             Token::Bang => Some(UnaryOp::Not),
             Token::Tilde => Some(UnaryOp::BitNot),
-            Token::TypeOf => Some(UnaryOp::TypeOf),
             Token::PlusPlus => Some(UnaryOp::PreInc),
             Token::MinusMinus => Some(UnaryOp::PreDec),
             _ => None,
@@ -671,7 +641,6 @@ impl<'a> Parser<'a> {
                 let str_id = self.strings.intern(s);
                 Ok(self.arena.alloc_expr(Expr::Identifier(str_id)))
             }
-            Token::This => Ok(self.arena.alloc_expr(Expr::This)),
             Token::LParen => {
                 // Could be: (expr) or (params) => body
                 // Try to parse as arrow function params first

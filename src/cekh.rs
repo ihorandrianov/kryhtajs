@@ -60,9 +60,6 @@ pub struct CEKH {
     /// String pool
     pub strings: StringPool,
 
-    /// Global variables
-    pub globals: HashMap<StrId, JSValue>,
-
     /// Steps executed by the most recent `run` call. Valid after both Ok
     /// and Err returns so the scheduler can charge fuel on every path.
     pub steps_spent: u64,
@@ -91,7 +88,6 @@ impl CEKH {
             conts,
             objects: Arena::new(),
             strings: StringPool::new(),
-            globals: HashMap::new(),
             steps_spent: 0,
             heap: crate::heap::HeapMeter::new(),
             array_growth_bytes: 0,
@@ -118,6 +114,12 @@ impl CEKH {
             string_bytes: self.strings.bytes_interned(),
             growth_bytes: self.array_growth_bytes,
         }
+    }
+
+    fn name_fault(&self, what: &str, name: StrId) -> JSError {
+        let name = self.strings.get(name);
+        debug_assert!(name.is_some(), "identifier names are pinned, never swept");
+        JSError::Message(format!("{what} `{}`", name.unwrap_or("?")))
     }
 
     pub fn fresh_exec_setup(&mut self, ast: &AstArena) -> Result<JSValue> {
@@ -220,16 +222,9 @@ impl CEKH {
             Expr::Identifier(name) => {
                 if let Some(val) = self.envs.lookup(self.env, name) {
                     self.control = Control::Value(val);
-                } else if let Some(val) = self.globals.get(&name) {
-                    self.control = Control::Value(*val);
                 } else {
-                    self.control = Control::Value(JSValue::Undefined);
+                    return Err(self.name_fault("unknown name", name));
                 }
-            }
-
-            Expr::This => {
-                // For now, this is undefined (no this binding yet)
-                self.control = Control::Value(JSValue::Undefined);
             }
 
             Expr::Unary { op, operand } => {
@@ -621,20 +616,6 @@ impl CEKH {
                 }
             }
 
-            Stmt::Var { name, init } => {
-                if init.is_some() {
-                    self.control = Control::Expr(init);
-                    self.cont = self.conts.alloc(Kont::VarK {
-                        name,
-                        env: self.env,
-                        k: self.cont,
-                    });
-                } else {
-                    self.globals.insert(name, JSValue::Undefined);
-                    self.control = Control::Value(JSValue::Undefined);
-                }
-            }
-
             Stmt::If {
                 test,
                 consequent,
@@ -764,7 +745,6 @@ impl CEKH {
                 let func_val = JSValue::Function(ObjId(func_id.index() as u32));
 
                 self.envs.define(self.env, name, func_val);
-                self.globals.insert(name, func_val);
                 self.control = Control::Value(JSValue::Undefined);
             }
         }
@@ -856,7 +836,7 @@ impl CEKH {
 
             Kont::AssignVarK { name, env, k } => {
                 if !self.envs.assign(env, name, val) {
-                    self.globals.insert(name, val);
+                    return Err(self.name_fault("cannot assign to undeclared name", name));
                 }
                 self.control = Control::Value(val);
                 self.cont = k;
@@ -877,7 +857,7 @@ impl CEKH {
 
                 // Update the variable
                 if !self.envs.assign(env, name, new_val) {
-                    self.globals.insert(name, new_val);
+                    return Err(self.name_fault("cannot assign to undeclared name", name));
                 }
 
                 // Return old (post) or new (pre) value
@@ -1253,12 +1233,6 @@ impl CEKH {
 
             Kont::LetK { name, env, k } | Kont::ConstK { name, env, k } => {
                 self.envs.define(env, name, val);
-                self.control = Control::Value(JSValue::Undefined);
-                self.cont = k;
-            }
-
-            Kont::VarK { name, env: _, k } => {
-                self.globals.insert(name, val);
                 self.control = Control::Value(JSValue::Undefined);
                 self.cont = k;
             }
@@ -1654,20 +1628,6 @@ impl CEKH {
             UnaryOp::BitNot => {
                 let n = self.to_i32(val);
                 Ok(JSValue::Int(!n))
-            }
-            UnaryOp::TypeOf => {
-                let type_str = match val {
-                    JSValue::Undefined => "undefined",
-                    JSValue::Null => "object", // yes, really
-                    JSValue::Bool(_) => "boolean",
-                    JSValue::Int(_) | JSValue::Float(_) => "number",
-                    JSValue::String(_) => "string",
-                    JSValue::Object(_) | JSValue::Array(_) => "object",
-                    JSValue::Function(_) | JSValue::Continuation(..) => "function",
-                    JSValue::Handler(_) => "handler",
-                };
-                let str_id = self.strings.intern(type_str);
-                Ok(JSValue::String(str_id))
             }
             UnaryOp::PreInc | UnaryOp::PostInc => {
                 let n = self.to_number(val);
@@ -2508,11 +2468,6 @@ impl CEKH {
                 env,
                 k: new_k,
             },
-            Kont::VarK { name, env, .. } => Kont::VarK {
-                name,
-                env,
-                k: new_k,
-            },
             Kont::SeqK {
                 stmts_start,
                 stmts_idx,
@@ -2726,8 +2681,12 @@ impl CEKH {
 
         let math_id = self.objects.alloc(math_obj);
         let math_name = self.strings.intern("Math");
-        self.globals
-            .insert(math_name, JSValue::Object(ObjId(math_id.index() as u32)));
+        let global = self.envs.global();
+        self.envs.define(
+            global,
+            math_name,
+            JSValue::Object(ObjId(math_id.index() as u32)),
+        );
     }
 }
 

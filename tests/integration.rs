@@ -34,7 +34,7 @@ fn test_runtime_consecutive_runs() {
 }
 
 #[test]
-fn test_runtime_globals_persist_across_runs() {
+fn test_top_level_lets_persist_across_evals() {
     let mut runtime = Runtime::new();
     eval(&mut runtime, "let x = 5").unwrap();
     assert_eq!(eval(&mut runtime, "x * 2").unwrap(), JSValue::Int(10));
@@ -43,8 +43,11 @@ fn test_runtime_globals_persist_across_runs() {
 #[test]
 fn test_functions_persist_across_evals() {
     let mut runtime = Runtime::new();
-    runtime.eval("function inc(x) { return x + 1 }").unwrap();
-    assert_eq!(runtime.eval("inc(41)").unwrap(), JSValue::Int(42));
+    runtime
+        .eval("let count = 40; function bump() { count = count + 1; return count }")
+        .unwrap();
+    assert_eq!(runtime.eval("bump()").unwrap(), JSValue::Int(41));
+    assert_eq!(runtime.eval("bump(); count").unwrap(), JSValue::Int(42));
 }
 
 #[test]
@@ -372,8 +375,8 @@ fn test_snapshot_saved_and_restored() {
 
     let source = format!(
         r#"
-        var log = [];
-        var state = {{ count: 41 }};
+        let log = [];
+        let state = {{ count: 41 }};
         let outcome = perform Snapshot!("{path_str}");
         state.count = state.count + 1;
         outcome

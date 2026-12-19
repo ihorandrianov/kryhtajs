@@ -82,7 +82,7 @@ fn gc_rebaselines_the_heap_estimate_to_the_exact_live_total() {
     let exact = rt.interpreter.heap.live_at_gc;
     // Between the last GC and run end only bounded work happened; the
     // estimate must sit at-or-above exact (conservative) and exact must be
-    // nonzero (globals, pinned strings, the kept array all cost something).
+    // nonzero (the global env, pinned strings, the kept array all cost something).
     assert!(exact > 0);
     assert!(est >= exact);
 }
@@ -90,35 +90,36 @@ fn gc_rebaselines_the_heap_estimate_to_the_exact_live_total() {
 #[test]
 fn kept_array_costs_exactly_its_cost_model_value_across_gc() {
     // Two identical runtimes; one keeps an extra 3-element array alive in
-    // a global. After a forced GC in both, the exact live totals must
-    // differ by exactly OBJECT_BASE + 3 * PER_ENTRY: the cost model is
-    // pinned by arithmetic, not by an inequality.
+    // a top-level binding. After a forced GC in both, the exact live totals
+    // must differ by exactly the cost-model charges below: the cost model
+    // is pinned by arithmetic, not by an inequality.
     let live_after = |src: &str| {
         let mut rt = Runtime::new();
         rt.eval(src).unwrap();
         rt.eval("perform Gc!();").unwrap();
         rt.interpreter.heap.live_at_gc
     };
-    let base = live_after("var x = 0;");
-    let with_arr = live_after("var x = 0; var keep = [1, 2, 3];");
+    let base = live_after("let x = 0;");
+    let with_arr = live_after("let x = 0; let keep = [1, 2, 3];");
     // The extra source also interns the identifier "keep", which is pinned
     // (permanent) by the time GC runs: `pin_all` locks in every string
     // interned during parsing before the first run starts, and pinned
     // strings are charged unconditionally in `pinned_bytes`, independent of
-    // whether the GC mark phase reaches them (globals-map values are traced,
-    // but their *keys*, already pinned, are not re-charged in `live_cost`).
-    // So the measured delta is the array's cost model charge plus the
-    // pinned-string charge for "keep":
+    // whether the GC mark phase reaches them (binding names are traced, but
+    // already-pinned names are not re-charged in `live_cost`). `keep` is
+    // also one more entry in the global env. So the measured delta is:
     //   OBJECT_BASE + 3 * PER_ENTRY   (the array object + its 3 elements)
+    // + PER_ENTRY                     (the global env entry for `keep`)
     // + STRING_BASE + 4               (the pinned identifier "keep", len 4)
     let expected = vuzol::heap::OBJECT_BASE
         + 3 * vuzol::heap::PER_ENTRY
+        + vuzol::heap::PER_ENTRY
         + vuzol::heap::STRING_BASE
         + 4;
     assert_eq!(
         with_arr - base,
         expected,
-        "kept 3-element array + pinned \"keep\" identifier must cost exactly \
-         OBJECT_BASE + 3*PER_ENTRY + STRING_BASE + 4"
+        "kept 3-element array + its global env entry + pinned \"keep\" \
+         identifier must cost exactly OBJECT_BASE + 4*PER_ENTRY + STRING_BASE + 4"
     );
 }

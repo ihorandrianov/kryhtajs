@@ -345,7 +345,7 @@ impl Runtime {
 
     /// Parse and run source against this runtime's persistent session state.
     /// Parses against clones and commits only on success, so a syntax error
-    /// leaves the session (string pool, AST, globals) intact.
+    /// leaves the session (string pool, AST, top-level bindings) intact.
     pub fn eval(&mut self, source: &str) -> Result<JSValue> {
         let parser =
             Parser::with_state(source, self.interpreter.strings.clone(), self.ast.clone())?;

@@ -8,9 +8,12 @@ let t1 = a === 10;
 const b = 20;
 let t2 = b === 20;
 
-// var declarations
-var c = 30;
-let t3 = c === 30;
+// Assignment in an inner block updates the enclosing binding
+let c = 30;
+{
+    c = c + 1;
+}
+let t3 = c === 31;
 
 // Multiple declarations (comma syntax not supported)
 let d = 1;
@@ -62,9 +65,10 @@ let t17 = s === 4;
 
 // Variable shadowing in blocks
 let x = 1;
+let t18inner = false;
 {
     let x = 2;
-    var t18inner = x === 2;
+    t18inner = x === 2;
 }
 let t18 = x === 1 && t18inner;
 

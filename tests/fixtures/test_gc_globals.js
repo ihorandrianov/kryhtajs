@@ -1,11 +1,10 @@
-// Top-level functions live in globals and the global env — must survive collection.
+// Top-level functions, top-level lets, and builtins live in the global env —
+// they must survive collection.
 function inc(x) {
     return x + 1;
 }
 
-// `var` declarations live ONLY in the globals map (no env binding),
-// so they are reachable through no other GC root.
-var boxed = { answer: 1 };
+let boxed = { answer: 1 };
 
 perform Gc!();
 
@@ -18,4 +17,4 @@ while (i < 100) {
     i = i + 1;
 }
 
-inc(41) === 42 && boxed.answer === 1
+inc(41) === 42 && boxed.answer === 1 && Math.floor(2.5) === 2

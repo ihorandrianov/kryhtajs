@@ -139,7 +139,6 @@ pub enum UnaryOp {
     Neg,
     Not,
     BitNot,
-    TypeOf,
     Plus,
     PreInc,
     PreDec,
@@ -214,7 +213,6 @@ pub enum Expr {
         body: ExprId,
         is_block: bool,
     },
-    This,
     /// Block expression: { stmts; final_expr }
     /// Evaluates statements in order, returns final expression's value
     Block {
@@ -269,10 +267,6 @@ pub enum Stmt {
         init: ExprId,
     },
     Const {
-        name: StrId,
-        init: ExprId,
-    },
-    Var {
         name: StrId,
         init: ExprId,
     },

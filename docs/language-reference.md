@@ -81,10 +81,7 @@ The following values are falsy: `undefined`, `null`, `false`, numeric zero,
 `NaN`, and the empty string. All objects, arrays, functions, handlers, and
 continuations are truthy.
 
-`typeof` returns `"undefined"`, `"object"`, `"boolean"`, `"number"`,
-`"string"`, `"function"`, or the Vuzol-specific `"handler"`. As in
-JavaScript, `typeof null` is `"object"`. `this` is accepted syntactically but
-currently always evaluates to `undefined`.
+There is no `typeof` operator and no `this`. Both are syntax errors.
 
 ## Bindings and scope
 
@@ -105,14 +102,17 @@ mutable + named
 - `let` creates a lexical binding. An omitted initializer produces
   `undefined`.
 - `const` creates a lexical binding and requires an initializer.
-- `var` writes to the runtime's global binding map, including when used inside
-  a block or function.
+- `var` is a syntax error. Use `let`.
+- A function declaration binds its name in the enclosing block or function
+  when execution reaches it. Declarations are not hoisted, and a function
+  declared inside another function is not visible outside it.
 - Blocks create lexical scopes, and closures capture their surrounding
   environment.
-- Assignment searches the lexical environment chain, then writes a global if
-  no binding exists.
-- Reading an unknown identifier currently returns `undefined` rather than
-  raising a `ReferenceError`.
+- Assignment updates the nearest enclosing binding. Assigning to a name with
+  no binding faults the fiber with `cannot assign to undeclared name`.
+- Reading a name with no binding faults the fiber with `unknown name`.
+- Top-level bindings live in the runtime's global scope, so later evaluations
+  in the same runtime, such as REPL lines, still see them.
 
 Important current limitation: `const` is not immutable yet. It behaves like
 an initialized `let` after declaration. Do not rely on reassignment being
@@ -171,7 +171,7 @@ counter() + square(4)
 Functions are lexical closures. Missing arguments become `undefined`; extra
 arguments are ignored. The current runtime binds at most the first eight
 declared parameters. There is no `arguments` object, rest parameter, default
-parameter, generator, async function, or method `this` binding.
+parameter, generator, or async function.
 
 Named function declarations and expressions support recursion. Arrow bodies
 may be expressions or blocks. A function that reaches the end of a block
@@ -215,7 +215,7 @@ Supported operators, from lower to higher precedence, are:
 | Comparison | `<`, `<=`, `>`, `>=` |
 | Additive | `+`, `-` |
 | Multiplicative | `*`, `/`, `%`, `**` |
-| Prefix | `+`, `-`, `!`, `~`, `typeof`, `++`, `--` |
+| Prefix | `+`, `-`, `!`, `~`, `++`, `--` |
 | Postfix | `++`, `--` |
 | Access and call | `.`, `[]`, `()` |
 
@@ -475,7 +475,9 @@ The following table is a product boundary, not merely a missing-feature list:
 | Modules and imports | Not supported |
 | npm and JavaScript standard library compatibility | Not supported |
 | Promises and `async`/`await` | Not supported |
-| Classes, constructors, prototypes, meaningful `this` | Not supported |
+| Classes, constructors, prototypes | Not supported |
+| `var`, `this`, `typeof` | Removed; each is a syntax error |
+| Implicit globals and reading undeclared names | Removed; each faults the fiber |
 | Destructuring declarations, spread, rest | Not supported |
 | Template strings, regex literals, symbols, bigint | Not supported |
 | Optional chaining and nullish coalescing | Not supported |
@@ -495,7 +497,6 @@ for these `0.1` limitations:
 - Snapshot and replay formats are versioned but do not yet have migrations.
 - `const` immutability is not enforced.
 - Match guards are parsed but ignored.
-- Unknown identifiers produce `undefined`.
 - Function calls bind at most eight parameters.
 - String escapes are retained rather than decoded.
 - Full ECMAScript numeric and operator syntax is not supported.

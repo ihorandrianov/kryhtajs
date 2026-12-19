@@ -74,9 +74,10 @@ or a fault:
   the `perform`. If it returns without resuming, the handled block stops and
   the clause's value becomes the block's result. A handler that never resumes
   behaves like `catch`, but a handler can also resume.
-- **Faults**, such as calling a non-function or performing an unknown effect,
-  kill the fiber. A fault in the root fiber ends the program. A fault in a
-  child fiber comes back as `{err}` to the fiber that joins it.
+- **Faults**, such as calling a non-function, reading an unknown name, or
+  performing an unknown effect, kill the fiber. A fault in the root fiber ends
+  the program. A fault in a child fiber comes back as `{err}` to the fiber
+  that joins it.
 
 ```javascript
 // Recoverable: handler aborts (never resumes)

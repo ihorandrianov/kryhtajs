@@ -11,7 +11,8 @@ pub enum JSError {
     ReferenceError(ReferenceError),
     RangeError(RangeError),
     InternalError(&'static str),
-    /// Owned-message error: snapshot failures and restored fiber errors.
+    /// Owned-message error: snapshot failures, restored fiber errors, and
+    /// faults that name an identifier.
     Message(String),
     OutOfMemory,
     StackOverflow,

@@ -1,15 +1,15 @@
 // Snapshot mid-run with fibers in every state, then verify the world
 // is intact: closure state, heap objects, blocked and unjoined fibers.
-var acc = { total: 0 };
+let acc = { total: 0 };
 
 function mkAdder(n) {
     return function() { return n + acc.total };
 }
-var add10 = mkAdder(10);
+let add10 = mkAdder(10);
 
 // completed-but-unjoined fiber: its result sits parked in its status
-var parked = perform Fork!(function() { return { answer: 32 } });
-var quick = perform Fork!(function() { return 0 });
+let parked = perform Fork!(function() { return { answer: 32 } });
+let quick = perform Fork!(function() { return 0 });
 perform Join!(quick);
 
 acc.total = 10;

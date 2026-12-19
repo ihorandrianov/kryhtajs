@@ -13,7 +13,6 @@ pub enum Token<'a> {
     Identifier(&'a str),
     Let,
     Const,
-    Var,
     Function,
     Return,
     If,
@@ -33,8 +32,6 @@ pub enum Token<'a> {
     With,
     Do,
     New,
-    This,
-    TypeOf,
     InstanceOf,
     In,
     Of,
@@ -211,7 +208,7 @@ impl<'a> Lexer<'a> {
         Ok(Token::Number(value))
     }
 
-    fn identifier_or_keyword(&mut self, start_pos: usize) -> Token<'a> {
+    fn identifier_or_keyword(&mut self, start_pos: usize) -> Result<Token<'a>> {
         while let Some(c) = self.peek() {
             if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
                 self.advance();
@@ -225,14 +222,18 @@ impl<'a> Lexer<'a> {
             - self.current.map(|c| c.len_utf8()).unwrap_or(0);
         let text = &self.source[start_pos..end_pos];
 
-        match text {
+        let unsupported =
+            |message| Err(JSError::syntax(message, self.start_line, self.start_column));
+        Ok(match text {
+            "var" => return unsupported("'var' is not supported — use 'let'"),
+            "this" => return unsupported("'this' is not supported"),
+            "typeof" => return unsupported("'typeof' is not supported"),
             "undefined" => Token::Undefined,
             "null" => Token::Null,
             "true" => Token::True,
             "false" => Token::False,
             "let" => Token::Let,
             "const" => Token::Const,
-            "var" => Token::Var,
             "function" => Token::Function,
             "return" => Token::Return,
             "if" => Token::If,
@@ -252,13 +253,11 @@ impl<'a> Lexer<'a> {
             "with" => Token::With,
             "do" => Token::Do,
             "new" => Token::New,
-            "this" => Token::This,
-            "typeof" => Token::TypeOf,
             "instanceof" => Token::InstanceOf,
             "in" => Token::In,
             "of" => Token::Of,
             _ => Token::Identifier(text),
-        }
+        })
     }
 
     fn string(&mut self, quote: char) -> Result<Token<'a>> {
@@ -520,7 +519,7 @@ impl<'a> Lexer<'a> {
                     - self.chars.as_str().len()
                     - self.current.map(|ch| ch.len_utf8()).unwrap_or(0)
                     - c.len_utf8();
-                Ok(self.identifier_or_keyword(start_pos))
+                self.identifier_or_keyword(start_pos)
             }
 
             _ => Err(JSError::syntax(

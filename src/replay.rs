@@ -12,7 +12,7 @@ use crate::storage::StorageRef;
 // Legacy wire identifier retained so logs created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub(crate) const LOG_MAGIC: &[u8; 4] = b"KRLG";
-pub(crate) const LOG_VERSION: u8 = 3;
+pub(crate) const LOG_VERSION: u8 = 4;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LogHeader {

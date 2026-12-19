@@ -271,13 +271,6 @@ pub enum Kont {
         k: ContId,
     },
 
-    /// var x = init
-    VarK {
-        name: StrId,
-        env: EnvId,
-        k: ContId,
-    },
-
     //Statement Sequences    /// Block/sequence of statements
     SeqK {
         stmts_start: u32,
@@ -376,7 +369,6 @@ impl Kont {
             | Kont::ObjectK { k, .. }
             | Kont::LetK { k, .. }
             | Kont::ConstK { k, .. }
-            | Kont::VarK { k, .. }
             | Kont::SeqK { k, .. }
             | Kont::ExprStmtK { k, .. }
             | Kont::BlockK { k, .. }

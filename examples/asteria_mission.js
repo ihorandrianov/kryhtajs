@@ -18,7 +18,7 @@ perform Print!("║       ASTERIA // DEEP-SPACE CONTROL         ║");
 perform Print!("╚══════════════════════════════════════════════╝");
 perform Print!("");
 
-var mission = {
+let mission = {
     name: "ASTERIA-7",
     phase: "SURVEY",
     route: "UNDECIDED",

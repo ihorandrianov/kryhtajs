@@ -720,12 +720,11 @@ fn read_unary_op(r: &mut ByteReader) -> Result<UnaryOp> {
         0 => UnaryOp::Neg,
         1 => UnaryOp::Not,
         2 => UnaryOp::BitNot,
-        3 => UnaryOp::TypeOf,
-        4 => UnaryOp::Plus,
-        5 => UnaryOp::PreInc,
-        6 => UnaryOp::PreDec,
-        7 => UnaryOp::PostInc,
-        8 => UnaryOp::PostDec,
+        3 => UnaryOp::Plus,
+        4 => UnaryOp::PreInc,
+        5 => UnaryOp::PreDec,
+        6 => UnaryOp::PostInc,
+        7 => UnaryOp::PostDec,
         tag => {
             return Err(JSError::Message(format!(
                 "snapshot: bad unary op tag {tag}"
@@ -1033,12 +1032,6 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
         }
-        Kont::VarK { name, env, k } => {
-            w.u8(33);
-            w.u32(name.0);
-            w.u32(env.index() as u32);
-            w.u32(k.index() as u32);
-        }
         Kont::SeqK {
             stmts_start,
             stmts_idx,
@@ -1325,11 +1318,6 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
             env: EnvId::new(r.u32()?),
             k: ContId::new(r.u32()?),
         },
-        33 => Kont::VarK {
-            name: StrId(r.u32()?),
-            env: EnvId::new(r.u32()?),
-            k: ContId::new(r.u32()?),
-        },
         34 => Kont::SeqK {
             stmts_start: r.u32()?,
             stmts_idx: r.u32()?,
@@ -1504,7 +1492,6 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
             w.u32(body.0);
             w.bool_(*is_block);
         }
-        Expr::This => w.u8(20),
         Expr::Block {
             stmts_start,
             stmts_count,
@@ -1624,7 +1611,6 @@ fn read_expr(r: &mut ByteReader) -> Result<Expr> {
             body: ExprId(r.u32()?),
             is_block: r.bool_()?,
         },
-        20 => Expr::This,
         21 => Expr::Block {
             stmts_start: r.u32()?,
             stmts_count: r.u32()?,
@@ -1669,11 +1655,6 @@ fn write_stmt(w: &mut ByteWriter, s: &Stmt) {
         }
         Stmt::Const { name, init } => {
             w.u8(3);
-            w.u32(name.0);
-            w.u32(init.0);
-        }
-        Stmt::Var { name, init } => {
-            w.u8(4);
             w.u32(name.0);
             w.u32(init.0);
         }
@@ -1750,10 +1731,6 @@ fn read_stmt(r: &mut ByteReader) -> Result<Stmt> {
             init: ExprId(r.u32()?),
         },
         3 => Stmt::Const {
-            name: StrId(r.u32()?),
-            init: ExprId(r.u32()?),
-        },
-        4 => Stmt::Var {
             name: StrId(r.u32()?),
             init: ExprId(r.u32()?),
         },
@@ -2004,7 +1981,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();
@@ -2038,27 +2015,8 @@ fn read_arena<T>(
     Ok(Arena::from_parts(data, free_list, allocations))
 }
 
-fn write_globals(w: &mut ByteWriter, globals: &HashMap<StrId, JSValue>) {
-    w.u32(globals.len() as u32);
-    for (k, v) in globals {
-        w.u32(k.0);
-        write_value(w, *v);
-    }
-}
-
-fn read_globals(r: &mut ByteReader) -> Result<HashMap<StrId, JSValue>> {
-    let n = r.u32()? as usize;
-    let mut map = HashMap::with_capacity(n.min(1 << 16));
-    for _ in 0..n {
-        let k = StrId(r.u32()?);
-        let v = read_value(r)?;
-        map.insert(k, v);
-    }
-    Ok(map)
-}
-
 /// Serialize the whole runtime: session state (strings/ast), the CEKH heap
-/// (objects/envs/conts/handlers/globals), the fiber table, and scheduler
+/// (objects/envs/conts/handlers), the fiber table, and scheduler
 /// bookkeeping. `current` is intentionally NOT serialized — a restored
 /// runtime always starts with no fiber selected; `select_next_fiber` picks
 /// one from the restored ready queue on the next `run_resumed`.
@@ -2084,8 +2042,6 @@ pub fn write_runtime(rt: &Runtime, ready_override: &VecDeque<FiberId>) -> Vec<u8
     write_control(&mut w, &rt.interpreter.control);
     w.u32(rt.interpreter.env.index() as u32);
     w.u32(rt.interpreter.cont.index() as u32);
-
-    write_globals(&mut w, &rt.interpreter.globals);
 
     w.u32(rt.fibers.len() as u32);
     for fiber in &rt.fibers {
@@ -2194,8 +2150,6 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
     let env = EnvId::new(r.u32()?);
     let cont = ContId::new(r.u32()?);
 
-    let globals = read_globals(&mut r)?;
-
     let n = r.u32()? as usize;
     let mut fibers = Vec::with_capacity(n.min(1 << 16));
     for _ in 0..n {
@@ -2299,7 +2253,6 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         handlers,
         objects,
         strings,
-        globals,
         // Transient per-slice state; not part of the snapshot.
         steps_spent: 0,
         heap,
@@ -2780,7 +2733,6 @@ mod tests {
             UnaryOp::Neg,
             UnaryOp::Not,
             UnaryOp::BitNot,
-            UnaryOp::TypeOf,
             UnaryOp::Plus,
             UnaryOp::PreInc,
             UnaryOp::PreDec,
@@ -2967,7 +2919,6 @@ mod tests {
             },
             Kont::LetK { name, env, k },
             Kont::ConstK { name, env, k },
-            Kont::VarK { name, env, k },
             Kont::SeqK {
                 stmts_start: 1,
                 stmts_idx: 2,
@@ -3011,7 +2962,7 @@ mod tests {
             Kont::HandleWithK { body: e3, env, k },
         ];
 
-        assert_eq!(variants.len(), 41, "expected all 41 Kont variants covered");
+        assert_eq!(variants.len(), 40, "expected all 40 Kont variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -3103,7 +3054,6 @@ mod tests {
                 body: e,
                 is_block: true,
             },
-            Expr::This,
             Expr::Block {
                 stmts_start: 1,
                 stmts_count: 2,
@@ -3132,7 +3082,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(variants.len(), 26, "expected all 26 Expr variants covered");
+        assert_eq!(variants.len(), 25, "expected all 25 Expr variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -3165,7 +3115,6 @@ mod tests {
             Stmt::Expr(e),
             Stmt::Let { name, init: e },
             Stmt::Const { name, init: e },
-            Stmt::Var { name, init: e },
             Stmt::If {
                 test: e,
                 consequent: s,
@@ -3197,7 +3146,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(variants.len(), 14, "expected all 14 Stmt variants covered");
+        assert_eq!(variants.len(), 13, "expected all 13 Stmt variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -3258,7 +3207,7 @@ mod tests {
         use crate::Runtime;
 
         let mut rt = Runtime::new();
-        rt.eval("function inc(x) { return x + 1 } var state = { count: inc(41) }")
+        rt.eval("function inc(x) { return x + 1 } let state = { count: inc(41) }")
             .unwrap();
 
         let bytes = write_runtime(&rt, &rt.ready_queue);
