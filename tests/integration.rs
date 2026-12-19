@@ -112,6 +112,131 @@ fn var_this_and_typeof_are_syntax_errors() {
     );
 }
 
+/// Runs `source` and returns its fault message, panicking if it succeeds.
+fn expect_fault(source: &str) -> String {
+    match run_js(source) {
+        Ok(value) => panic!("expected a fault, got {value:?} from: {source}"),
+        Err(err) => err.to_string(),
+    }
+}
+
+fn assert_faults_with(cases: &[(&str, &str)]) {
+    for (source, expected) in cases {
+        let message = expect_fault(source);
+        assert!(
+            message.contains(expected),
+            "expected `{expected}` from: {source}\ngot: {message}"
+        );
+    }
+}
+
+#[test]
+fn calling_a_function_with_too_few_arguments_faults_naming_it() {
+    assert_faults_with(&[
+        (
+            "function add(a, b) { return a + b } add(1)",
+            "`add` takes 2 arguments, got 1",
+        ),
+        (
+            "function id(x) { return x } id()",
+            "`id` takes 1 argument, got 0",
+        ),
+    ]);
+}
+
+#[test]
+fn calling_a_function_with_too_many_arguments_faults() {
+    assert_faults_with(&[
+        (
+            "function add(a, b) { return a + b } add(1, 2, 3)",
+            "`add` takes 2 arguments, got 3",
+        ),
+        (
+            "function zero() { return 0 } zero(1)",
+            "`zero` takes 0 arguments, got 1",
+        ),
+        (
+            "let pick = (a, b) => a; pick(1, 2, 3)",
+            "function takes 2 arguments, got 3",
+        ),
+    ]);
+}
+
+#[test]
+fn a_ten_parameter_function_binds_every_parameter() {
+    let result = run_js(
+        "function weigh(a, b, c, d, e, f, g, h, i, j) {\n\
+             return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h + 9 * i + 10 * j\n\
+         }\n\
+         weigh(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)",
+    );
+    assert_eq!(result.unwrap(), JSValue::Int(385));
+}
+
+#[test]
+fn math_functions_fault_on_the_wrong_argument_count() {
+    assert_faults_with(&[
+        ("Math.floor()", "`Math.floor` takes 1 argument, got 0"),
+        ("Math.abs(1, 2)", "`Math.abs` takes 1 argument, got 2"),
+        ("Math.pow(2)", "`Math.pow` takes 2 arguments, got 1"),
+        ("Math.max(1, 2, 3)", "`Math.max` takes 2 arguments, got 3"),
+    ]);
+}
+
+#[test]
+fn resuming_a_continuation_takes_exactly_one_value() {
+    assert_faults_with(&[
+        (
+            "handle { perform Ask!() } with { Ask!(resume) -> resume() }",
+            "continuation takes 1 argument, got 0",
+        ),
+        (
+            "handle { perform Ask!() } with { Ask!(resume) -> resume(1, 2) }",
+            "continuation takes 1 argument, got 2",
+        ),
+    ]);
+}
+
+#[test]
+fn perform_faults_when_the_handler_clause_takes_a_different_count() {
+    assert_faults_with(&[
+        (
+            "handle { perform Ask!(1, 2) } with { Ask!(x, resume) -> resume(x) }",
+            "`Ask!` handler takes 1 argument, got 2",
+        ),
+        (
+            "handle { perform Ask!() } with { Ask!(x, resume) -> resume(x) }",
+            "`Ask!` handler takes 1 argument, got 0",
+        ),
+        (
+            "handle { perform Stop!() } with { Stop!() -> 0 }",
+            "`Stop!` handler has no resume parameter",
+        ),
+    ]);
+}
+
+#[test]
+fn runtime_effects_fault_on_the_wrong_argument_count() {
+    assert_faults_with(&[
+        ("perform Gc!(1)", "`Gc!` takes 0 arguments, got 1"),
+        ("perform Join!()", "`Join!` takes 1 argument, got 0"),
+        (
+            "let f = perform Fork!(() => 1); perform Join!(f, f)",
+            "`Join!` takes 1 argument, got 2",
+        ),
+        ("perform Fork!()", "`Fork!` takes 1 to 2 arguments, got 0"),
+        (
+            "perform Fork!(() => 1, {}, 3)",
+            "`Fork!` takes 1 to 2 arguments, got 3",
+        ),
+        ("perform Snapshot!()", "`Snapshot!` takes 1 argument, got 0"),
+        (
+            "perform Fork!((x) => x)",
+            "function takes 1 argument, got 0",
+        ),
+    ]);
+}
+
 #[test]
 fn test_eval_survives_syntax_error() {
     let mut runtime = Runtime::new();
