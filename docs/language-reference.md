@@ -605,7 +605,8 @@ These properties are read-only. Writing one faults, as in
 `` cannot set read-only property `PI` ``.
 
 A call with a different number of arguments faults the fiber. Every argument
-must be an `f64`, and every result is an `f64`. `Math.floor(3)` faults with
+must be an `f64`, and every result is an `f64`. `round` takes a half up, so
+`Math.round(2.5)` is `3.0` and `Math.round(-2.5)` is `-2.0`. `Math.floor(3)` faults with
 `` `Math.floor` takes f64 arguments, got i64 ``. To get an integer, cast the
 result, as in `Math.floor(x) as i64`.
 

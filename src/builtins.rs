@@ -29,7 +29,12 @@ pub fn call_native(native_fn: &NativeFn, args: &[JSValue]) -> Result<JSValue> {
     Ok(JSValue::Float(match native_fn {
         NativeFn::MathFloor => n0.floor(),
         NativeFn::MathCeil => n0.ceil(),
-        NativeFn::MathRound => (n0 + 0.5).floor(),
+        // Halves go up, so -2.5 rounds to -2. Adding 0.5 first would round
+        // the sum itself and lift 0.49999999999999994 to 1.
+        NativeFn::MathRound => {
+            let floor = n0.floor();
+            if n0 - floor >= 0.5 { floor + 1.0 } else { floor }
+        }
         NativeFn::MathAbs => n0.abs(),
         NativeFn::MathSqrt => n0.sqrt(),
         NativeFn::MathPow => n0.powf(n1),
