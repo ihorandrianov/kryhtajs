@@ -93,16 +93,16 @@ impl GC {
                     self.work_list.push(WorkItem::Value(*arg));
                 }
             }
-            Control::Expr(_) | Control::Stmt(_) => {}
+            Control::Expr(_) => {}
         }
 
         self.work_list.push(WorkItem::Env(env));
         self.work_list.push(WorkItem::Cont(cont));
 
-        // Top-level bindings and builtins live in the global env. Root it
-        // directly: a restored or idle machine's env need not chain to it.
+        // Root the top level directly: a restored or idle machine's env need
+        // not chain to it.
         self.work_list
-            .push(WorkItem::Env(interpreter.envs.global()));
+            .push(WorkItem::Env(interpreter.envs.top_level()));
 
         for fiber in fibers {
             match &fiber.control {
@@ -114,7 +114,7 @@ impl GC {
                         self.work_list.push(WorkItem::Value(*arg));
                     }
                 }
-                Control::Expr(_) | Control::Stmt(_) => {}
+                Control::Expr(_) => {}
             }
 
             self.work_list.push(WorkItem::Env(fiber.env));

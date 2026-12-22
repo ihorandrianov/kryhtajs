@@ -40,7 +40,7 @@ impl<'p> Checker<'p> {
 
         let mut rest = statements;
         while let Some((first, after)) = rest.split_first() {
-            rest = after;
+            let statements = std::mem::replace(&mut rest, after);
             match (self.stmt(*first), &self.surface.stmt(*first).detail) {
                 (Stmt::Expr(expr), _) => self.expression_statement(*first, expr),
                 (Stmt::Let { name, init }, StmtDetail::Let(binding)) => {
@@ -69,8 +69,8 @@ impl<'p> Checker<'p> {
                     self.declare(name, Binding::new(scheme, kind, binding.name));
                 }
                 (Stmt::Fn { .. }, _) => {
-                    let run = statements_of_run(statements, rest, |id| self.stmt(id));
-                    rest = &rest[run.len() - 1..];
+                    let run = self.arena.function_run(statements);
+                    rest = &statements[run.len()..];
                     self.functions(run);
                 }
                 (Stmt::Declaration, _) => {}
@@ -385,19 +385,4 @@ impl<'p> Checker<'p> {
             names.of(row)
         )
     }
-}
-
-/// The `fn` statements from the one before `rest` on, up to a statement that
-/// runs. A declaration runs nothing.
-fn statements_of_run<'p>(
-    statements: &'p [StmtId],
-    rest: &[StmtId],
-    stmt: impl Fn(StmtId) -> Stmt,
-) -> &'p [StmtId] {
-    let from = &statements[statements.len() - rest.len() - 1..];
-    let end = from
-        .iter()
-        .position(|id| !matches!(stmt(*id), Stmt::Fn { .. } | Stmt::Declaration))
-        .unwrap_or(from.len());
-    &from[..end]
 }

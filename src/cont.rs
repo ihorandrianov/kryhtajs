@@ -278,9 +278,12 @@ pub enum Kont {
         k: ContId,
     },
 
-    //Variable Binding    /// let x = init
+    //Variable Binding    /// Block or program - evaluating the value of a `let`. Goes on like
+    /// `BlockK`, in a new frame that binds the name.
     LetK {
         name: StrId,
+        block: Block,
+        stmts_idx: u32,
         env: EnvId,
         k: ContId,
     },

@@ -405,6 +405,19 @@ impl AstArena {
         }
     }
 
+    /// The `fn` statements that `statements` starts with, which see each other.
+    /// The run goes on up to a statement that runs. A declaration does not.
+    pub fn function_run<'a>(&self, statements: &'a [StmtId]) -> &'a [StmtId] {
+        let runs = |id: &StmtId| {
+            !matches!(
+                self.get_stmt(*id),
+                Some(Stmt::Fn { .. } | Stmt::Declaration)
+            )
+        };
+        let end = statements.iter().position(runs).unwrap_or(statements.len());
+        &statements[..end]
+    }
+
     pub fn start_param_list(&self) -> u32 {
         self.param_lists.len() as u32
     }

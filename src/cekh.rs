@@ -39,8 +39,6 @@ use crate::{Handler, HandlerArena};
 pub enum Control {
     /// Evaluate an expression
     Expr(ExprId),
-    /// Execute a statement
-    Stmt(StmtId),
     /// We have a value, apply continuation
     Value(JSValue),
     /// Returning from function
@@ -89,7 +87,7 @@ impl CEKH {
         let envs = EnvArena::new();
         let conts = ContArena::new();
         let handlers = HandlerArena::new();
-        let env = envs.global();
+        let env = envs.top_level();
         let cont = conts.halt();
         let mut strings = StringPool::new();
         let types = TypeTable::with_prelude(&mut strings);
@@ -125,7 +123,7 @@ impl CEKH {
             cont_allocs: self.conts.allocations(),
             handler_allocs: self.handlers.allocations(),
             string_bytes: self.strings.bytes_interned(),
-            growth_bytes: self.growth_bytes,
+            growth_bytes: self.growth_bytes + crate::heap::PER_ENTRY * self.envs.bindings(),
         }
     }
 
@@ -139,11 +137,9 @@ impl CEKH {
         JSError::Message(format!("{what} `{}`", self.name_text(name)))
     }
 
-    pub fn fresh_exec_setup(&mut self, ast: &AstArena) {
-        // The program is a block that runs in the global scope, so its
-        // bindings outlive it.
-        let (env, halt) = (self.envs.global(), self.conts.halt());
-        self.go_on_with_block(ast.root, 0, env, halt, ast);
+    pub fn fresh_exec_setup(&mut self, ast: &AstArena) -> Result<()> {
+        let (env, halt) = (self.envs.top_level(), self.conts.halt());
+        self.go_on_with_block(ast.root, 0, env, halt, ast)
     }
 
     pub fn run(&mut self, ast: &AstArena, allowance: u64) -> Result<Outcome> {
@@ -180,7 +176,6 @@ impl CEKH {
     pub fn step(&mut self, ast: &AstArena) -> Result<()> {
         match std::mem::replace(&mut self.control, Control::Value(JSValue::Unit)) {
             Control::Expr(expr_id) => self.step_expr(expr_id, ast),
-            Control::Stmt(stmt_id) => self.step_stmt(stmt_id, ast),
             Control::Value(val) => self.apply_cont(val, ast),
             Control::Returning(val) => self.handle_return(val, ast),
             Control::Halted(val) => {
@@ -504,15 +499,7 @@ impl CEKH {
                 self.control = Control::Value(function);
             }
 
-            Expr::Block(block) => {
-                // Only a statement can bind a name.
-                let env = if block.stmts_count == 0 {
-                    self.env
-                } else {
-                    self.envs.extend(self.env)
-                };
-                self.go_on_with_block(block, 0, env, self.cont, ast);
-            }
+            Expr::Block(block) => self.go_on_with_block(block, 0, self.env, self.cont, ast)?,
 
             Expr::Match {
                 scrutinee,
@@ -630,26 +617,90 @@ impl CEKH {
         &mut self,
         block: Block,
         stmts_idx: u32,
-        env: EnvId,
+        mut env: EnvId,
         k: ContId,
         ast: &AstArena,
-    ) {
-        self.env = env;
+    ) -> Result<()> {
         let stmts = ast.get_stmt_list(block.stmts_start, block.stmts_count);
-        if let Some(stmt) = stmts.get(stmts_idx as usize) {
-            self.control = Control::Stmt(*stmt);
-            self.cont = self.conts.alloc(Kont::BlockK {
-                block,
-                stmts_idx: stmts_idx + 1,
-                env,
-                k,
-            });
-        } else {
-            self.control = match block.value {
-                Some(value) => Control::Expr(value),
-                None => Control::Value(JSValue::Unit),
+        let mut rest = stmts.get(stmts_idx as usize..).unwrap_or_default();
+        while let Some((stmt, after)) = rest.split_first() {
+            let stmts_idx = (stmts.len() - after.len()) as u32;
+            match ast
+                .get_stmt(*stmt)
+                .ok_or(JSError::InternalError("Invalid statement ID"))?
+            {
+                Stmt::Expr(expr) => {
+                    self.control = Control::Expr(expr);
+                    self.env = env;
+                    self.cont = self.conts.alloc(Kont::BlockK {
+                        block,
+                        stmts_idx,
+                        env,
+                        k,
+                    });
+                    return Ok(());
+                }
+                Stmt::Let { name, init } => {
+                    self.control = Control::Expr(init);
+                    self.env = env;
+                    self.cont = self.conts.alloc(Kont::LetK {
+                        name,
+                        block,
+                        stmts_idx,
+                        env,
+                        k,
+                    });
+                    return Ok(());
+                }
+                Stmt::Fn { .. } => {
+                    let run = ast.function_run(rest);
+                    env = self.define_functions(run, env, ast);
+                    self.scope_grew(block, env, ast);
+                    rest = &rest[run.len()..];
+                }
+                Stmt::Declaration => rest = after,
+            }
+        }
+        self.control = match block.value {
+            Some(value) => Control::Expr(value),
+            None => Control::Value(JSValue::Unit),
+        };
+        self.env = env;
+        self.cont = k;
+        Ok(())
+    }
+
+    /// One frame for all the functions of a run, which they also close over, so
+    /// that they can call each other.
+    fn define_functions(&mut self, run: &[StmtId], parent: EnvId, ast: &AstArena) -> EnvId {
+        let env = self.envs.extend(parent);
+        for stmt in run {
+            let Some(Stmt::Fn {
+                name,
+                params_start,
+                params_count,
+                body,
+            }) = ast.get_stmt(*stmt)
+            else {
+                continue;
             };
-            self.cont = k;
+            let function = self.alloc_function(FunctionData {
+                params_start,
+                params_count,
+                body,
+                env,
+                name: Some(name),
+            });
+            self.envs.define(env, name, function);
+        }
+        env
+    }
+
+    /// The rest of `block` runs in `env`. If the block is the program, so will
+    /// the next program.
+    fn scope_grew(&mut self, block: Block, env: EnvId, ast: &AstArena) {
+        if block == ast.root {
+            self.envs.grow_top_level(env);
         }
     }
 
@@ -713,50 +764,6 @@ impl CEKH {
             env,
             k,
         });
-    }
-
-    fn step_stmt(&mut self, stmt_id: StmtId, ast: &AstArena) -> Result<()> {
-        let stmt = ast
-            .get_stmt(stmt_id)
-            .ok_or(JSError::InternalError("Invalid statement ID"))?;
-
-        match stmt {
-            Stmt::Expr(expr) => {
-                self.control = Control::Expr(expr);
-            }
-
-            Stmt::Let { name, init } => {
-                self.control = Control::Expr(init);
-                self.cont = self.conts.alloc(Kont::LetK {
-                    name,
-                    env: self.env,
-                    k: self.cont,
-                });
-            }
-
-            Stmt::Fn {
-                name,
-                params_start,
-                params_count,
-                body,
-            } => {
-                let function = self.alloc_function(FunctionData {
-                    params_start,
-                    params_count,
-                    body,
-                    env: self.env,
-                    name: Some(name),
-                });
-                self.envs.define(self.env, name, function);
-                self.control = Control::Value(JSValue::Unit);
-            }
-
-            Stmt::Declaration => {
-                self.control = Control::Value(JSValue::Unit);
-            }
-        }
-
-        Ok(())
     }
 
     fn apply_cont(&mut self, val: JSValue, ast: &AstArena) -> Result<()> {
@@ -1126,10 +1133,16 @@ impl CEKH {
                 }
             }
 
-            Kont::LetK { name, env, k } => {
-                self.envs.define(env, name, val);
-                self.control = Control::Value(JSValue::Unit);
-                self.cont = k;
+            Kont::LetK {
+                name,
+                block,
+                stmts_idx,
+                env,
+                k,
+            } => {
+                let env = self.envs.bind(env, name, val);
+                self.scope_grew(block, env, ast);
+                self.go_on_with_block(block, stmts_idx, env, k, ast)?;
             }
 
             Kont::BlockK {
@@ -1137,7 +1150,7 @@ impl CEKH {
                 stmts_idx,
                 env,
                 k,
-            } => self.go_on_with_block(block, stmts_idx, env, k, ast),
+            } => self.go_on_with_block(block, stmts_idx, env, k, ast)?,
 
             Kont::MatchK {
                 arms_start,
@@ -2473,8 +2486,16 @@ impl CEKH {
                 env,
                 k: new_k,
             },
-            Kont::LetK { name, env, .. } => Kont::LetK {
+            Kont::LetK {
                 name,
+                block,
+                stmts_idx,
+                env,
+                ..
+            } => Kont::LetK {
+                name,
+                block,
+                stmts_idx,
                 env,
                 k: new_k,
             },
@@ -2727,7 +2748,7 @@ mod fuel_slice_tests {
         .unwrap();
         let program = parser.parse_program().unwrap();
         rt.interpreter.strings = program.strings;
-        rt.interpreter.fresh_exec_setup(&program.arena);
+        rt.interpreter.fresh_exec_setup(&program.arena).unwrap();
         (rt.interpreter, program.arena)
     }
 

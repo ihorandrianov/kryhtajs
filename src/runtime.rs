@@ -430,7 +430,7 @@ impl Runtime {
         // interned so far (builtins, effect names, AST identifiers and
         // literals) is permanent. The AST is not traced by GC.
         self.interpreter.strings.pin_all();
-        self.interpreter.fresh_exec_setup(ast);
+        self.interpreter.fresh_exec_setup(ast)?;
 
         // Each run is a fresh top-level execution: fibers from a previous
         // run are dead (completed, failed, or abandoned blocked waiters).

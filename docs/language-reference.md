@@ -160,16 +160,21 @@ total + named
   reports an assignment to a binding without `mut`. A run accepts it. Do not
   rely on that.
 - The type after the name is optional.
-- A function declaration binds its name in the enclosing block when execution
-  reaches it, so a function is not visible above its declaration or outside
-  its block.
+- A second `let` of a name shadows the first one for the statements after it.
+  Closures made before it keep the binding they saw.
+- Function declarations that follow each other form a run and see each other,
+  so they can call each other in any order. `struct`, `enum` and `effect`
+  declarations between them do not end the run. A function sees what was bound
+  before its run, and nothing before the run sees the function.
 - Blocks create lexical scopes, and closures capture their surrounding
   environment.
+- Resuming a handler twice runs the rest of its body twice. Each run has its
+  own variables, except for those bound before the `perform`, which both share.
 - Assignment updates the nearest enclosing binding. Assigning to a name with
   no binding faults the fiber with `cannot assign to undeclared name`.
 - Reading a name with no binding faults the fiber with `unknown name`.
-- Top-level bindings live in the runtime's global scope, so later evaluations
-  in the same runtime, such as REPL lines, still see them.
+- Later evaluations in the same runtime, such as REPL lines, run in the scope
+  that the top level of the earlier ones left. They can shadow its names too.
 
 ## Tuples
 

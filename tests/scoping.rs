@@ -27,7 +27,6 @@ fn fault(source: &str) -> String {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_closure_keeps_the_binding_that_a_later_let_shadows() {
     assert_eq!(
         run("let x = 1; let old = || x; let x = 2; old() * 10 + x"),
@@ -36,7 +35,6 @@ fn a_closure_keeps_the_binding_that_a_later_let_shadows() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_closure_does_not_see_an_inner_let_that_comes_after_it() {
     assert_eq!(
         run("let x = 1; { let get = || x; let x = 2; get() * 10 + x }"),
@@ -50,7 +48,6 @@ fn an_initializer_reads_the_binding_it_shadows() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn an_assignment_writes_the_binding_its_closure_was_made_under() {
     assert_eq!(
         run("let mut x = 1;
@@ -63,7 +60,6 @@ fn an_assignment_writes_the_binding_its_closure_was_made_under() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_later_run_of_functions_does_not_change_an_earlier_one() {
     assert_eq!(
         run("fn one() -> i64 { 1 }
@@ -89,7 +85,6 @@ fn functions_of_one_run_see_each_other_across_a_declaration() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_name_declared_later_is_unknown() {
     assert!(fault("fn get() -> i64 { x } let x = 1; get()").contains("`x`"));
     assert!(fault("let again = |n| again(n); again(1)").contains("`again`"));
@@ -98,7 +93,6 @@ fn a_name_declared_later_is_unknown() {
 /// Each resumption runs the rest of the block again, so it must not write the
 /// variables of the one before.
 #[test]
-#[ignore = "the next commit"]
 fn resuming_twice_gives_each_run_its_own_variables() {
     assert_eq!(
         run("let reads = [];
@@ -133,7 +127,6 @@ fn resuming_twice_shares_a_variable_declared_before_the_perform() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_later_program_shadows_the_names_of_an_earlier_one() {
     assert_eq!(
         run_session(&[
@@ -177,7 +170,6 @@ fn an_idle_snapshot_keeps_the_top_level_scope() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_snapshot_between_two_lets_resumes_in_the_right_scope() {
     let mut rt = Runtime::new();
     rt.grant("Ask").unwrap();
@@ -199,6 +191,28 @@ fn a_snapshot_between_two_lets_resumes_in_the_right_scope() {
         "{outcome:?}"
     );
     assert_eq!(restored.eval("sum + old() + x").unwrap(), JSValue::Int(15));
+}
+
+/// Lookups stop walking after some frames of the top level and use an index.
+#[test]
+fn a_deep_top_level_finds_the_binding_each_closure_saw() {
+    const DEPTH: i64 = 50;
+    let lets: String = (0..DEPTH)
+        .map(|n| format!("let x = {n}; let mut m{n} = x; let get{n} = || {{ m{n} = m{n} + 1; x * 100 + m{n} }};\n"))
+        .collect();
+    let mut rt = Runtime::new();
+    rt.eval(&lets).unwrap();
+    let mut restored = Runtime::from_snapshot(&write_runtime(&rt, &rt.ready_queue)).unwrap();
+    for rt in [&mut rt, &mut restored] {
+        for n in 0..DEPTH {
+            assert_eq!(
+                rt.eval(&format!("get{n}() * 10000 + m{n} * 100 + x"))
+                    .unwrap(),
+                JSValue::Int((n * 100 + n + 1) * 10000 + (n + 1) * 100 + DEPTH - 1)
+            );
+        }
+        assert!(rt.eval("get0() + missing").is_err());
+    }
 }
 
 /// The estimate between collections may only be too high. Otherwise a program

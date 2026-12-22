@@ -697,10 +697,6 @@ fn write_control(w: &mut ByteWriter, c: &Control) {
             w.u8(0);
             w.u32(e.0);
         }
-        Control::Stmt(s) => {
-            w.u8(1);
-            w.u32(s.0);
-        }
         Control::Value(v) => {
             w.u8(2);
             write_value(w, *v);
@@ -724,7 +720,6 @@ fn write_control(w: &mut ByteWriter, c: &Control) {
 fn read_control(r: &mut ByteReader) -> Result<Control> {
     Ok(match r.u8()? {
         0 => Control::Expr(ExprId(r.u32()?)),
-        1 => Control::Stmt(StmtId(r.u32()?)),
         2 => Control::Value(read_value(r)?),
         3 => Control::Returning(read_value(r)?),
         4 => Control::Halted(read_value(r)?),
@@ -1332,9 +1327,17 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
         }
-        Kont::LetK { name, env, k } => {
+        Kont::LetK {
+            name,
+            block,
+            stmts_idx,
+            env,
+            k,
+        } => {
             w.u8(31);
             w.u32(name.0);
+            write_block(w, block);
+            w.u32(*stmts_idx);
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
         }
@@ -1626,6 +1629,8 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
         },
         31 => Kont::LetK {
             name: StrId(r.u32()?),
+            block: read_block(r)?,
+            stmts_idx: r.u32()?,
             env: EnvId::new(r.u32()?),
             k: ContId::new(r.u32()?),
         },
@@ -2311,7 +2316,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 14;
+pub const VERSION: u8 = 15;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();
@@ -2367,6 +2372,7 @@ pub fn write_runtime(rt: &Runtime, ready_override: &VecDeque<FiberId>) -> Vec<u8
 
     write_arena(&mut w, &rt.interpreter.objects, write_object);
     write_arena(&mut w, rt.interpreter.envs.arena(), write_env);
+    w.u32(rt.interpreter.envs.top_level().index() as u32);
     write_arena(&mut w, rt.interpreter.conts.arena(), write_kont);
     write_arena(&mut w, rt.interpreter.handlers.arena(), write_handler);
 
@@ -2461,21 +2467,22 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
 
     let objects = read_arena(&mut r, |r| read_object(r, &types))?;
     let env_arena = read_arena(&mut r, read_env)?;
+    let top_level = EnvId::new(r.u32()?);
     let cont_arena = read_arena(&mut r, read_kont)?;
     // `from_arena` only debug_asserts non-emptiness; a format-valid but
-    // crafted/corrupt snapshot with an empty env or cont section would
-    // otherwise panic debug builds instead of failing gracefully.
-    if env_arena.slots().is_empty() {
+    // crafted/corrupt snapshot with a dangling top-level scope or an empty
+    // cont section would otherwise panic debug builds instead of failing
+    // gracefully.
+    let Some(envs) = EnvArena::from_arena(env_arena, top_level) else {
         return Err(JSError::Message(
-            "snapshot: env arena missing global env at slot 0".to_string(),
+            "snapshot: the top-level scope is not a chain of envs".to_string(),
         ));
-    }
+    };
     if cont_arena.slots().is_empty() {
         return Err(JSError::Message(
             "snapshot: cont arena missing halt cont at slot 0".to_string(),
         ));
     }
-    let envs = EnvArena::from_arena(env_arena);
     let conts = ContArena::from_arena(cont_arena);
     let handlers = HandlerArena::from_arena(read_arena(&mut r, read_handler)?);
 
@@ -2933,7 +2940,6 @@ mod tests {
     fn control_round_trip() {
         let mut w = ByteWriter::new();
         write_control(&mut w, &Control::Expr(ExprId(1)));
-        write_control(&mut w, &Control::Stmt(StmtId(2)));
         write_control(&mut w, &Control::Value(JSValue::Int(3)));
         write_control(&mut w, &Control::Returning(JSValue::Int(4)));
         write_control(&mut w, &Control::Halted(JSValue::Int(5)));
@@ -2948,7 +2954,6 @@ mod tests {
         let mut r = ByteReader::new(&bytes);
 
         assert!(matches!(read_control(&mut r).unwrap(), Control::Expr(e) if e == ExprId(1)));
-        assert!(matches!(read_control(&mut r).unwrap(), Control::Stmt(s) if s == StmtId(2)));
         assert!(matches!(read_control(&mut r).unwrap(), Control::Value(v) if v == JSValue::Int(3)));
         assert!(
             matches!(read_control(&mut r).unwrap(), Control::Returning(v) if v == JSValue::Int(4))
@@ -3268,7 +3273,13 @@ mod tests {
                 env,
                 k,
             },
-            Kont::LetK { name, env, k },
+            Kont::LetK {
+                name,
+                block,
+                stmts_idx: 2,
+                env,
+                k,
+            },
             Kont::BlockK {
                 block,
                 stmts_idx: 2,
@@ -3866,6 +3877,29 @@ mod tests {
         let ready = rt.ready_queue.clone();
         let bytes = write_runtime(&rt, &ready);
         let _ = read_runtime(&bytes);
+    }
+
+    #[test]
+    fn crafted_dangling_top_level_scope_is_rejected() {
+        let rt = Runtime::new();
+        let mut before = ByteWriter::new();
+        for &b in MAGIC {
+            before.u8(b);
+        }
+        before.u8(VERSION);
+        write_strings(&mut before, &rt.interpreter.strings);
+        write_types(&mut before, &rt.interpreter.types);
+        write_ast(&mut before, &rt.ast);
+        write_arena(&mut before, &rt.interpreter.objects, write_object);
+        write_arena(&mut before, rt.interpreter.envs.arena(), write_env);
+        let at = before.finish().len();
+
+        let mut bytes = write_runtime(&rt, &rt.ready_queue);
+        bytes[at..at + 4].copy_from_slice(&9999u32.to_le_bytes());
+        let Err(err) = read_runtime(&bytes) else {
+            panic!("a dangling top-level scope must be rejected");
+        };
+        assert!(err.to_string().contains("top-level scope"), "{err}");
     }
 
     #[test]
