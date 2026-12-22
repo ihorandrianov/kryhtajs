@@ -252,7 +252,13 @@ impl TypeTable {
                 }
                 Declaration::Effect(_) => continue,
             };
-            match self.insert(strings, DeclaredType { name: name.id, shape }) {
+            match self.insert(
+                strings,
+                DeclaredType {
+                    name: name.id,
+                    shape,
+                },
+            ) {
                 Ok(id) => {
                     spans.insert(name.id, name.span);
                     types.push((id, declaration));
