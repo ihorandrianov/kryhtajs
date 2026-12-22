@@ -1277,6 +1277,18 @@ mod reports {
         );
     }
 
+    /// The effects of a body are compared with its row at the end of the body.
+    #[test]
+    fn a_missing_effect_is_reported_in_source_order_too() {
+        rejects(
+            "fn f() -> i64 { perform Print!(1); let x: i64 = \"a\"; x }",
+            &[
+                "E0401 ‹perform Print!(1)› `f` does not declare `Print`",
+                "E0308 ‹\"a\"› expected `i64`, found `str`",
+            ],
+        );
+    }
+
     #[test]
     fn one_mistake_is_reported_once() {
         rejects(
