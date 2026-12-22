@@ -17,4 +17,4 @@ while (i < 100) {
     i = i + 1;
 }
 
-inc(41) == 42 && boxed.answer == 1 && Math.floor(2.5) == 2
+inc(41) == 42 && boxed.answer == 1 && Math.floor(2.5) == 2.0

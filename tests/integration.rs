@@ -252,9 +252,9 @@ fn assert_syntax_errors(sources: &[&str]) {
 #[test]
 fn if_and_ternary_conditions_must_be_booleans() {
     assert_faults_with(&[
-        ("if (1) { 2 }", "condition must be a boolean, got number"),
+        ("if (1) { 2 }", "condition must be a boolean, got i64"),
         ("if (\"\") { 2 }", "condition must be a boolean, got string"),
-        ("1 ? 2 : 3", "condition must be a boolean, got number"),
+        ("1 ? 2 : 3", "condition must be a boolean, got i64"),
     ]);
 }
 
@@ -267,7 +267,7 @@ fn loop_conditions_must_be_booleans() {
         ),
         (
             "for (let i = 0; i; i = i + 1) {}",
-            "condition must be a boolean, got number",
+            "condition must be a boolean, got i64",
         ),
     ]);
 }
@@ -275,7 +275,7 @@ fn loop_conditions_must_be_booleans() {
 #[test]
 fn not_takes_a_boolean() {
     assert_faults_with(&[
-        ("!0", "`!` takes a boolean, got number"),
+        ("!0", "`!` takes a boolean, got i64"),
         ("!\"\"", "`!` takes a boolean, got string"),
     ]);
 }
@@ -283,8 +283,8 @@ fn not_takes_a_boolean() {
 #[test]
 fn logical_operators_take_booleans() {
     assert_faults_with(&[
-        ("true && 1", "`&&` takes booleans, got number"),
-        ("1 && true", "`&&` takes booleans, got number"),
+        ("true && 1", "`&&` takes booleans, got i64"),
+        ("1 && true", "`&&` takes booleans, got i64"),
         ("false || \"x\"", "`||` takes booleans, got string"),
         ("() || true", "`||` takes booleans, got unit"),
     ]);
@@ -293,18 +293,18 @@ fn logical_operators_take_booleans() {
 #[test]
 fn plus_faults_on_a_string_and_a_number() {
     assert_faults_with(&[
-        ("\"a\" + 1", "cannot add string and number"),
-        ("1 + \"a\"", "cannot add number and string"),
-        ("true + 1", "cannot add boolean and number"),
+        ("\"a\" + 1", "cannot add string and i64"),
+        ("1 + \"a\"", "cannot add i64 and string"),
+        ("true + 1", "cannot add boolean and i64"),
     ]);
 }
 
 #[test]
 fn arithmetic_takes_numbers() {
     assert_faults_with(&[
-        ("\"6\" - 1", "`-` takes numbers, got string and number"),
-        ("2 * \"3\"", "`*` takes numbers, got number and string"),
-        ("true / 1", "`/` takes numbers, got boolean and number"),
+        ("\"6\" - 1", "`-` takes two i64 or two f64, got string and i64"),
+        ("2 * \"3\"", "`*` takes two i64 or two f64, got i64 and string"),
+        ("true / 1", "`/` takes two i64 or two f64, got boolean and i64"),
         ("-\"1\"", "`-` takes a number, got string"),
     ]);
 }
@@ -312,10 +312,10 @@ fn arithmetic_takes_numbers() {
 #[test]
 fn equality_across_kinds_faults() {
     assert_faults_with(&[
-        ("1 == \"1\"", "cannot compare number with string"),
-        ("\"1\" != 1", "cannot compare string with number"),
+        ("1 == \"1\"", "cannot compare i64 with string"),
+        ("\"1\" != 1", "cannot compare string with i64"),
         ("() == \"\"", "cannot compare unit with string"),
-        ("0 == false", "cannot compare number with boolean"),
+        ("0 == false", "cannot compare i64 with boolean"),
     ]);
 }
 
@@ -335,15 +335,15 @@ fn relational_operators_order_strings_lexicographically() {
 #[test]
 fn relational_operators_fault_across_kinds() {
     assert_faults_with(&[
-        ("\"a\" < 1", "cannot compare string with number"),
-        ("1 >= \"1\"", "cannot compare number with string"),
+        ("\"a\" < 1", "cannot compare string with i64"),
+        ("1 >= \"1\"", "cannot compare i64 with string"),
         ("true > false", "cannot compare boolean with boolean"),
     ]);
 }
 
 #[test]
 fn plus_adds_numbers_and_joins_strings() {
-    assert_eq!(run_js("1 + 2.5").unwrap(), JSValue::Float(3.5));
+    assert_eq!(run_js("1.0 + 2.5").unwrap(), JSValue::Float(3.5));
     assert_eq!(
         run_js("\"a\" + \"b\" == \"ab\"").unwrap(),
         JSValue::Bool(true)
@@ -351,9 +351,11 @@ fn plus_adds_numbers_and_joins_strings() {
 }
 
 #[test]
-fn integers_and_floats_compare_as_numbers() {
-    assert_eq!(run_js("1 == 1.0").unwrap(), JSValue::Bool(true));
-    assert_eq!(run_js("2 != 2.5").unwrap(), JSValue::Bool(true));
+fn i64_and_f64_do_not_compare() {
+    assert_faults_with(&[
+        ("1 == 1.0", "cannot compare i64 with f64"),
+        ("2 != 2.5", "cannot compare i64 with f64"),
+    ]);
 }
 
 #[test]
@@ -389,22 +391,28 @@ fn increment_and_decrement_need_a_variable() {
 }
 
 #[test]
-fn increment_faults_unless_the_variable_holds_a_number() {
+fn increment_faults_unless_the_variable_holds_an_i64() {
     assert_faults_with(&[
-        ("let s = \"a\"; s++", "`++` takes a number, got string"),
-        ("let b = true; --b", "`--` takes a number, got boolean"),
+        ("let s = \"a\"; s++", "`++` takes an i64, got string"),
+        ("let b = true; --b", "`--` takes an i64, got boolean"),
     ]);
 }
 
 #[test]
-fn math_functions_take_numbers() {
+fn math_functions_take_f64() {
     assert_faults_with(&[
         (
             "Math.floor(\"3\")",
-            "`Math.floor` takes numbers, got string",
+            "`Math.floor` takes f64 arguments, got string",
         ),
-        ("Math.max(1, \"2\")", "`Math.max` takes numbers, got string"),
-        ("Math.abs(true)", "`Math.abs` takes numbers, got boolean"),
+        (
+            "Math.max(1.0, \"2\")",
+            "`Math.max` takes f64 arguments, got string",
+        ),
+        (
+            "Math.abs(true)",
+            "`Math.abs` takes f64 arguments, got boolean",
+        ),
     ]);
 }
 
@@ -898,7 +906,7 @@ fn unit_equals_unit_and_faults_against_other_kinds() {
     assert_eq!(run_js("() == ()").unwrap(), JSValue::Bool(true));
     assert_eq!(run_js("() != ()").unwrap(), JSValue::Bool(false));
     assert_faults_with(&[
-        ("1 == ()", "cannot compare number with unit"),
+        ("1 == ()", "cannot compare i64 with unit"),
         ("() != false", "cannot compare unit with boolean"),
     ]);
 }
@@ -974,7 +982,7 @@ fn reading_a_missing_property_faults_naming_it() {
 #[test]
 fn reading_a_property_of_a_non_object_faults() {
     assert_faults_with(&[
-        ("let n = 5; n.x", "number has no property `x`"),
+        ("let n = 5; n.x", "i64 has no property `x`"),
         ("true.x", "boolean has no property `x`"),
         ("().x", "unit has no property `x`"),
         ("\"abc\".x", "string has no property `x`"),
@@ -1000,11 +1008,11 @@ fn array_reads_take_an_integer_index_in_range() {
         ),
         (
             "let a = [9, 8]; a[\"length\"]",
-            "array index must be an integer, got string",
+            "array index must be an i64, got string",
         ),
         (
             "let a = [9, 8]; a[0.5]",
-            "array index must be an integer, got 0.5",
+            "array index must be an i64, got f64",
         ),
     ]);
 }
@@ -1026,7 +1034,7 @@ fn array_writes_append_at_the_end_and_fault_past_it() {
         ),
         (
             "let a = [1, 2]; a[\"x\"] = 1",
-            "array index must be an integer, got string",
+            "array index must be an i64, got string",
         ),
     ]);
 }
@@ -1038,7 +1046,7 @@ fn object_index_takes_a_string_key() {
         JSValue::Int(2)
     );
     assert_faults_with(&[
-        ("let o = { a: 1 }; o[0]", "object key must be a string, got number"),
+        ("let o = { a: 1 }; o[0]", "object key must be a string, got i64"),
         (
             "let o = { a: 1 }; o[true] = 2",
             "object key must be a string, got boolean",
@@ -1050,7 +1058,7 @@ fn object_index_takes_a_string_key() {
 fn indexing_a_non_object_faults() {
     assert_faults_with(&[
         ("let s = \"abc\"; s[0]", "cannot index string"),
-        ("let n = 1; n[0]", "cannot index number"),
+        ("let n = 1; n[0]", "cannot index i64"),
     ]);
 }
 
@@ -1125,7 +1133,7 @@ fn writing_a_read_only_builtin_property_faults_and_keeps_its_value() {
     assert!(runtime.eval("Math.PI = 3").is_err());
     assert_eq!(
         runtime
-            .eval("Math.PI > 3.14 && Math.floor(2.5) == 2")
+            .eval("Math.PI > 3.14 && Math.floor(2.5) == 2.0")
             .unwrap(),
         JSValue::Bool(true)
     );
@@ -1175,7 +1183,7 @@ fn a_for_loop_evaluates_its_test_once_per_iteration() {
 #[test]
 fn a_match_with_no_matching_arm_faults_naming_the_value_kind() {
     assert_faults_with(&[
-        ("match (5) { 1 => \"one\" }", "no match arm matched number"),
+        ("match (5) { 1 => \"one\" }", "no match arm matched i64"),
         (
             "match (\"a\") { \"b\" => 1 }",
             "no match arm matched string",

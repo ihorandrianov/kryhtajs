@@ -4,7 +4,7 @@ use vuzol::runtime::Runtime;
 /// The churn loops use it to build a distinct string per iteration, since
 /// `+` no longer turns a number into a string.
 const DECIMAL: &str = "let digits = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\"];\n\
-    function decimal(n) { return n < 10 ? digits[n] : decimal(Math.floor(n / 10)) + digits[n % 10]; }\n";
+    function decimal(n) { return n < 10 ? digits[n] : decimal(n / 10) + digits[n % 10]; }\n";
 
 #[test]
 fn garbage_strings_are_swept_and_slots_reused() {

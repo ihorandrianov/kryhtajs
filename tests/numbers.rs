@@ -4,7 +4,14 @@ use vuzol::{HostValue, JSError, JSValue, PendingCall, Result, RunOutcome, Runtim
 
 /// 2^53 + 1, the first integer an `f64` cannot hold.
 const PAST_F64: i64 = 9_007_199_254_740_993;
-const WIDE: [i64; 3] = [PAST_F64, i64::MAX, i64::MIN];
+/// Values that lose their identity if any layer narrows an `i64`, passes it
+/// through an `f64`, or turns a whole `f64` into an `i64`.
+const FRAGILE: [HostValue; 4] = [
+    HostValue::Int(PAST_F64),
+    HostValue::Int(i64::MAX),
+    HostValue::Int(i64::MIN),
+    HostValue::Float(2.0),
+];
 
 fn run(source: &str) -> Result<JSValue> {
     Runtime::new().eval(source)
@@ -51,6 +58,10 @@ fn pending(outcome: RunOutcome) -> PendingCall {
     calls.remove(0)
 }
 
+fn done_as_host(runtime: &Runtime, outcome: RunOutcome) -> HostValue {
+    vuzol::host::to_host_value(&runtime.interpreter, done(outcome)).unwrap()
+}
+
 fn done(outcome: RunOutcome) -> JSValue {
     let RunOutcome::Done(value) = outcome else {
         panic!("expected the run to finish, got {outcome:?}");
@@ -74,46 +85,46 @@ fn temp_file(name: &str) -> String {
 const ECHO: &str = "let n = perform Ask!(); perform Ask!(n); n";
 
 #[test]
-fn wide_integers_cross_the_host_boundary_unchanged() {
-    for n in WIDE {
+fn numbers_cross_the_host_boundary_unchanged() {
+    for n in FRAGILE {
         let mut runtime = granted("Ask");
         let first = runtime.eval_hosted(ECHO).unwrap();
-        let second = answer(&mut runtime, first, HostValue::Int(n));
-        assert_eq!(pending(second.clone()).args, vec![HostValue::Int(n)]);
+        let second = answer(&mut runtime, first, n.clone());
+        assert_eq!(pending(second.clone()).args, vec![n.clone()]);
         let last = answer(&mut runtime, second, HostValue::Unit);
-        assert_eq!(done(last), JSValue::Int(n));
+        assert_eq!(done_as_host(&runtime, last), n);
     }
 }
 
 #[test]
-fn wide_integers_survive_a_snapshot() {
-    for n in WIDE {
+fn numbers_survive_a_snapshot() {
+    for n in FRAGILE {
         let mut runtime = granted("Ask");
         let first = runtime.eval_hosted(ECHO).unwrap();
-        answer(&mut runtime, first, HostValue::Int(n));
+        answer(&mut runtime, first, n.clone());
 
         let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
         let mut restored = Runtime::from_snapshot(&bytes).unwrap();
         let second = restored.run_resumed().unwrap();
-        assert_eq!(pending(second.clone()).args, vec![HostValue::Int(n)]);
+        assert_eq!(pending(second.clone()).args, vec![n.clone()]);
         let last = answer(&mut restored, second, HostValue::Unit);
-        assert_eq!(done(last), JSValue::Int(n));
+        assert_eq!(done_as_host(&restored, last), n);
     }
 }
 
 #[test]
-fn wide_integers_survive_record_and_replay() {
+fn numbers_survive_record_and_replay() {
     let log = temp_file("wide.vlog");
-    for n in WIDE {
+    for n in FRAGILE {
         let mut runtime = granted("Ask");
         runtime.record_to(&log).unwrap();
         let first = runtime.eval_hosted(ECHO).unwrap();
-        let second = answer(&mut runtime, first, HostValue::Int(n));
+        let second = answer(&mut runtime, first, n.clone());
         let last = answer(&mut runtime, second, HostValue::Unit);
-        assert_eq!(done(last), JSValue::Int(n));
+        assert_eq!(done_as_host(&runtime, last), n);
 
-        let (_, replayed) = Runtime::resume_from_log(&log).unwrap();
-        assert_eq!(done(replayed), JSValue::Int(n));
+        let (replayed, outcome) = Runtime::resume_from_log(&log).unwrap();
+        assert_eq!(done_as_host(&replayed, outcome), n);
     }
     std::fs::remove_file(&log).ok();
 }
@@ -315,4 +326,226 @@ fn a_cast_waiting_on_its_operand_survives_a_snapshot() {
     let call = restored.run_resumed().unwrap();
     let last = answer(&mut restored, call, HostValue::Float(2.75));
     assert_eq!(done(last), JSValue::Float(2.0));
+}
+
+#[test]
+fn i64_arithmetic_is_exact() {
+    assert_eq!(eval("9007199254740992 + 1"), JSValue::Int(PAST_F64));
+    assert_eq!(eval("9007199254740994 - 1"), JSValue::Int(PAST_F64));
+    assert_eq!(eval("3002399751580331 * 3"), JSValue::Int(PAST_F64));
+    assert_eq!(
+        eval("9007199254740993 % 9007199254740992"),
+        JSValue::Int(1)
+    );
+    assert_eq!(eval("-(9007199254740993)"), JSValue::Int(-PAST_F64));
+    assert_eq!(
+        eval("9007199254740993 > 9007199254740992"),
+        JSValue::Bool(true)
+    );
+    assert_eq!(
+        eval("9007199254740993 == 9007199254740992"),
+        JSValue::Bool(false)
+    );
+}
+
+#[test]
+fn i64_division_truncates_toward_zero() {
+    for (source, expected) in [
+        ("7 / 2", 3),
+        ("-7 / 2", -3),
+        ("7 / -2", -3),
+        ("7 % 2", 1),
+        ("-7 % 2", -1),
+        ("7 % -2", 1),
+    ] {
+        assert_eq!(eval(source), JSValue::Int(expected), "{source}");
+    }
+}
+
+#[test]
+fn i64_overflow_faults() {
+    assert_faults(&[
+        (
+            "9223372036854775807 + 1",
+            "i64 overflow in 9223372036854775807 + 1",
+        ),
+        (
+            "-9223372036854775808 - 1",
+            "i64 overflow in -9223372036854775808 - 1",
+        ),
+        ("4611686018427387904 * 2", "i64 overflow"),
+        ("-9223372036854775808 / -1", "i64 overflow"),
+        ("-9223372036854775808 % -1", "i64 overflow"),
+        (
+            "-(-9223372036854775808)",
+            "i64 overflow in -(-9223372036854775808)",
+        ),
+        ("let n = 9223372036854775807; n++", "i64 overflow"),
+        ("let n = -9223372036854775808; --n", "i64 overflow"),
+    ]);
+}
+
+#[test]
+fn i64_division_by_zero_faults() {
+    assert_faults(&[
+        ("1 / 0", "division by zero in 1 / 0"),
+        ("1 % 0", "division by zero in 1 % 0"),
+        ("-9223372036854775808 / 0", "division by zero"),
+    ]);
+}
+
+#[test]
+fn f64_arithmetic_stays_f64() {
+    for (source, expected) in [
+        ("1.0 + 1.0", 2.0),
+        ("3.0 - 3.0", 0.0),
+        ("0.5 * 4.0", 2.0),
+        ("4.0 / 2.0", 2.0),
+        ("6.0 % 4.0", 2.0),
+        ("2.0 ** 10.0", 1024.0),
+        ("-(2.0)", -2.0),
+    ] {
+        assert_eq!(eval(source), JSValue::Float(expected), "{source}");
+    }
+}
+
+#[test]
+fn f64_arithmetic_follows_ieee_754() {
+    assert_eq!(eval("1.0 / 0.0"), JSValue::Float(f64::INFINITY));
+    assert_eq!(eval("1.0 / -0.0"), JSValue::Float(f64::NEG_INFINITY));
+    for source in ["0.0 / 0.0", "1.0 % 0.0"] {
+        let JSValue::Float(value) = eval(source) else {
+            panic!("{source}: expected an f64");
+        };
+        assert!(value.is_nan(), "{source}: {value}");
+    }
+    for (source, expected) in [
+        ("let nan = 0.0 / 0.0; nan == nan", false),
+        ("let nan = 0.0 / 0.0; nan != nan", true),
+        ("let nan = 0.0 / 0.0; nan < 1.0 || nan >= 1.0", false),
+        ("0.0 == -0.0", true),
+    ] {
+        assert_eq!(eval(source), JSValue::Bool(expected), "{source}");
+    }
+}
+
+#[test]
+fn i64_and_f64_operands_do_not_mix() {
+    let both_orders = [
+        ("1", "2.0", "i64", "f64"),
+        ("1.0", "2", "f64", "i64"),
+    ];
+    for (left, right, left_kind, right_kind) in both_orders {
+        assert_faults(&[(
+            &format!("{left} + {right}"),
+            &format!("cannot add {left_kind} and {right_kind}"),
+        )]);
+        for op in ["-", "*", "/", "%"] {
+            assert_faults(&[(
+                &format!("{left} {op} {right}"),
+                &format!("`{op}` takes two i64 or two f64, got {left_kind} and {right_kind}"),
+            )]);
+        }
+        for op in ["==", "!=", "<", "<=", ">", ">="] {
+            assert_faults(&[(
+                &format!("{left} {op} {right}"),
+                &format!("cannot compare {left_kind} with {right_kind}"),
+            )]);
+        }
+    }
+}
+
+#[test]
+fn power_takes_f64_only() {
+    assert_faults(&[
+        ("2 ** 3", "`**` takes two f64, got i64 and i64"),
+        ("2.0 ** 3", "`**` takes two f64, got f64 and i64"),
+        ("2 ** 3.0", "`**` takes two f64, got i64 and f64"),
+    ]);
+}
+
+#[test]
+fn increment_and_decrement_take_i64_only() {
+    assert_eq!(
+        eval("let n = 9007199254740992; n++; n"),
+        JSValue::Int(PAST_F64)
+    );
+    assert_faults(&[
+        ("let x = 1.0; x++", "`++` takes an i64, got f64"),
+        ("let x = 1.0; --x", "`--` takes an i64, got f64"),
+    ]);
+}
+
+#[test]
+fn math_functions_take_and_return_f64() {
+    for (source, expected) in [
+        ("Math.floor(2.5)", 2.0),
+        ("Math.ceil(1.5)", 2.0),
+        ("Math.round(2.5)", 3.0),
+        ("Math.trunc(-2.5)", -2.0),
+        ("Math.abs(-2.0)", 2.0),
+        ("Math.sqrt(9.0)", 3.0),
+        ("Math.pow(2.0, 3.0)", 8.0),
+        ("Math.min(1.0, 2.0)", 1.0),
+        ("Math.max(1.0, 2.0)", 2.0),
+        ("Math.sign(-2.5)", -1.0),
+        ("Math.sign(0.0)", 0.0),
+        ("Math.exp(0.0)", 1.0),
+    ] {
+        assert_eq!(eval(source), JSValue::Float(expected), "{source}");
+    }
+    assert_faults(&[
+        ("Math.floor(5)", "`Math.floor` takes f64 arguments, got i64"),
+        ("Math.max(1.0, 2)", "`Math.max` takes f64 arguments, got i64"),
+    ]);
+}
+
+#[test]
+fn a_number_pattern_matches_only_its_own_kind() {
+    for (source, expected) in [
+        ("match (1) { 1.0 => 10, 1 => 20 }", 20),
+        ("match (1.0) { 1 => 10, 1.0 => 20 }", 20),
+        ("match (1.0) { 1 => 10, _ => 30 }", 30),
+        (
+            "match (9007199254740993) { 9007199254740992 => 10, _ => 30 }",
+            30,
+        ),
+    ] {
+        assert_eq!(eval(source), JSValue::Int(expected), "{source}");
+    }
+}
+
+#[test]
+fn an_array_index_is_an_i64_in_range() {
+    assert_faults(&[
+        ("[7][0.0]", "array index must be an i64, got f64"),
+        (
+            "let a = [7]; a[1.0] = 8",
+            "array index must be an i64, got f64",
+        ),
+        ("[7][4294967296]", "index 4294967296 is out of range"),
+        (
+            "[7][-9223372036854775808]",
+            "index -9223372036854775808 is out of range",
+        ),
+        (
+            "let a = [7]; a[9223372036854775807] = 8",
+            "index 9223372036854775807 is out of range",
+        ),
+    ]);
+}
+
+#[test]
+fn fuel_and_fiber_ids_are_i64() {
+    assert_faults(&[
+        (
+            "perform Fork!(() => 1, { fuel: 5000.0 })",
+            "fuel must be a non-negative i64",
+        ),
+        (
+            "perform Fork!(() => 1, { fuel: -1 })",
+            "fuel must be a non-negative i64",
+        ),
+        ("perform Join!(1.0)", "expected fiber id"),
+    ]);
 }
