@@ -378,14 +378,15 @@ must have exactly the same length as the value. Arms are tried from left to
 right. Failure to match any arm faults the current fiber and names the
 value's kind, as in `no match arm matched i64`.
 
-An arm cannot carry a guard. `n if n > 0 => ...` is a syntax error. Test the
-condition inside the arm body instead:
+A guard is a condition after the pattern. It sees the names that the pattern
+binds. When it is false, matching goes on with the next arm:
 
 ```vuzol
 let reading = -4;
 let label = match (reading) {
     0 => "zero",
-    n => n > 0 ? "positive" : "negative"
+    n if n > 0 => "positive",
+    _ => "negative"
 };
 
 label == "negative"
@@ -620,7 +621,6 @@ The following table is a product boundary, not merely a missing-feature list:
 | Primitive expressions and familiar control flow | Supported subset |
 | Objects, arrays, closures, recursion | Supported subset |
 | Pattern matching, algebraic effects, handlers | Vuzol extensions |
-| Match guards | Not supported; a guarded arm is a syntax error |
 | Fibers, snapshots, host capabilities | Vuzol runtime extensions |
 | Exceptions | Intentionally replaced by values, effects, and fiber faults |
 | Modules and imports | Not supported |

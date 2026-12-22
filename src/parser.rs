@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use crate::ast::{AstArena, BinaryOp, Expr, ExprId, Pattern, PatternId, Stmt, StmtId, UnaryOp};
+use crate::ast::{
+    AstArena, BinaryOp, Expr, ExprId, MatchArm, Pattern, PatternId, Stmt, StmtId, UnaryOp,
+};
 use crate::error::{JSError, Result};
 use crate::lexer::{INT_OUT_OF_RANGE, Lexer, Token};
 use crate::span::{LineCol, Span};
@@ -897,8 +899,8 @@ impl<'a> Parser<'a> {
 
         let arms_count = self.list_len(arms.len(), "a match holds at most 65535 arms")?;
         let arms_start = self.arena.start_arm_list();
-        for (pattern, body) in arms {
-            self.arena.push_arm(pattern, body);
+        for arm in arms {
+            self.arena.push_arm(arm);
         }
 
         Ok(self.arena.alloc_expr(Expr::Match {
@@ -908,18 +910,24 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse: pattern => expr
-    fn parse_match_arm(&mut self) -> Result<(PatternId, ExprId)> {
+    /// Parse: pattern => expr, or pattern if guard => expr
+    fn parse_match_arm(&mut self) -> Result<MatchArm> {
         let pattern = self.parse_pattern()?;
-
-        if self.check(&Token::If) {
-            return Err(self.error("match guards are not supported; test the condition inside the arm body"));
-        }
-
+        let guard = if self.check(&Token::If) {
+            self.advance()?;
+            // `parse_expression` would read `x => body` as a lambda.
+            Some(self.parse_ternary()?)
+        } else {
+            None
+        };
         self.consume(Token::Arrow)?;
         let body = self.parse_expression()?;
 
-        Ok((pattern, body))
+        Ok(MatchArm {
+            pattern,
+            guard,
+            body,
+        })
     }
 
     /// Parse a pattern: _, literal, identifier, [patterns], {fields}

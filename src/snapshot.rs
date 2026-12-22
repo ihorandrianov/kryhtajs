@@ -1076,15 +1076,31 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
         }
         Kont::MatchK {
             arms_start,
-            arms_idx,
             arms_count,
             env,
             k,
         } => {
             w.u8(37);
             w.u32(*arms_start);
+            w.u16(*arms_count);
+            w.u32(env.index() as u32);
+            w.u32(k.index() as u32);
+        }
+        Kont::GuardK {
+            scrutinee,
+            arms_start,
+            arms_idx,
+            arms_count,
+            match_env,
+            env,
+            k,
+        } => {
+            w.u8(41);
+            write_value(w, *scrutinee);
+            w.u32(*arms_start);
             w.u16(*arms_idx);
             w.u16(*arms_count);
+            w.u32(match_env.index() as u32);
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
         }
@@ -1335,8 +1351,16 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
         },
         37 => Kont::MatchK {
             arms_start: r.u32()?,
+            arms_count: r.u16()?,
+            env: EnvId::new(r.u32()?),
+            k: ContId::new(r.u32()?),
+        },
+        41 => Kont::GuardK {
+            scrutinee: read_value(r)?,
+            arms_start: r.u32()?,
             arms_idx: r.u16()?,
             arms_count: r.u16()?,
+            match_env: EnvId::new(r.u32()?),
             env: EnvId::new(r.u32()?),
             k: ContId::new(r.u32()?),
         },
@@ -1902,6 +1926,7 @@ fn write_ast(w: &mut ByteWriter, ast: &AstArena) {
     w.u32(ast.arms.len() as u32);
     for a in &ast.arms {
         w.u32(a.pattern.0);
+        write_opt_u32(w, a.guard.map(|guard| guard.0));
         w.u32(a.body.0);
     }
     w.u32(ast.effect_clauses.len() as u32);
@@ -1980,8 +2005,13 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
     ast.arms = Vec::with_capacity(n.min(1 << 16));
     for _ in 0..n {
         let pattern = PatternId(r.u32()?);
+        let guard = read_opt_u32(r)?.map(ExprId);
         let body = ExprId(r.u32()?);
-        ast.arms.push(MatchArm { pattern, body });
+        ast.arms.push(MatchArm {
+            pattern,
+            guard,
+            body,
+        });
     }
 
     let n = r.u32()? as usize;
@@ -2974,8 +3004,16 @@ mod tests {
             },
             Kont::MatchK {
                 arms_start: 1,
+                arms_count: 2,
+                env,
+                k,
+            },
+            Kont::GuardK {
+                scrutinee: JSValue::Int(1),
+                arms_start: 1,
                 arms_idx: 0,
                 arms_count: 2,
+                match_env: env,
                 env,
                 k,
             },
@@ -2999,7 +3037,7 @@ mod tests {
             Kont::HandleWithK { body: e3, env, k },
         ];
 
-        assert_eq!(variants.len(), 38, "expected all 38 Kont variants covered");
+        assert_eq!(variants.len(), 39, "expected all 39 Kont variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();

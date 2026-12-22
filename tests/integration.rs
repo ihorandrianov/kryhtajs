@@ -1075,23 +1075,6 @@ fn indexing_a_non_object_faults() {
 }
 
 #[test]
-fn a_guarded_match_arm_is_a_syntax_error() {
-    for source in [
-        "match (1) { x if x > 0 => \"positive\", _ => \"other\" }",
-        "match (-1) { x if x > 0 => \"positive\", _ => \"other\" }",
-    ] {
-        match run_js(source) {
-            Err(JSError::SyntaxError(error)) => assert!(
-                error.message.contains("match guards are not supported"),
-                "{source}: {}",
-                error.message
-            ),
-            other => panic!("{source}: expected a syntax error, got {other:?}"),
-        }
-    }
-}
-
-#[test]
 fn arrays_have_no_named_properties() {
     assert_faults_with(&[
         (

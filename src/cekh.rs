@@ -488,7 +488,6 @@ impl CEKH {
                 self.control = Control::Expr(scrutinee);
                 self.cont = self.conts.alloc(Kont::MatchK {
                     arms_start,
-                    arms_idx: 0,
                     arms_count,
                     env: self.env,
                     k: self.cont,
@@ -1266,12 +1265,31 @@ impl CEKH {
 
             Kont::MatchK {
                 arms_start,
-                arms_idx,
                 arms_count,
                 env,
                 k,
             } => {
-                self.try_match_arms(val, arms_start, arms_idx, arms_count, env, k, ast)?;
+                self.try_match_arms(val, arms_start, 0, arms_count, env, k, ast)?;
+            }
+
+            Kont::GuardK {
+                scrutinee,
+                arms_start,
+                arms_idx,
+                arms_count,
+                match_env,
+                env,
+                k,
+            } => {
+                if condition(val)? {
+                    let arms = ast.get_arm_list(arms_start, arms_count);
+                    self.env = match_env;
+                    self.control = Control::Expr(arms[arms_idx as usize].body);
+                    self.cont = k;
+                } else {
+                    let next = arms_idx + 1;
+                    self.try_match_arms(scrutinee, arms_start, next, arms_count, env, k, ast)?;
+                }
             }
 
             Kont::HandlerK {
@@ -1892,16 +1910,31 @@ impl CEKH {
     ) -> Result<()> {
         let arms = ast.get_arm_list(arms_start, arms_count);
 
-        for idx in (arms_idx as usize)..arms.len() {
-            let arm = &arms[idx];
-
-            if let Some(bindings) = self.match_pattern(arm.pattern, val, ast)? {
-                let match_env = self.envs.extend_with(env, bindings);
-                self.env = match_env;
-                self.control = Control::Expr(arm.body);
-                self.cont = k;
-                return Ok(());
+        for (arm, arms_idx) in arms.iter().zip(0..).skip(arms_idx as usize) {
+            let Some(bindings) = self.match_pattern(arm.pattern, val, ast)? else {
+                continue;
+            };
+            let match_env = self.envs.extend_with(env, bindings);
+            self.env = match_env;
+            match arm.guard {
+                None => {
+                    self.control = Control::Expr(arm.body);
+                    self.cont = k;
+                }
+                Some(guard) => {
+                    self.control = Control::Expr(guard);
+                    self.cont = self.conts.alloc(Kont::GuardK {
+                        scrutinee: val,
+                        arms_start,
+                        arms_idx,
+                        arms_count,
+                        match_env,
+                        env,
+                        k,
+                    });
+                }
             }
+            return Ok(());
         }
 
         Err(JSError::Message(format!(
@@ -2399,14 +2432,29 @@ impl CEKH {
             },
             Kont::MatchK {
                 arms_start,
-                arms_idx,
                 arms_count,
                 env,
                 ..
             } => Kont::MatchK {
                 arms_start,
+                arms_count,
+                env,
+                k: new_k,
+            },
+            Kont::GuardK {
+                scrutinee,
+                arms_start,
                 arms_idx,
                 arms_count,
+                match_env,
+                env,
+                ..
+            } => Kont::GuardK {
+                scrutinee,
+                arms_start,
+                arms_idx,
+                arms_count,
+                match_env,
                 env,
                 k: new_k,
             },

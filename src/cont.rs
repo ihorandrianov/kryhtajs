@@ -286,11 +286,22 @@ pub enum Kont {
         k: ContId,
     },
 
-    //Pattern Matching    /// Match expression - trying arms in order
+    //Pattern Matching    /// Match expression - evaluating the scrutinee
     MatchK {
+        arms_start: u32,
+        arms_count: u16,
+        env: EnvId,
+        k: ContId,
+    },
+
+    /// Match expression - evaluating the guard of arm `arms_idx`, whose
+    /// pattern matched
+    GuardK {
+        scrutinee: JSValue,
         arms_start: u32,
         arms_idx: u16,
         arms_count: u16,
+        match_env: EnvId,
         env: EnvId,
         k: ContId,
     },
@@ -362,6 +373,7 @@ impl Kont {
             | Kont::ExprStmtK { k, .. }
             | Kont::BlockK { k, .. }
             | Kont::MatchK { k, .. }
+            | Kont::GuardK { k, .. }
             | Kont::HandlerK { k, .. }
             | Kont::PerformArgsK { k, .. }
             | Kont::HandleWithK { k, .. } => Some(*k),

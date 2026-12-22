@@ -373,6 +373,19 @@ impl GC {
                 self.work_list.push(WorkItem::Cont(k));
             }
 
+            Kont::GuardK {
+                scrutinee,
+                match_env,
+                env,
+                k,
+                ..
+            } => {
+                self.work_list.push(WorkItem::Value(scrutinee));
+                self.work_list.push(WorkItem::Env(match_env));
+                self.work_list.push(WorkItem::Env(env));
+                self.work_list.push(WorkItem::Cont(k));
+            }
+
             Kont::HandlerK { env, k, .. } => {
                 self.work_list.push(WorkItem::Env(env));
                 self.work_list.push(WorkItem::Cont(k));
