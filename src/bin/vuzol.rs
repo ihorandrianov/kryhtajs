@@ -2,6 +2,7 @@
 //!
 //! Uses Runtime with CEKH machine for direct AST interpretation.
 
+use vuzol::object::ObjectKind;
 use vuzol::{JSError, JSValue, Result, RunOutcome, Runtime};
 
 use std::io::{self, BufRead, Write};
@@ -90,7 +91,7 @@ fn main() -> Result<()> {
         Some("--record") => match (args.get(1), args.get(2)) {
             (Some(log), Some(script)) => record(log, script, fuel, memory),
             _ => {
-                eprintln!("Error: Usage: vuzol --record <file.vlog> <script.js>");
+                eprintln!("Error: Usage: vuzol --record <file.vlog> <script.vzl>");
                 std::process::exit(1);
             }
         },
@@ -297,23 +298,8 @@ fn run(source: &str, fuel: Option<u64>, memory: Option<u64>) -> Result<()> {
 
 fn print_value(val: &JSValue, runtime: &Runtime) {
     match val {
-        JSValue::Unit => println!("()"),
-        JSValue::Bool(b) => println!("{}", b),
-        JSValue::Int(n) => println!("{}", n),
-        JSValue::Float(f) => {
-            if f.is_nan() {
-                println!("NaN");
-            } else if f.is_infinite() {
-                if *f > 0.0 {
-                    println!("Infinity");
-                } else {
-                    println!("-Infinity");
-                }
-            } else if f.fract() == 0.0 {
-                println!("{}", *f as i64);
-            } else {
-                println!("{}", f);
-            }
+        JSValue::Unit | JSValue::Bool(_) | JSValue::Int(_) | JSValue::Float(_) => {
+            println!("{}", runtime.interpreter.to_string(*val));
         }
         JSValue::String(str_id) => {
             if let Some(s) = runtime.interpreter.strings.get(*str_id) {
@@ -339,7 +325,20 @@ fn print_value(val: &JSValue, runtime: &Runtime) {
                 println!("[object Array]");
             }
         }
-        JSValue::Function(_) | JSValue::Continuation(..) => println!("[Function]"),
+        JSValue::Tuple(id) => {
+            let elements = match runtime.interpreter.objects.get(id.into_arena_id()) {
+                Some(obj) => match &obj.kind {
+                    ObjectKind::Tuple(elements) => &elements[..],
+                    _ => &[],
+                },
+                None => &[],
+            };
+            let parts: Vec<String> = elements.iter().map(|v| format_value(v, runtime)).collect();
+            // A tuple of one is written `(x,)`.
+            let comma = if parts.len() == 1 { "," } else { "" };
+            println!("({}{comma})", parts.join(", "));
+        }
+        JSValue::Function(_) | JSValue::Native(_) | JSValue::Continuation(..) => println!("[Function]"),
         JSValue::Handler(_) => println!("[Handler]"),
     }
 }
@@ -369,21 +368,8 @@ mod cli_tests {
 
 fn format_value(val: &JSValue, runtime: &Runtime) -> String {
     match val {
-        JSValue::Unit => "()".to_string(),
-        JSValue::Bool(b) => b.to_string(),
-        JSValue::Int(n) => n.to_string(),
-        JSValue::Float(f) => {
-            if f.is_nan() {
-                "NaN".to_string()
-            } else if f.is_infinite() {
-                if *f > 0.0 {
-                    "Infinity".to_string()
-                } else {
-                    "-Infinity".to_string()
-                }
-            } else {
-                f.to_string()
-            }
+        JSValue::Unit | JSValue::Bool(_) | JSValue::Int(_) | JSValue::Float(_) => {
+            runtime.interpreter.to_string(*val)
         }
         JSValue::String(str_id) => {
             if let Some(s) = runtime.interpreter.strings.get(*str_id) {
@@ -394,7 +380,8 @@ fn format_value(val: &JSValue, runtime: &Runtime) -> String {
         }
         JSValue::Object(_) => "[object Object]".to_string(),
         JSValue::Array(_) => "[Array]".to_string(),
-        JSValue::Function(_) | JSValue::Continuation(..) => "[Function]".to_string(),
+        JSValue::Tuple(_) => "[Tuple]".to_string(),
+        JSValue::Function(_) | JSValue::Native(_) | JSValue::Continuation(..) => "[Function]".to_string(),
         JSValue::Handler(_) => "[Handler]".to_string(),
     }
 }

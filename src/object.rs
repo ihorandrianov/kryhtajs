@@ -1,9 +1,9 @@
-//! JavaScript object representation
+//! Object representation
 
 use std::collections::HashMap;
 
 use crate::arity::Arity;
-use crate::ast::{ExprId, StmtId};
+use crate::ast::ExprId;
 use crate::env::EnvId;
 use crate::string_pool::StrId;
 use crate::value::{JSValue, ObjId};
@@ -62,8 +62,7 @@ pub enum NativeFn {
 }
 
 impl NativeFn {
-    /// Every native, in the order `setup_builtins` installs them on `Math`.
-    pub(crate) const ALL: [NativeFn; 14] = [
+    const ALL: [NativeFn; 14] = [
         NativeFn::MathFloor,
         NativeFn::MathCeil,
         NativeFn::MathRound,
@@ -80,7 +79,11 @@ impl NativeFn {
         NativeFn::MathSign,
     ];
 
-    /// Property name on the `Math` global.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|native| native.name() == name)
+    }
+
+    /// The name after `Math::`.
     pub(crate) fn name(self) -> &'static str {
         match self {
             NativeFn::MathFloor => "floor",
@@ -122,9 +125,10 @@ impl NativeFn {
 pub enum ObjectKind {
     Ordinary,
     Array(ArrayData),
+    /// Never empty: `()` is `JSValue::Unit`.
+    Tuple(Box<[JSValue]>),
     Function(FunctionData),
     BoundFunction(BoundFunctionData),
-    NativeFunction(NativeFn),
 }
 
 impl Default for ObjectKind {
@@ -145,58 +149,11 @@ pub struct FunctionData {
     pub params_start: u32,
     /// Number of parameters
     pub params_count: u16,
-    /// Function body (statement)
-    pub body: StmtId,
-    /// For arrow functions with expression body (implicit return)
-    pub expr_body: Option<ExprId>,
+    pub body: ExprId,
     /// Captured environment (closure!)
     pub env: EnvId,
-    /// Function name (for named functions)
+    /// `None` for a closure.
     pub name: Option<StrId>,
-}
-
-impl FunctionData {
-    /// Create a new function (regular function declaration/expression)
-    pub fn new(
-        params_start: u32,
-        params_count: u16,
-        body: StmtId,
-        env: EnvId,
-        name: Option<StrId>,
-    ) -> Self {
-        Self {
-            params_start,
-            params_count,
-            body,
-            expr_body: None,
-            env,
-            name,
-        }
-    }
-
-    /// Create an arrow function with expression body
-    pub fn arrow_expr(params_start: u32, params_count: u16, expr_body: ExprId, env: EnvId) -> Self {
-        Self {
-            params_start,
-            params_count,
-            body: StmtId::NONE,
-            expr_body: Some(expr_body),
-            env,
-            name: None,
-        }
-    }
-
-    /// Create an arrow function with block body
-    pub fn arrow_block(params_start: u32, params_count: u16, body: StmtId, env: EnvId) -> Self {
-        Self {
-            params_start,
-            params_count,
-            body,
-            expr_body: None,
-            env,
-            name: None,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -223,19 +180,20 @@ impl Object {
         }
     }
 
+    pub fn tuple(elements: Vec<JSValue>) -> Self {
+        debug_assert!(!elements.is_empty(), "the empty tuple is the unit value");
+        Self {
+            properties: HashMap::new(),
+            prototype: None,
+            kind: ObjectKind::Tuple(elements.into_boxed_slice()),
+        }
+    }
+
     pub fn closure(func_data: FunctionData) -> Self {
         Self {
             properties: HashMap::new(),
             prototype: None,
             kind: ObjectKind::Function(func_data),
-        }
-    }
-
-    pub fn native_function(native_fn: NativeFn) -> Self {
-        Self {
-            properties: HashMap::new(),
-            prototype: None,
-            kind: ObjectKind::NativeFunction(native_fn),
         }
     }
 

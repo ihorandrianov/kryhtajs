@@ -14,15 +14,17 @@ use std::collections::HashMap;
 
 use crate::arena::Arena;
 use crate::arity::Arity;
-use crate::ast::{AstArena, BinaryOp, Expr, ExprId, Pattern, PatternId, Stmt, StmtId, UnaryOp};
-use crate::builtins::call_native;
-use crate::cont::{ContArena, ContId, Kont};
+use crate::ast::{
+    AstArena, BinaryOp, Block, Expr, ExprId, Pattern, PatternId, Stmt, StmtId, UnaryOp,
+};
+use crate::builtins::{call_native, lookup_path};
+use crate::cont::{ContArena, ContId, Kont, SequenceKind};
 use crate::env::{EnvArena, EnvId};
 use crate::error::{JSError, Result};
-use crate::object::{FunctionData, NativeFn, Object, ObjectKind, Property};
+use crate::object::{FunctionData, Object, ObjectKind, Property};
 use crate::runtime::Outcome;
 use crate::string_pool::{StrId, StringPool};
-use crate::value::{JSValue, ObjId};
+use crate::value::{JSValue, ObjId, float_text};
 use crate::{Handler, HandlerArena};
 
 /// Control - what we're currently evaluating
@@ -81,7 +83,7 @@ impl CEKH {
         let env = envs.global();
         let cont = conts.halt();
 
-        let mut machine = Self {
+        Self {
             control: Control::Value(JSValue::Unit),
             env,
             cont,
@@ -93,10 +95,7 @@ impl CEKH {
             steps_spent: 0,
             heap: crate::heap::HeapMeter::new(),
             array_growth_bytes: 0,
-        };
-
-        machine.setup_builtins();
-        machine
+        }
     }
 
     /// Cumulative allocations across all GC-managed arenas.
@@ -118,33 +117,21 @@ impl CEKH {
         }
     }
 
+    fn name_text(&self, name: StrId) -> &str {
+        let text = self.strings.get(name);
+        debug_assert!(text.is_some(), "identifier names are pinned, never swept");
+        text.unwrap_or("?")
+    }
+
     fn name_fault(&self, what: &str, name: StrId) -> JSError {
-        let name = self.strings.get(name);
-        debug_assert!(name.is_some(), "identifier names are pinned, never swept");
-        JSError::Message(format!("{what} `{}`", name.unwrap_or("?")))
+        JSError::Message(format!("{what} `{}`", self.name_text(name)))
     }
 
     pub fn fresh_exec_setup(&mut self, ast: &AstArena) {
-        let stmts = ast.get_stmt_list(ast.root_start, ast.root_count);
-        self.env = self.envs.global();
-        if stmts.is_empty() {
-            self.control = Control::Value(JSValue::Unit);
-            self.cont = self.conts.halt();
-            return;
-        }
-
-        self.control = Control::Stmt(stmts[0]);
-        self.cont = if stmts.len() > 1 {
-            self.conts.alloc(Kont::SeqK {
-                stmts_start: ast.root_start,
-                stmts_idx: 1,
-                stmts_count: ast.root_count,
-                env: self.env,
-                k: self.conts.halt(),
-            })
-        } else {
-            self.conts.halt()
-        };
+        // The program is a block that runs in the global scope, so its
+        // bindings outlive it.
+        let (env, halt) = (self.envs.global(), self.conts.halt());
+        self.go_on_with_block(ast.root, 0, env, halt, ast);
     }
 
     pub fn run(&mut self, ast: &AstArena, allowance: u64) -> Result<Outcome> {
@@ -201,7 +188,7 @@ impl CEKH {
             .ok_or(JSError::InternalError("Invalid expression ID"))?;
 
         match expr {
-            Expr::Empty | Expr::Unit => {
+            Expr::Unit => {
                 self.control = Control::Value(JSValue::Unit);
             }
             Expr::Bool(b) => {
@@ -210,8 +197,7 @@ impl CEKH {
             Expr::Int(n) => {
                 self.control = Control::Value(JSValue::Int(n));
             }
-            Expr::Float(idx) => {
-                let f = ast.get_float(idx).unwrap_or(0.0);
+            Expr::Float(f) => {
                 self.control = Control::Value(JSValue::Float(f));
             }
             Expr::String(str_id) => {
@@ -226,30 +212,17 @@ impl CEKH {
                 }
             }
 
+            Expr::Path { scope, name } => {
+                let (scope, name) = (self.name_text(scope), self.name_text(name));
+                let value = lookup_path(scope, name).ok_or_else(|| {
+                    JSError::Message(format!("unknown path `{scope}::{name}`"))
+                })?;
+                self.control = Control::Value(value);
+            }
+
             Expr::Unary { op, operand } => {
                 self.control = Control::Expr(operand);
                 self.cont = self.conts.alloc(Kont::UnaryK { op, k: self.cont });
-            }
-
-            Expr::Update {
-                name,
-                is_pre,
-                is_inc,
-            } => {
-                let Some(old) = self.envs.lookup(self.env, name) else {
-                    return Err(self.name_fault("unknown name", name));
-                };
-                let symbol = if is_inc { "++" } else { "--" };
-                let Some(n) = old.as_float() else {
-                    return Err(JSError::Message(format!(
-                        "`{symbol}` takes a number, got {}",
-                        old.kind()
-                    )));
-                };
-                let new = self.number_value(if is_inc { n + 1.0 } else { n - 1.0 });
-                let assigned = self.envs.assign(self.env, name, new);
-                debug_assert!(assigned, "lookup found the name, so assign finds it too");
-                self.control = Control::Value(if is_pre { new } else { old });
             }
 
             Expr::Binary { op, left, right } => {
@@ -330,7 +303,7 @@ impl CEKH {
                             });
                         }
                         _ => {
-                            return Err(JSError::type_error("Invalid assignment target"));
+                            return Err(JSError::InternalError("Invalid assignment target"));
                         }
                     }
                 } else {
@@ -338,18 +311,83 @@ impl CEKH {
                 }
             }
 
-            Expr::Conditional {
+            Expr::If {
                 test,
                 consequent,
                 alternate,
             } => {
                 self.control = Control::Expr(test);
-                self.cont = self.conts.alloc(Kont::CondK {
+                self.cont = self.conts.alloc(Kont::IfK {
                     consequent,
                     alternate,
                     env: self.env,
                     k: self.cont,
                 });
+            }
+
+            Expr::While { test, body } => {
+                self.control = Control::Expr(test);
+                self.cont = self.conts.alloc(Kont::WhileK {
+                    test,
+                    body,
+                    env: self.env,
+                    k: self.cont,
+                });
+            }
+
+            Expr::ForIn { name, iter, body } => {
+                self.control = Control::Expr(iter);
+                self.cont = self.conts.alloc(Kont::ForInK {
+                    name,
+                    body,
+                    env: self.env,
+                    k: self.cont,
+                });
+            }
+
+            Expr::ForRange {
+                name,
+                start,
+                end,
+                body,
+            } => {
+                self.control = Control::Expr(start);
+                self.cont = self.conts.alloc(Kont::RangeStartK {
+                    name,
+                    end,
+                    body,
+                    env: self.env,
+                    k: self.cont,
+                });
+            }
+
+            Expr::Return(None) => {
+                self.control = Control::Returning(JSValue::Unit);
+            }
+            Expr::Return(Some(value)) => {
+                self.control = Control::Expr(value);
+                self.cont = self.conts.alloc(Kont::ReturnExprK { k: self.cont });
+            }
+
+            Expr::Break => {
+                let body = self.innermost_loop_body("break")?;
+                self.cont = self
+                    .conts
+                    .get(body)
+                    .and_then(Kont::outer)
+                    .ok_or(JSError::InternalError("Invalid loop frame"))?;
+                self.control = Control::Value(JSValue::Unit);
+            }
+
+            Expr::Continue => {
+                self.cont = self.innermost_loop_body("continue")?;
+                self.control = Control::Value(JSValue::Unit);
+            }
+
+            Expr::Struct { .. } => {
+                return Err(JSError::Message(
+                    "struct literals are not supported yet".to_string(),
+                ));
             }
 
             Expr::Array {
@@ -361,18 +399,14 @@ impl CEKH {
                     let arr_id = self.objects.alloc(arr_obj);
                     self.control = Control::Value(JSValue::Array(ObjId(arr_id.index() as u32)));
                 } else {
-                    let elems = ast.get_expr_list(elems_start, elems_count);
-                    self.control = Control::Expr(elems[0]);
-                    self.cont = self.conts.alloc(Kont::ArrayK {
-                        done: Vec::new(),
-                        elems_start,
-                        elems_idx: 1,
-                        elems_count,
-                        env: self.env,
-                        k: self.cont,
-                    });
+                    self.start_sequence(SequenceKind::Array, elems_start, elems_count, ast);
                 }
             }
+
+            Expr::Tuple {
+                elems_start,
+                elems_count,
+            } => self.start_sequence(SequenceKind::Tuple, elems_start, elems_count, ast),
 
             Expr::Object {
                 props_start,
@@ -410,69 +444,29 @@ impl CEKH {
                 });
             }
 
-            Expr::Function {
-                name,
+            Expr::Closure {
                 params_start,
                 params_count,
                 body,
             } => {
-                let name = (name != StrId::EMPTY).then_some(name);
-                // A named function expression sees its own name, bound in a
-                // scope between the function and its surroundings.
-                let captured = match name {
-                    Some(_) => self.envs.extend(self.env),
-                    None => self.env,
-                };
-                let func_data = FunctionData::new(params_start, params_count, body, captured, name);
-                let func_id = self.objects.alloc(Object::closure(func_data));
-                let func_val = JSValue::Function(ObjId(func_id.index() as u32));
-                if let Some(name) = name {
-                    self.envs.define(captured, name, func_val);
-                }
-                self.control = Control::Value(func_val);
+                let function = self.alloc_function(FunctionData {
+                    params_start,
+                    params_count,
+                    body,
+                    env: self.env,
+                    name: None,
+                });
+                self.control = Control::Value(function);
             }
 
-            Expr::Arrow {
-                params_start,
-                params_count,
-                body,
-                is_block,
-            } => {
-                let func_data = if is_block {
-                    // Arrow with block body: body is actually a StmtId stored as ExprId
-                    // This is a parser quirk - the body ExprId contains a StmtId value
-                    FunctionData::arrow_block(params_start, params_count, StmtId(body.0), self.env)
+            Expr::Block(block) => {
+                // Only a statement can bind a name.
+                let env = if block.stmts_count == 0 {
+                    self.env
                 } else {
-                    FunctionData::arrow_expr(params_start, params_count, body, self.env)
+                    self.envs.extend(self.env)
                 };
-                let func_obj = Object::closure(func_data);
-                let func_id = self.objects.alloc(func_obj);
-                self.control = Control::Value(JSValue::Function(ObjId(func_id.index() as u32)));
-            }
-
-            Expr::Block {
-                stmts_start,
-                stmts_count,
-                final_expr,
-            } => {
-                if stmts_count == 0 {
-                    if final_expr.is_none() {
-                        self.control = Control::Value(JSValue::Unit);
-                    } else {
-                        self.control = Control::Expr(final_expr);
-                    }
-                } else {
-                    let stmts = ast.get_stmt_list(stmts_start, stmts_count);
-                    self.control = Control::Stmt(stmts[0]);
-                    self.cont = self.conts.alloc(Kont::BlockK {
-                        stmts_start,
-                        stmts_idx: 1,
-                        stmts_count,
-                        final_expr,
-                        env: self.env,
-                        k: self.cont,
-                    });
-                }
+                self.go_on_with_block(block, 0, env, self.cont, ast);
             }
 
             Expr::Match {
@@ -483,7 +477,6 @@ impl CEKH {
                 self.control = Control::Expr(scrutinee);
                 self.cont = self.conts.alloc(Kont::MatchK {
                     arms_start,
-                    arms_idx: 0,
                     arms_count,
                     env: self.env,
                     k: self.cont,
@@ -560,28 +553,134 @@ impl CEKH {
         Ok(())
     }
 
-    fn step_stmt(&mut self, stmt_id: StmtId, ast: &AstArena) -> Result<()> {
-        if stmt_id.is_none() {
+    /// Evaluates the elements of a literal that has at least one.
+    fn start_sequence(
+        &mut self,
+        kind: SequenceKind,
+        elems_start: u32,
+        elems_count: u16,
+        ast: &AstArena,
+    ) {
+        let elems = ast.get_expr_list(elems_start, elems_count);
+        self.control = Control::Expr(elems[0]);
+        self.cont = self.conts.alloc(Kont::SequenceK {
+            kind,
+            done: Vec::new(),
+            elems_start,
+            elems_idx: 1,
+            elems_count,
+            env: self.env,
+            k: self.cont,
+        });
+    }
+
+    fn alloc_function(&mut self, data: FunctionData) -> JSValue {
+        let id = self.objects.alloc(Object::closure(data));
+        JSValue::Function(ObjId(id.index() as u32))
+    }
+
+    /// Runs `block` from the statement at `stmts_idx` on. After the last
+    /// statement comes the block's value, which goes straight to `k`.
+    fn go_on_with_block(
+        &mut self,
+        block: Block,
+        stmts_idx: u32,
+        env: EnvId,
+        k: ContId,
+        ast: &AstArena,
+    ) {
+        self.env = env;
+        let stmts = ast.get_stmt_list(block.stmts_start, block.stmts_count);
+        if let Some(stmt) = stmts.get(stmts_idx as usize) {
+            self.control = Control::Stmt(*stmt);
+            self.cont = self.conts.alloc(Kont::BlockK {
+                block,
+                stmts_idx: stmts_idx + 1,
+                env,
+                k,
+            });
+        } else {
+            self.control = match block.value {
+                Some(value) => Control::Expr(value),
+                None => Control::Value(JSValue::Unit),
+            };
+            self.cont = k;
+        }
+    }
+
+    /// Runs the body of a `for` over `array` for the element at `next`, or
+    /// ends the loop.
+    fn go_on_with_array(
+        &mut self,
+        (name, body): (StrId, ExprId),
+        array: ObjId,
+        (next, length): (u64, u64),
+        env: EnvId,
+        k: ContId,
+    ) -> Result<()> {
+        if next >= length {
             self.control = Control::Value(JSValue::Unit);
+            self.cont = k;
             return Ok(());
         }
+        let element = self
+            .objects
+            .get(array.into_arena_id())
+            .and_then(Object::as_array)
+            .and_then(|data| data.elements.get(next as usize))
+            .copied()
+            .ok_or(JSError::InternalError("a loop ran past its array"))?;
+        self.control = Control::Expr(body);
+        self.env = self.envs.bind(env, name, element);
+        self.cont = self.conts.alloc(Kont::ForInBodyK {
+            name,
+            body,
+            array,
+            next: next + 1,
+            length,
+            env,
+            k,
+        });
+        Ok(())
+    }
 
+    /// Runs the body of a `for` over a range for `next`, or ends the loop.
+    fn go_on_with_range(
+        &mut self,
+        (name, body): (StrId, ExprId),
+        (next, end): (i64, i64),
+        env: EnvId,
+        k: ContId,
+    ) {
+        if next >= end {
+            self.control = Control::Value(JSValue::Unit);
+            self.cont = k;
+            return;
+        }
+        self.control = Control::Expr(body);
+        self.env = self.envs.bind(env, name, JSValue::Int(next));
+        self.cont = self.conts.alloc(Kont::RangeBodyK {
+            name,
+            // `next` is below `end`, so this cannot overflow.
+            next: next + 1,
+            end,
+            body,
+            env,
+            k,
+        });
+    }
+
+    fn step_stmt(&mut self, stmt_id: StmtId, ast: &AstArena) -> Result<()> {
         let stmt = ast
             .get_stmt(stmt_id)
             .ok_or(JSError::InternalError("Invalid statement ID"))?;
 
         match stmt {
-            Stmt::Empty => {
-                self.control = Control::Value(JSValue::Unit);
-            }
-
             Stmt::Expr(expr) => {
                 self.control = Control::Expr(expr);
-                self.cont = self.conts.alloc(Kont::ExprStmtK { k: self.cont });
             }
 
             Stmt::Let { name, init } => {
-                debug_assert!(init.is_some(), "the parser rejects `let` without an initializer");
                 self.control = Control::Expr(init);
                 self.cont = self.conts.alloc(Kont::LetK {
                     name,
@@ -590,141 +689,24 @@ impl CEKH {
                 });
             }
 
-            Stmt::Const { name, init } => {
-                if init.is_some() {
-                    self.control = Control::Expr(init);
-                    self.cont = self.conts.alloc(Kont::ConstK {
-                        name,
-                        env: self.env,
-                        k: self.cont,
-                    });
-                } else {
-                    return Err(JSError::syntax_error("const requires initializer"));
-                }
-            }
-
-            Stmt::If {
-                test,
-                consequent,
-                alternate,
-            } => {
-                self.control = Control::Expr(test);
-                self.cont = self.conts.alloc(Kont::IfK {
-                    consequent,
-                    alternate,
-                    env: self.env,
-                    k: self.cont,
-                });
-            }
-
-            Stmt::While { test, body } => {
-                self.control = Control::Expr(test);
-                self.cont = self.conts.alloc(Kont::WhileK {
-                    test,
-                    body,
-                    env: self.env,
-                    k: self.cont,
-                });
-            }
-
-            Stmt::For {
-                init,
-                test,
-                update,
-                body,
-            } => {
-                let loop_env = self.envs.extend(self.env);
-
-                // ForTestK evaluates the test itself, so it receives a value it ignores.
-                self.control = if init.is_some() {
-                    Control::Stmt(init)
-                } else {
-                    Control::Value(JSValue::Unit)
-                };
-                self.env = loop_env;
-                self.cont = self.conts.alloc(Kont::ForTestK {
-                    test,
-                    update,
-                    body,
-                    env: loop_env,
-                    k: self.cont,
-                });
-            }
-
-            Stmt::Block {
-                stmts_start,
-                stmts_count,
-            } => {
-                let stmts = ast.get_stmt_list(stmts_start, stmts_count);
-                if stmts.is_empty() {
-                    self.control = Control::Value(JSValue::Unit);
-                } else {
-                    let block_env = self.envs.extend(self.env);
-                    self.control = Control::Stmt(stmts[0]);
-                    self.env = block_env;
-                    if stmts.len() > 1 {
-                        self.cont = self.conts.alloc(Kont::SeqK {
-                            stmts_start,
-                            stmts_idx: 1,
-                            stmts_count,
-                            env: block_env,
-                            k: self.cont,
-                        });
-                    }
-                }
-            }
-
-            Stmt::Declarations {
-                stmts_start,
-                stmts_count,
-            } => {
-                let stmts = ast.get_stmt_list(stmts_start, stmts_count);
-                if stmts.is_empty() {
-                    self.control = Control::Value(JSValue::Unit);
-                } else {
-                    self.control = Control::Stmt(stmts[0]);
-                    if stmts.len() > 1 {
-                        self.cont = self.conts.alloc(Kont::SeqK {
-                            stmts_start,
-                            stmts_idx: 1,
-                            stmts_count,
-                            env: self.env,
-                            k: self.cont,
-                        });
-                    }
-                }
-            }
-
-            Stmt::Return(expr) => {
-                if expr.is_some() {
-                    self.control = Control::Expr(expr);
-                    self.cont = self.conts.alloc(Kont::ReturnExprK { k: self.cont });
-                } else {
-                    self.control = Control::Returning(JSValue::Unit);
-                }
-            }
-
-            Stmt::Break => {
-                self.handle_break()?;
-            }
-
-            Stmt::Continue => {
-                self.handle_continue(ast)?;
-            }
-
-            Stmt::Function {
+            Stmt::Fn {
                 name,
                 params_start,
                 params_count,
                 body,
             } => {
-                let func_data =
-                    FunctionData::new(params_start, params_count, body, self.env, Some(name));
-                let func_obj = Object::closure(func_data);
-                let func_id = self.objects.alloc(func_obj);
-                let func_val = JSValue::Function(ObjId(func_id.index() as u32));
+                let function = self.alloc_function(FunctionData {
+                    params_start,
+                    params_count,
+                    body,
+                    env: self.env,
+                    name: Some(name),
+                });
+                self.envs.define(self.env, name, function);
+                self.control = Control::Value(JSValue::Unit);
+            }
 
-                self.envs.define(self.env, name, func_val);
+            Stmt::Declaration => {
                 self.control = Control::Value(JSValue::Unit);
             }
         }
@@ -852,39 +834,22 @@ impl CEKH {
                 env,
                 k,
             } => {
+                let branch = if condition(val)? {
+                    Some(consequent)
+                } else {
+                    alternate
+                };
+                self.control = match branch {
+                    Some(branch) => Control::Expr(branch),
+                    None => Control::Value(JSValue::Unit),
+                };
                 self.env = env;
                 self.cont = k;
-                if condition(val)? {
-                    if consequent.is_some() {
-                        self.control = Control::Stmt(consequent);
-                    } else {
-                        self.control = Control::Value(JSValue::Unit);
-                    }
-                } else if alternate.is_some() {
-                    self.control = Control::Stmt(alternate);
-                } else {
-                    self.control = Control::Value(JSValue::Unit);
-                }
-            }
-
-            Kont::CondK {
-                consequent,
-                alternate,
-                env,
-                k,
-            } => {
-                self.env = env;
-                self.cont = k;
-                if condition(val)? {
-                    self.control = Control::Expr(consequent);
-                } else {
-                    self.control = Control::Expr(alternate);
-                }
             }
 
             Kont::WhileK { test, body, env, k } => {
                 if condition(val)? {
-                    self.control = Control::Stmt(body);
+                    self.control = Control::Expr(body);
                     self.env = env;
                     self.cont = self.conts.alloc(Kont::WhileBodyK { test, body, env, k });
                 } else {
@@ -899,106 +864,67 @@ impl CEKH {
                 self.cont = self.conts.alloc(Kont::WhileK { test, body, env, k });
             }
 
-            Kont::ForTestK {
-                test,
-                update,
-                body,
-                env,
-                k,
-            } => {
-                if test.is_some() {
-                    self.control = Control::Expr(test);
-                    self.env = env;
-                    self.cont = self.conts.alloc(Kont::ForTestResultK {
-                        test,
-                        update,
-                        body,
-                        env,
-                        k,
-                    });
-                } else {
-                    self.control = Control::Stmt(body);
-                    self.env = env;
-                    self.cont = self.conts.alloc(Kont::ForBodyK {
-                        test,
-                        update,
-                        body,
-                        env,
-                        k,
-                    });
+            Kont::ForInK { name, body, env, k } => {
+                let elements = match val {
+                    JSValue::Array(id) => Some(id),
+                    _ => None,
                 }
+                .and_then(|id| Some((id, self.objects.get(id.into_arena_id())?.as_array()?)));
+                let Some((array, data)) = elements else {
+                    return Err(JSError::Message(format!(
+                        "`for` walks an array, got {}",
+                        val.kind()
+                    )));
+                };
+                let length = data.elements.len() as u64;
+                self.go_on_with_array((name, body), array, (0, length), env, k)?;
             }
 
-            Kont::ForTestResultK {
-                test,
-                update,
+            Kont::ForInBodyK {
+                name,
                 body,
+                array,
+                next,
+                length,
                 env,
                 k,
-            } => {
-                if condition(val)? {
-                    self.control = Control::Stmt(body);
-                    self.env = env;
-                    self.cont = self.conts.alloc(Kont::ForBodyK {
-                        test,
-                        update,
-                        body,
-                        env,
-                        k,
-                    });
-                } else {
-                    self.control = Control::Value(JSValue::Unit);
-                    self.cont = k;
-                }
-            }
+            } => self.go_on_with_array((name, body), array, (next, length), env, k)?,
 
-            Kont::ForBodyK {
-                test,
-                update,
+            Kont::RangeStartK {
+                name,
+                end,
                 body,
                 env,
                 k,
             } => {
-                if update.is_some() {
-                    self.control = Control::Expr(update);
-                    self.env = env;
-                    self.cont = self.conts.alloc(Kont::ForUpdateK {
-                        test,
-                        update,
-                        body,
-                        env,
-                        k,
-                    });
-                } else {
-                    self.control = Control::Value(JSValue::Unit);
-                    self.env = env;
-                    self.cont = self.conts.alloc(Kont::ForTestK {
-                        test,
-                        update,
-                        body,
-                        env,
-                        k,
-                    });
-                }
-            }
-
-            Kont::ForUpdateK {
-                test,
-                update,
-                body,
-                env,
-                k,
-            } => {
-                self.control = Control::Value(JSValue::Unit);
+                let start = range_bound(val)?;
+                self.control = Control::Expr(end);
                 self.env = env;
-                self.cont = self.conts.alloc(Kont::ForTestK {
-                    test,
-                    update,
+                self.cont = self.conts.alloc(Kont::RangeEndK {
+                    name,
+                    start,
                     body,
                     env,
                     k,
                 });
             }
+
+            Kont::RangeEndK {
+                name,
+                start,
+                body,
+                env,
+                k,
+            } => self.go_on_with_range((name, body), (start, range_bound(val)?), env, k),
+
+            Kont::RangeBodyK {
+                name,
+                next,
+                end,
+                body,
+                env,
+                k,
+            } => self.go_on_with_range((name, body), (next, end), env, k),
 
             Kont::CalleeK {
                 args_start,
@@ -1075,13 +1001,10 @@ impl CEKH {
                 });
             }
 
-            // `return` and expression bodies reach the caller through
-            // handle_return, so a value arriving here fell off the end of a
-            // block body and is discarded.
             Kont::ReturnK { env, k } => {
                 self.env = env;
                 self.cont = k;
-                self.control = Control::Value(JSValue::Unit);
+                self.control = Control::Value(val);
             }
 
             Kont::ReturnExprK { k } => {
@@ -1089,7 +1012,8 @@ impl CEKH {
                 self.control = Control::Returning(val);
             }
 
-            Kont::ArrayK {
+            Kont::SequenceK {
+                kind,
                 mut done,
                 elems_start,
                 elems_idx,
@@ -1101,18 +1025,27 @@ impl CEKH {
 
                 if elems_idx >= elems_count {
                     self.array_growth_bytes += crate::heap::PER_ENTRY * done.len() as u64;
-                    let mut arr_obj = Object::array();
-                    if let ObjectKind::Array(ref mut data) = arr_obj.kind {
-                        data.elements = done;
-                    }
-                    let arr_id = self.objects.alloc(arr_obj);
-                    self.control = Control::Value(JSValue::Array(ObjId(arr_id.index() as u32)));
+                    self.control = Control::Value(match kind {
+                        SequenceKind::Array => {
+                            let mut arr_obj = Object::array();
+                            if let ObjectKind::Array(ref mut data) = arr_obj.kind {
+                                data.elements = done;
+                            }
+                            let arr_id = self.objects.alloc(arr_obj);
+                            JSValue::Array(ObjId(arr_id.index() as u32))
+                        }
+                        SequenceKind::Tuple => {
+                            let id = self.objects.alloc(Object::tuple(done));
+                            JSValue::Tuple(ObjId(id.index() as u32))
+                        }
+                    });
                     self.cont = k;
                 } else {
                     let elems = ast.get_expr_list(elems_start, elems_count);
                     self.control = Control::Expr(elems[elems_idx as usize]);
                     self.env = env;
-                    self.cont = self.conts.alloc(Kont::ArrayK {
+                    self.cont = self.conts.alloc(Kont::SequenceK {
+                        kind,
                         done,
                         elems_start,
                         elems_idx: elems_idx + 1,
@@ -1157,85 +1090,46 @@ impl CEKH {
                 }
             }
 
-            Kont::LetK { name, env, k } | Kont::ConstK { name, env, k } => {
+            Kont::LetK { name, env, k } => {
                 self.envs.define(env, name, val);
                 self.control = Control::Value(JSValue::Unit);
                 self.cont = k;
             }
 
-            Kont::SeqK {
-                stmts_start,
-                stmts_idx,
-                stmts_count,
-                env,
-                k,
-            } => {
-                let stmts = ast.get_stmt_list(stmts_start, stmts_count);
-                if stmts_idx >= stmts_count {
-                    self.control = Control::Value(val);
-                    self.cont = k;
-                } else {
-                    self.control = Control::Stmt(stmts[stmts_idx as usize]);
-                    self.env = env;
-                    if stmts_idx + 1 < stmts_count {
-                        self.cont = self.conts.alloc(Kont::SeqK {
-                            stmts_start,
-                            stmts_idx: stmts_idx + 1,
-                            stmts_count,
-                            env,
-                            k,
-                        });
-                    } else {
-                        self.cont = k;
-                    }
-                }
-            }
-
-            Kont::ExprStmtK { k } => {
-                self.control = Control::Value(val);
-                self.cont = k;
-            }
-
             Kont::BlockK {
-                stmts_start,
+                block,
                 stmts_idx,
-                stmts_count,
-                final_expr,
                 env,
                 k,
-            } => {
-                if stmts_idx < stmts_count {
-                    let stmts = ast.get_stmt_list(stmts_start, stmts_count);
-                    self.control = Control::Stmt(stmts[stmts_idx as usize]);
-                    self.env = env;
-                    self.cont = self.conts.alloc(Kont::BlockK {
-                        stmts_start,
-                        stmts_idx: stmts_idx + 1,
-                        stmts_count,
-                        final_expr,
-                        env,
-                        k,
-                    });
-                } else {
-                    self.env = env;
-                    if final_expr.is_none() {
-                        self.control = Control::Value(JSValue::Unit);
-                        self.cont = k;
-                    } else {
-                        self.control = Control::Expr(final_expr);
-                        self.cont = k;
-                    }
-                }
-            }
+            } => self.go_on_with_block(block, stmts_idx, env, k, ast),
 
             Kont::MatchK {
                 arms_start,
-                arms_idx,
                 arms_count,
                 env,
                 k,
             } => {
-                self.try_match_arms(val, arms_start, arms_idx, arms_count, env, k, ast)?;
+                self.try_match_arms(val, arms_start, 0, arms_count, env, k, ast)?;
+            }
+
+            Kont::GuardK {
+                scrutinee,
+                arms_start,
+                arms_idx,
+                arms_count,
+                match_env,
+                env,
+                k,
+            } => {
+                if condition(val)? {
+                    let arms = ast.get_arm_list(arms_start, arms_count);
+                    self.env = match_env;
+                    self.control = Control::Expr(arms[arms_idx as usize].body);
+                    self.cont = k;
+                } else {
+                    let next = arms_idx + 1;
+                    self.try_match_arms(scrutinee, arms_start, next, arms_count, env, k, ast)?;
+                }
             }
 
             Kont::HandlerK {
@@ -1324,135 +1218,28 @@ impl CEKH {
         Ok(())
     }
 
-    fn handle_break(&mut self) -> Result<()> {
+    /// The frame of the innermost loop whose body is running.
+    fn innermost_loop_body(&self, word: &str) -> Result<ContId> {
         let mut k = self.cont;
         loop {
-            if let Some(kont) = self.conts.get(k).cloned() {
-                match kont {
-                    Kont::Halt => {
-                        return Err(JSError::syntax_error("break outside loop"));
-                    }
-                    Kont::WhileK { k: outer, .. }
-                    | Kont::WhileBodyK { k: outer, .. }
-                    | Kont::ForTestK { k: outer, .. }
-                    | Kont::ForTestResultK { k: outer, .. }
-                    | Kont::ForBodyK { k: outer, .. }
-                    | Kont::ForUpdateK { k: outer, .. } => {
-                        self.control = Control::Value(JSValue::Unit);
-                        self.cont = outer;
-                        return Ok(());
-                    }
-                    _ => {
-                        if let Some(outer) = kont.outer() {
-                            k = outer;
-                        } else {
-                            break;
-                        }
-                    }
+            let kont = self
+                .conts
+                .get(k)
+                .ok_or(JSError::InternalError("Invalid continuation"))?;
+            if kont.is_loop_body() {
+                return Ok(k);
+            }
+            match (kont, kont.outer()) {
+                // The parser puts every `break` inside a loop, but a handler
+                // can keep a `resume` and call it after the loop has ended.
+                (Kont::ReturnK { .. }, _) | (_, None) => {
+                    return Err(JSError::Message(format!(
+                        "`{word}` ran after its loop had ended"
+                    )));
                 }
-            } else {
-                break;
+                (_, Some(outer)) => k = outer,
             }
         }
-
-        Err(JSError::syntax_error("break outside loop"))
-    }
-
-    fn handle_continue(&mut self, _ast: &AstArena) -> Result<()> {
-        let mut k = self.cont;
-        loop {
-            if let Some(kont) = self.conts.get(k).cloned() {
-                match kont {
-                    Kont::Halt => {
-                        return Err(JSError::syntax_error("continue outside loop"));
-                    }
-                    Kont::WhileK {
-                        test,
-                        body,
-                        env,
-                        k: outer,
-                    }
-                    | Kont::WhileBodyK {
-                        test,
-                        body,
-                        env,
-                        k: outer,
-                    } => {
-                        self.control = Control::Expr(test);
-                        self.env = env;
-                        self.cont = self.conts.alloc(Kont::WhileK {
-                            test,
-                            body,
-                            env,
-                            k: outer,
-                        });
-                        return Ok(());
-                    }
-                    Kont::ForTestK {
-                        test,
-                        update,
-                        body,
-                        env,
-                        k: outer,
-                    }
-                    | Kont::ForTestResultK {
-                        test,
-                        update,
-                        body,
-                        env,
-                        k: outer,
-                    }
-                    | Kont::ForBodyK {
-                        test,
-                        update,
-                        body,
-                        env,
-                        k: outer,
-                    }
-                    | Kont::ForUpdateK {
-                        test,
-                        update,
-                        body,
-                        env,
-                        k: outer,
-                    } => {
-                        if update.is_some() {
-                            self.control = Control::Expr(update);
-                            self.env = env;
-                            self.cont = self.conts.alloc(Kont::ForUpdateK {
-                                test,
-                                update,
-                                body,
-                                env,
-                                k: outer,
-                            });
-                        } else {
-                            self.control = Control::Value(JSValue::Unit);
-                            self.env = env;
-                            self.cont = self.conts.alloc(Kont::ForTestK {
-                                test,
-                                update,
-                                body,
-                                env,
-                                k: outer,
-                            });
-                        }
-                        return Ok(());
-                    }
-                    _ => {
-                        if let Some(outer) = kont.outer() {
-                            k = outer;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-
-        Err(JSError::syntax_error("continue outside loop"))
     }
 
     fn call_function(
@@ -1464,6 +1251,14 @@ impl CEKH {
     ) -> Result<()> {
         let obj_id = match callee {
             JSValue::Function(id) => id,
+            JSValue::Native(native_fn) => {
+                native_fn
+                    .arity()
+                    .check(args.len(), || format!("`Math::{}`", native_fn.name()))?;
+                self.control = Control::Value(call_native(native_fn, &args)?);
+                self.cont = k;
+                return Ok(());
+            }
             JSValue::Continuation(cont_id, env_id, handler) => {
                 Arity::Exactly(1).check(args.len(), || "continuation".to_string())?;
                 let value = args[0];
@@ -1486,15 +1281,6 @@ impl CEKH {
             .ok_or(JSError::InternalError("Invalid function object"))?;
 
         match &obj.kind {
-            ObjectKind::NativeFunction(native_fn) => {
-                native_fn
-                    .arity()
-                    .check(args.len(), || format!("`Math.{}`", native_fn.name()))?;
-                let result = call_native(native_fn, &args)?;
-                self.control = Control::Value(result);
-                self.cont = k;
-            }
-
             ObjectKind::Function(func_data) => {
                 let func_data = *func_data;
 
@@ -1508,15 +1294,7 @@ impl CEKH {
 
                 self.env = call_env;
 
-                if let Some(expr_body) = func_data.expr_body {
-                    self.control = Control::Expr(expr_body);
-                    let inner_k = self.cont;
-                    self.cont = self.conts.alloc(Kont::ReturnExprK { k: inner_k });
-                } else if func_data.body.is_some() {
-                    self.control = Control::Stmt(func_data.body);
-                } else {
-                    self.control = Control::Value(JSValue::Unit);
-                }
+                self.control = Control::Expr(func_data.body);
             }
 
             _ => return Err(JSError::type_error("not a function")),
@@ -1537,13 +1315,30 @@ impl CEKH {
 
     fn apply_unary(&mut self, op: UnaryOp, val: JSValue) -> Result<JSValue> {
         match op {
-            UnaryOp::Neg => Ok(JSValue::Float(-number_operand(op, val)?)),
+            UnaryOp::Neg => match val {
+                JSValue::Int(n) => n
+                    .checked_neg()
+                    .map(JSValue::Int)
+                    .ok_or_else(|| JSError::Message(format!("i64 overflow in -({n})"))),
+                JSValue::Float(f) => Ok(JSValue::Float(-f)),
+                _ => Err(number_fault(op, val)),
+            },
             UnaryOp::Not => match val {
                 JSValue::Bool(b) => Ok(JSValue::Bool(!b)),
                 _ => Err(JSError::Message(format!(
                     "`!` takes a boolean, got {}",
                     val.kind()
                 ))),
+            },
+            UnaryOp::ToI64 => match val {
+                JSValue::Int(_) => Ok(val),
+                JSValue::Float(f) => truncate(f).map(JSValue::Int),
+                _ => Err(number_fault(op, val)),
+            },
+            UnaryOp::ToF64 => match val {
+                JSValue::Int(n) => Ok(JSValue::Float(n as f64)),
+                JSValue::Float(_) => Ok(val),
+                _ => Err(number_fault(op, val)),
             },
         }
     }
@@ -1578,26 +1373,12 @@ impl CEKH {
                     let joined = self.to_string(left) + &self.to_string(right);
                     return Ok(JSValue::String(self.strings.intern(&joined)));
                 }
-                match (left.as_float(), right.as_float()) {
-                    (Some(l), Some(r)) => Ok(self.number_value(l + r)),
-                    _ => Err(JSError::Message(format!(
-                        "cannot add {} and {}",
-                        left.kind(),
-                        right.kind()
-                    ))),
-                }
+                arithmetic(op, left, right, i64::checked_add, |l, r| l + r)
             }
-            BinaryOp::Sub => {
-                number_operands(op, left, right).map(|(l, r)| self.number_value(l - r))
-            }
-            BinaryOp::Mul => {
-                number_operands(op, left, right).map(|(l, r)| self.number_value(l * r))
-            }
-            BinaryOp::Div => number_operands(op, left, right).map(|(l, r)| JSValue::Float(l / r)),
-            BinaryOp::Mod => number_operands(op, left, right).map(|(l, r)| JSValue::Float(l % r)),
-            BinaryOp::Pow => {
-                number_operands(op, left, right).map(|(l, r)| JSValue::Float(l.powf(r)))
-            }
+            BinaryOp::Sub => arithmetic(op, left, right, i64::checked_sub, |l, r| l - r),
+            BinaryOp::Mul => arithmetic(op, left, right, i64::checked_mul, |l, r| l * r),
+            BinaryOp::Div => arithmetic(op, left, right, i64::checked_div, |l, r| l / r),
+            BinaryOp::Mod => arithmetic(op, left, right, i64::checked_rem, |l, r| l % r),
 
             BinaryOp::Eq => self.equals(left, right).map(JSValue::Bool),
             BinaryOp::Ne => self.equals(left, right).map(|equal| JSValue::Bool(!equal)),
@@ -1623,40 +1404,54 @@ impl CEKH {
                     l || r
                 }))
             }
-
-            BinaryOp::BitAnd => int_operands(op, left, right).map(|(l, r)| JSValue::Int(l & r)),
-            BinaryOp::BitOr => int_operands(op, left, right).map(|(l, r)| JSValue::Int(l | r)),
-            BinaryOp::BitXor => int_operands(op, left, right).map(|(l, r)| JSValue::Int(l ^ r)),
-            BinaryOp::Shl => {
-                int_operands(op, left, right).map(|(l, r)| JSValue::Int(l << (r as u32 & 0x1f)))
-            }
-            BinaryOp::Shr => {
-                int_operands(op, left, right).map(|(l, r)| JSValue::Int(l >> (r as u32 & 0x1f)))
-            }
-            BinaryOp::UShr => int_operands(op, left, right)
-                .map(|(l, r)| JSValue::Int(((l as u32) >> (r as u32 & 0x1f)) as i32)),
-
         }
     }
 
     /// `==` and `!=`. Values of different kinds fault instead of comparing
-    /// unequal. Match patterns use `strict_equals`, which does not fault.
+    /// unequal, and so do tuples of different lengths. Match patterns use
+    /// `strict_equals`, which does not fault.
     fn equals(&self, left: JSValue, right: JSValue) -> Result<bool> {
-        if left.kind() != right.kind() {
-            return Err(compare_fault(left, right));
+        let mut equal = true;
+        // A program can nest tuples deeper than the native stack allows.
+        let mut pairs = vec![(left, right)];
+        while let Some((left, right)) = pairs.pop() {
+            if left.kind() != right.kind() {
+                return Err(compare_fault(left, right));
+            }
+            if let (JSValue::Tuple(l), JSValue::Tuple(r)) = (left, right) {
+                let (l, r) = (self.tuple_elements(l)?, self.tuple_elements(r)?);
+                if l.len() != r.len() {
+                    return Err(JSError::Message(format!(
+                        "cannot compare a tuple of {} with a tuple of {}",
+                        l.len(),
+                        r.len()
+                    )));
+                }
+                pairs.extend(l.iter().copied().zip(r.iter().copied()).rev());
+            } else {
+                equal &= self.strict_equals(left, right);
+            }
         }
-        Ok(self.strict_equals(left, right))
+        Ok(equal)
     }
 
-    /// `<`, `<=`, `>`, `>=` order two numbers or two strings. `None` is
+    fn tuple_elements(&self, id: ObjId) -> Result<&[JSValue]> {
+        match self.objects.get(id.into_arena_id()).map(|obj| &obj.kind) {
+            Some(ObjectKind::Tuple(elements)) => Ok(elements),
+            _ => Err(JSError::InternalError("tuple value without tuple data")),
+        }
+    }
+
+    /// `<`, `<=`, `>`, `>=` order two i64, two f64, or two strings. `None` is
     /// an unordered pair, one with NaN, for which all four are false.
     fn compare(&self, left: JSValue, right: JSValue) -> Result<Option<Ordering>> {
         if let (JSValue::String(l), JSValue::String(r)) = (left, right) {
             let text = |id| self.strings.get(id).unwrap_or("");
             return Ok(Some(text(l).cmp(text(r))));
         }
-        match (left.as_float(), right.as_float()) {
-            (Some(l), Some(r)) => Ok(l.partial_cmp(&r)),
+        match (left, right) {
+            (JSValue::Int(l), JSValue::Int(r)) => Ok(Some(l.cmp(&r))),
+            (JSValue::Float(l), JSValue::Float(r)) => Ok(l.partial_cmp(&r)),
             _ => Err(compare_fault(left, right)),
         }
     }
@@ -1669,7 +1464,7 @@ impl CEKH {
                     .strings
                     .get(text)
                     .ok_or(JSError::InternalError("dangling string id"))?;
-                return Ok(JSValue::Int(text.chars().count() as i32));
+                return length_value(text.chars().count());
             }
             _ => return Err(self.property_fault(obj, property)),
         };
@@ -1685,7 +1480,7 @@ impl CEKH {
                 "set_property refuses named writes on arrays"
             );
             if self.is_length(property) {
-                return Ok(JSValue::Int(data.elements.len() as i32));
+                return length_value(data.elements.len());
             }
             return Err(self.property_fault(obj, property));
         }
@@ -1788,51 +1583,35 @@ impl CEKH {
             JSValue::Bool(true) => "true".to_string(),
             JSValue::Bool(false) => "false".to_string(),
             JSValue::Int(n) => n.to_string(),
-            JSValue::Float(f) => {
-                if f.is_nan() {
-                    "NaN".to_string()
-                } else if f.is_infinite() {
-                    if f > 0.0 {
-                        "Infinity".to_string()
-                    } else {
-                        "-Infinity".to_string()
-                    }
-                } else {
-                    f.to_string()
-                }
-            }
+            JSValue::Float(f) => float_text(f),
             JSValue::String(str_id) => self.strings.get(str_id).unwrap_or("").to_string(),
             JSValue::Object(_) => "[object Object]".to_string(),
             JSValue::Array(_) => "[object Array]".to_string(),
-            JSValue::Function(_) => "[object Function]".to_string(),
+            JSValue::Tuple(_) => "[object Tuple]".to_string(),
+            JSValue::Function(_) | JSValue::Native(_) => "[object Function]".to_string(),
             JSValue::Continuation(..) => "[cont Continuation]".to_string(),
             JSValue::Handler(_) => "[handler Handler]".to_string(),
         }
     }
 
     fn strict_equals(&self, a: JSValue, b: JSValue) -> bool {
+        debug_assert!(
+            !matches!((a, b), (JSValue::Tuple(_), JSValue::Tuple(_))),
+            "`equals` walks tuples, and no pattern literal is a tuple"
+        );
         match (a, b) {
             (JSValue::Unit, JSValue::Unit) => true,
             (JSValue::Bool(a), JSValue::Bool(b)) => a == b,
             (JSValue::Int(a), JSValue::Int(b)) => a == b,
             (JSValue::Float(a), JSValue::Float(b)) => a == b,
-            (JSValue::Int(a), JSValue::Float(b)) => (a as f64) == b,
-            (JSValue::Float(a), JSValue::Int(b)) => a == (b as f64),
             (JSValue::String(a), JSValue::String(b)) => a == b,
             (JSValue::Object(a), JSValue::Object(b)) => a == b,
             (JSValue::Array(a), JSValue::Array(b)) => a == b,
             (JSValue::Function(a), JSValue::Function(b)) => a == b,
+            (JSValue::Native(a), JSValue::Native(b)) => a == b,
             (JSValue::Continuation(a, ..), JSValue::Continuation(b, ..)) => a == b,
             (JSValue::Handler(a), JSValue::Handler(b)) => a == b,
             _ => false,
-        }
-    }
-
-    fn number_value(&self, n: f64) -> JSValue {
-        if n.fract() == 0.0 && n >= i32::MIN as f64 && n <= i32::MAX as f64 {
-            JSValue::Int(n as i32)
-        } else {
-            JSValue::Float(n)
         }
     }
 
@@ -1848,16 +1627,31 @@ impl CEKH {
     ) -> Result<()> {
         let arms = ast.get_arm_list(arms_start, arms_count);
 
-        for idx in (arms_idx as usize)..arms.len() {
-            let arm = &arms[idx];
-
-            if let Some(bindings) = self.match_pattern(arm.pattern, val, ast)? {
-                let match_env = self.envs.extend_with(env, bindings);
-                self.env = match_env;
-                self.control = Control::Expr(arm.body);
-                self.cont = k;
-                return Ok(());
+        for (arm, arms_idx) in arms.iter().zip(0..).skip(arms_idx as usize) {
+            let Some(bindings) = self.match_pattern(arm.pattern, val, ast)? else {
+                continue;
+            };
+            let match_env = self.envs.extend_with(env, bindings);
+            self.env = match_env;
+            match arm.guard {
+                None => {
+                    self.control = Control::Expr(arm.body);
+                    self.cont = k;
+                }
+                Some(guard) => {
+                    self.control = Control::Expr(guard);
+                    self.cont = self.conts.alloc(Kont::GuardK {
+                        scrutinee: val,
+                        arms_start,
+                        arms_idx,
+                        arms_count,
+                        match_env,
+                        env,
+                        k,
+                    });
+                }
             }
+            return Ok(());
         }
 
         Err(JSError::Message(format!(
@@ -1914,20 +1708,18 @@ impl CEKH {
                 };
 
                 let patterns = ast.get_pattern_list(elems_start, elems_count);
+                self.match_elements(patterns, elements, ast)
+            }
 
-                if patterns.len() != elements.len() {
+            Pattern::Tuple {
+                elems_start,
+                elems_count,
+            } => {
+                let JSValue::Tuple(id) = val else {
                     return Ok(None);
-                }
-
-                let mut all_bindings = HashMap::new();
-                for (pat_id, elem) in patterns.iter().zip(elements.iter()) {
-                    match self.match_pattern(*pat_id, *elem, ast)? {
-                        Some(bindings) => all_bindings.extend(bindings),
-                        None => return Ok(None),
-                    }
-                }
-
-                Ok(Some(all_bindings))
+                };
+                let patterns = ast.get_pattern_list(elems_start, elems_count);
+                self.match_elements(patterns, self.tuple_elements(id)?, ast)
             }
 
             Pattern::Object {
@@ -1964,6 +1756,25 @@ impl CEKH {
         }
     }
 
+    fn match_elements(
+        &self,
+        patterns: &[PatternId],
+        elements: &[JSValue],
+        ast: &AstArena,
+    ) -> Result<Option<HashMap<StrId, JSValue>>> {
+        if patterns.len() != elements.len() {
+            return Ok(None);
+        }
+        let mut all_bindings = HashMap::new();
+        for (pattern, element) in patterns.iter().zip(elements) {
+            match self.match_pattern(*pattern, *element, ast)? {
+                Some(bindings) => all_bindings.extend(bindings),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(all_bindings))
+    }
+
     fn eval_literal(&self, expr_id: ExprId, ast: &AstArena) -> Result<JSValue> {
         let expr = ast
             .get_expr(expr_id)
@@ -1973,10 +1784,7 @@ impl CEKH {
             Expr::Unit => Ok(JSValue::Unit),
             Expr::Bool(b) => Ok(JSValue::Bool(b)),
             Expr::Int(n) => Ok(JSValue::Int(n)),
-            Expr::Float(idx) => {
-                let f = ast.get_float(idx).unwrap_or(0.0);
-                Ok(JSValue::Float(f))
-            }
+            Expr::Float(f) => Ok(JSValue::Float(f)),
             Expr::String(str_id) => Ok(JSValue::String(str_id)),
             _ => Err(JSError::InternalError("Expected literal in pattern")),
         }
@@ -2159,17 +1967,6 @@ impl CEKH {
                 env,
                 k: new_k,
             },
-            Kont::CondK {
-                consequent,
-                alternate,
-                env,
-                ..
-            } => Kont::CondK {
-                consequent,
-                alternate,
-                env,
-                k: new_k,
-            },
             Kont::WhileK {
                 test, body, env, ..
             } => Kont::WhileK {
@@ -2186,54 +1983,68 @@ impl CEKH {
                 env,
                 k: new_k,
             },
-            Kont::ForTestK {
-                test,
-                update,
-                body,
-                env,
-                ..
-            } => Kont::ForTestK {
-                test,
-                update,
+            Kont::ForInK {
+                name, body, env, ..
+            } => Kont::ForInK {
+                name,
                 body,
                 env,
                 k: new_k,
             },
-            Kont::ForTestResultK {
-                test,
-                update,
+            Kont::ForInBodyK {
+                name,
+                body,
+                array,
+                next,
+                length,
+                env,
+                ..
+            } => Kont::ForInBodyK {
+                name,
+                body,
+                array,
+                next,
+                length,
+                env,
+                k: new_k,
+            },
+            Kont::RangeStartK {
+                name,
+                end,
                 body,
                 env,
                 ..
-            } => Kont::ForTestResultK {
-                test,
-                update,
+            } => Kont::RangeStartK {
+                name,
+                end,
                 body,
                 env,
                 k: new_k,
             },
-            Kont::ForBodyK {
-                test,
-                update,
+            Kont::RangeEndK {
+                name,
+                start,
                 body,
                 env,
                 ..
-            } => Kont::ForBodyK {
-                test,
-                update,
+            } => Kont::RangeEndK {
+                name,
+                start,
                 body,
                 env,
                 k: new_k,
             },
-            Kont::ForUpdateK {
-                test,
-                update,
+            Kont::RangeBodyK {
+                name,
+                next,
+                end,
                 body,
                 env,
                 ..
-            } => Kont::ForUpdateK {
-                test,
-                update,
+            } => Kont::RangeBodyK {
+                name,
+                next,
+                end,
                 body,
                 env,
                 k: new_k,
@@ -2268,14 +2079,16 @@ impl CEKH {
             },
             Kont::ReturnK { env, .. } => Kont::ReturnK { env, k: new_k },
             Kont::ReturnExprK { .. } => Kont::ReturnExprK { k: new_k },
-            Kont::ArrayK {
+            Kont::SequenceK {
+                kind,
                 done,
                 elems_start,
                 elems_idx,
                 elems_count,
                 env,
                 ..
-            } => Kont::ArrayK {
+            } => Kont::SequenceK {
+                kind,
                 done,
                 elems_start,
                 elems_idx,
@@ -2303,50 +2116,42 @@ impl CEKH {
                 env,
                 k: new_k,
             },
-            Kont::ConstK { name, env, .. } => Kont::ConstK {
-                name,
-                env,
-                k: new_k,
-            },
-            Kont::SeqK {
-                stmts_start,
-                stmts_idx,
-                stmts_count,
-                env,
-                ..
-            } => Kont::SeqK {
-                stmts_start,
-                stmts_idx,
-                stmts_count,
-                env,
-                k: new_k,
-            },
-            Kont::ExprStmtK { .. } => Kont::ExprStmtK { k: new_k },
             Kont::BlockK {
-                stmts_start,
+                block,
                 stmts_idx,
-                stmts_count,
-                final_expr,
                 env,
                 ..
             } => Kont::BlockK {
-                stmts_start,
+                block,
                 stmts_idx,
-                stmts_count,
-                final_expr,
                 env,
                 k: new_k,
             },
             Kont::MatchK {
                 arms_start,
-                arms_idx,
                 arms_count,
                 env,
                 ..
             } => Kont::MatchK {
                 arms_start,
+                arms_count,
+                env,
+                k: new_k,
+            },
+            Kont::GuardK {
+                scrutinee,
+                arms_start,
                 arms_idx,
                 arms_count,
+                match_env,
+                env,
+                ..
+            } => Kont::GuardK {
+                scrutinee,
+                arms_start,
+                arms_idx,
+                arms_count,
+                match_env,
                 env,
                 k: new_k,
             },
@@ -2390,48 +2195,24 @@ impl CEKH {
         };
         self.conts.alloc(new_kont)
     }
-
-    fn setup_builtins(&mut self) {
-        let mut math_obj = Object::new();
-
-        for native_fn in NativeFn::ALL {
-            let name_id = self.strings.intern(native_fn.name());
-            let fn_id = self.objects.alloc(Object::native_function(native_fn));
-            math_obj.properties.insert(
-                name_id,
-                Property::readonly(JSValue::Function(ObjId(fn_id.index() as u32))),
-            );
-        }
-
-        let pi_id = self.strings.intern("PI");
-        math_obj.properties.insert(
-            pi_id,
-            Property::readonly(JSValue::Float(std::f64::consts::PI)),
-        );
-
-        let e_id = self.strings.intern("E");
-        math_obj.properties.insert(
-            e_id,
-            Property::readonly(JSValue::Float(std::f64::consts::E)),
-        );
-
-        let math_id = self.objects.alloc(math_obj);
-        let math_name = self.strings.intern("Math");
-        let global = self.envs.global();
-        self.envs.define(
-            global,
-            math_name,
-            JSValue::Object(ObjId(math_id.index() as u32)),
-        );
-    }
 }
 
-/// The test of `if`, `while`, `for`, and `? :`.
+/// The test of an `if`, a `while`, or a match guard.
 fn condition(val: JSValue) -> Result<bool> {
     match val {
         JSValue::Bool(b) => Ok(b),
         _ => Err(JSError::Message(format!(
             "condition must be a boolean, got {}",
+            val.kind()
+        ))),
+    }
+}
+
+fn range_bound(val: JSValue) -> Result<i64> {
+    match val {
+        JSValue::Int(n) => Ok(n),
+        _ => Err(JSError::Message(format!(
+            "a range counts over i64, got {}",
             val.kind()
         ))),
     }
@@ -2448,21 +2229,55 @@ fn boolean_operand(op: BinaryOp, val: JSValue) -> Result<bool> {
     }
 }
 
-fn number_operand(op: UnaryOp, val: JSValue) -> Result<f64> {
-    val.as_float().ok_or_else(|| {
-        JSError::Message(format!(
-            "`{}` takes a number, got {}",
-            op.symbol(),
-            val.kind()
-        ))
-    })
+fn number_fault(op: UnaryOp, val: JSValue) -> JSError {
+    JSError::Message(format!(
+        "`{}` takes a number, got {}",
+        op.symbol(),
+        val.kind()
+    ))
 }
 
-fn number_operands(op: BinaryOp, left: JSValue, right: JSValue) -> Result<(f64, f64)> {
-    match (left.as_float(), right.as_float()) {
-        (Some(l), Some(r)) => Ok((l, r)),
+/// The integer part of `f`. The upper bound is 2^63 itself, excluded, because
+/// `i64::MAX as f64` rounds up to it and Rust's `as` would then saturate.
+fn truncate(f: f64) -> Result<i64> {
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if (-TWO_POW_63..TWO_POW_63).contains(&f) {
+        Ok(f as i64)
+    } else {
+        Err(JSError::Message(format!(
+            "{} does not fit i64",
+            float_text(f)
+        )))
+    }
+}
+
+/// Applies `op` to two operands of one number kind. `on_i64` returns `None`
+/// for a result that does not exist or does not fit.
+fn arithmetic(
+    op: BinaryOp,
+    left: JSValue,
+    right: JSValue,
+    on_i64: fn(i64, i64) -> Option<i64>,
+    on_f64: fn(f64, f64) -> f64,
+) -> Result<JSValue> {
+    match (left, right) {
+        (JSValue::Int(l), JSValue::Int(r)) => on_i64(l, r).map(JSValue::Int).ok_or_else(|| {
+            let divides = matches!(op, BinaryOp::Div | BinaryOp::Mod);
+            let fault = if divides && r == 0 {
+                "division by zero"
+            } else {
+                "i64 overflow"
+            };
+            JSError::Message(format!("{fault} in {l} {} {r}", op.symbol()))
+        }),
+        (JSValue::Float(l), JSValue::Float(r)) => Ok(JSValue::Float(on_f64(l, r))),
+        _ if op == BinaryOp::Add => Err(JSError::Message(format!(
+            "cannot add {} and {}",
+            left.kind(),
+            right.kind()
+        ))),
         _ => Err(JSError::Message(format!(
-            "`{}` takes numbers, got {} and {}",
+            "`{}` takes two i64 or two f64, got {} and {}",
             op.symbol(),
             left.kind(),
             right.kind()
@@ -2470,36 +2285,30 @@ fn number_operands(op: BinaryOp, left: JSValue, right: JSValue) -> Result<(f64, 
     }
 }
 
-fn int_operands(op: BinaryOp, left: JSValue, right: JSValue) -> Result<(i32, i32)> {
-    number_operands(op, left, right).map(|(l, r)| (l as i32, r as i32))
-}
-
 /// The array slot that `key` names, if it lies in `0..limit`. Reads pass the
 /// length as the limit. Writes pass the length plus one, so writing at the
 /// length appends and there are no holes.
 fn array_slot(key: JSValue, len: usize, limit: usize) -> Result<usize> {
-    let index = match key {
-        JSValue::Int(n) => f64::from(n),
-        JSValue::Float(f) if f.fract() == 0.0 => f,
-        JSValue::Float(f) => {
-            return Err(JSError::Message(format!(
-                "array index must be an integer, got {f}"
-            )));
-        }
-        _ => {
-            return Err(JSError::Message(format!(
-                "array index must be an integer, got {}",
-                key.kind()
-            )));
-        }
+    let JSValue::Int(index) = key else {
+        return Err(JSError::Message(format!(
+            "array index must be an i64, got {}",
+            key.kind()
+        )));
     };
-    if index >= 0.0 && index < limit as f64 {
-        Ok(index as usize)
-    } else {
-        Err(JSError::Message(format!(
-            "index {index} is out of range for an array of length {len}"
-        )))
-    }
+    usize::try_from(index)
+        .ok()
+        .filter(|slot| *slot < limit)
+        .ok_or_else(|| {
+            JSError::Message(format!(
+                "index {index} is out of range for an array of length {len}"
+            ))
+        })
+}
+
+fn length_value(length: usize) -> Result<JSValue> {
+    i64::try_from(length)
+        .map(JSValue::Int)
+        .map_err(|_| JSError::InternalError("length does not fit i64"))
 }
 
 fn object_key(key: JSValue) -> Result<StrId> {
@@ -2544,10 +2353,10 @@ mod fuel_slice_tests {
             crate::ast::AstArena::new(),
         )
         .unwrap();
-        let (arena, strings) = parser.parse_program().unwrap();
-        rt.interpreter.strings = strings;
-        rt.interpreter.fresh_exec_setup(&arena);
-        (rt.interpreter, arena)
+        let program = parser.parse_program().unwrap();
+        rt.interpreter.strings = program.strings;
+        rt.interpreter.fresh_exec_setup(&program.arena);
+        (rt.interpreter, program.arena)
     }
 
     #[test]
@@ -2569,7 +2378,7 @@ mod fuel_slice_tests {
 
     #[test]
     fn infinite_loop_preempts_at_exactly_allowance() {
-        let (mut interp, ast) = setup("while (true) { let x = 1; }");
+        let (mut interp, ast) = setup("while true { let x = 1; }");
         let out = interp.run(&ast, 500).unwrap();
         assert!(matches!(out, Outcome::Preempted));
         assert_eq!(interp.steps_spent, 500);
@@ -2577,8 +2386,8 @@ mod fuel_slice_tests {
 
     #[test]
     fn spent_is_deterministic_across_identical_runs() {
-        let (mut a, ast_a) = setup("let x = 0; while (x < 10) { x = x + 1; }");
-        let (mut b, ast_b) = setup("let x = 0; while (x < 10) { x = x + 1; }");
+        let (mut a, ast_a) = setup("let mut x = 0; while x < 10 { x = x + 1; }");
+        let (mut b, ast_b) = setup("let mut x = 0; while x < 10 { x = x + 1; }");
         a.run(&ast_a, 1_000_000).unwrap();
         b.run(&ast_b, 1_000_000).unwrap();
         assert_eq!(a.steps_spent, b.steps_spent);

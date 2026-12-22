@@ -1,6 +1,9 @@
 //! Error types
 
+use std::borrow::Cow;
 use std::fmt;
+
+use crate::span::LineCol;
 
 pub type Result<T> = std::result::Result<T, JSError>;
 
@@ -20,7 +23,7 @@ pub enum JSError {
 
 #[derive(Debug, Clone)]
 pub struct SyntaxError {
-    pub message: &'static str,
+    pub message: Cow<'static, str>,
     pub line: u32,
     pub column: u32,
 }
@@ -41,18 +44,18 @@ pub struct RangeError {
 }
 
 impl JSError {
-    pub fn syntax(message: &'static str, line: u32, column: u32) -> Self {
+    pub fn syntax(message: impl Into<Cow<'static, str>>, at: LineCol) -> Self {
         JSError::SyntaxError(SyntaxError {
-            message,
-            line,
-            column,
+            message: message.into(),
+            line: at.line,
+            column: at.column,
         })
     }
 
     /// SyntaxError without location info
     pub fn syntax_error(message: &'static str) -> Self {
         JSError::SyntaxError(SyntaxError {
-            message,
+            message: Cow::Borrowed(message),
             line: 0,
             column: 0,
         })

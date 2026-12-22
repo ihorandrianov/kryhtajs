@@ -1,9 +1,9 @@
-//! JavaScript value representation
+//! Value representation
 
 use std::fmt;
 
 use crate::arena::ArenaId;
-use crate::object::Object;
+use crate::object::{NativeFn, Object};
 use crate::string_pool::StrId;
 use crate::{ContId, EnvId, HandlerId};
 
@@ -28,27 +28,32 @@ pub enum JSValue {
     /// The unit value, written `()`.
     Unit,
     Bool(bool),
-    Int(i32),
+    Int(i64),
     Float(f64),
     String(StrId),
     Object(ObjId),
     Function(ObjId),
+    /// A builtin function, such as `Math::floor`.
+    Native(NativeFn),
     Array(ObjId),
+    Tuple(ObjId),
     Handler(HandlerId),
     /// Captured stack, its environment, and the HandlerK that caught the
     /// effect. Resume rebuilds the stack up to and including that handler.
     Continuation(ContId, EnvId, ContId),
 }
 
-/// What the operators tell apart. `Int` and `Float` are one kind, `number`.
+/// What the operators tell apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Unit,
     Boolean,
-    Number,
+    I64,
+    F64,
     String,
     Object,
     Array,
+    Tuple,
     Function,
     Handler,
     Continuation,
@@ -59,10 +64,12 @@ impl fmt::Display for Kind {
         f.write_str(match self {
             Kind::Unit => "unit",
             Kind::Boolean => "boolean",
-            Kind::Number => "number",
+            Kind::I64 => "i64",
+            Kind::F64 => "f64",
             Kind::String => "string",
             Kind::Object => "object",
             Kind::Array => "array",
+            Kind::Tuple => "tuple",
             Kind::Function => "function",
             Kind::Handler => "handler",
             Kind::Continuation => "continuation",
@@ -75,11 +82,13 @@ impl JSValue {
         match self {
             JSValue::Unit => Kind::Unit,
             JSValue::Bool(_) => Kind::Boolean,
-            JSValue::Int(_) | JSValue::Float(_) => Kind::Number,
+            JSValue::Int(_) => Kind::I64,
+            JSValue::Float(_) => Kind::F64,
             JSValue::String(_) => Kind::String,
             JSValue::Object(_) => Kind::Object,
             JSValue::Array(_) => Kind::Array,
-            JSValue::Function(_) => Kind::Function,
+            JSValue::Tuple(_) => Kind::Tuple,
+            JSValue::Function(_) | JSValue::Native(_) => Kind::Function,
             JSValue::Handler(_) => Kind::Handler,
             JSValue::Continuation(..) => Kind::Continuation,
         }
@@ -87,12 +96,15 @@ impl JSValue {
 
     pub fn as_object(&self) -> Option<ObjId> {
         match self {
-            JSValue::Object(id) | JSValue::Array(id) | JSValue::Function(id) => Some(*id),
+            JSValue::Object(id)
+            | JSValue::Array(id)
+            | JSValue::Tuple(id)
+            | JSValue::Function(id) => Some(*id),
             _ => None,
         }
     }
 
-    pub fn as_int(&self) -> Option<i32> {
+    pub fn as_int(&self) -> Option<i64> {
         match self {
             JSValue::Int(n) => Some(*n),
             _ => None,
@@ -102,7 +114,6 @@ impl JSValue {
     pub fn as_float(&self) -> Option<f64> {
         match self {
             JSValue::Float(f) => Some(*f),
-            JSValue::Int(n) => Some(*n as f64),
             _ => None,
         }
     }
@@ -121,18 +132,25 @@ impl From<bool> for JSValue {
     }
 }
 
-impl From<i32> for JSValue {
-    fn from(n: i32) -> Self {
+impl From<i64> for JSValue {
+    fn from(n: i64) -> Self {
         JSValue::Int(n)
+    }
+}
+
+/// The text of an `f64`, which always has a point or an exponent, so that it
+/// never reads as an `i64`. `{}` would print `2.0` as `2`.
+pub(crate) fn float_text(f: f64) -> String {
+    if f.is_infinite() {
+        let sign = if f < 0.0 { "-" } else { "" };
+        format!("{sign}Infinity")
+    } else {
+        format!("{f:?}")
     }
 }
 
 impl From<f64> for JSValue {
     fn from(f: f64) -> Self {
-        if f.fract() == 0.0 && f >= i32::MIN as f64 && f <= i32::MAX as f64 {
-            JSValue::Int(f as i32)
-        } else {
-            JSValue::Float(f)
-        }
+        JSValue::Float(f)
     }
 }

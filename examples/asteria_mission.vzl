@@ -8,7 +8,7 @@
 //   - the entire mission checkpoints immediately before launch
 //
 // Run the original timeline:
-//   cargo run --bin vuzol examples/asteria_mission.js
+//   cargo run --bin vuzol examples/asteria_mission.vzl
 //
 // Resume the alternate timeline from the launch checkpoint:
 //   cargo run --bin vuzol -- --resume asteria-mission.snap
@@ -27,8 +27,8 @@ let mission = {
 
 // The probe algorithm knows only that it can perform sensor effects.
 // Its hardware is supplied by the handler below it.
-function surveyProbe(name, distance, radiation, calibration) {
-    return handle {
+fn surveyProbe(name: str, distance: i64, radiation: i64, calibration: i64) {
+    handle {
         perform Telemetry!(name, "link established");
         let raw = perform ReadField!(distance, radiation);
         let score = perform Calibrate!(raw, calibration);
@@ -41,39 +41,35 @@ function surveyProbe(name, distance, radiation, calibration) {
             perform Print!("  [probe", probe, "]", message);
             resume(())
         }
-    };
+    }
 }
 
 perform Print!("Deploying autonomous survey wing...");
 
-let auroraFiber = perform Fork!(function() {
-    return surveyProbe("AURORA", 18, 4, 9);
-});
+let auroraFiber = perform Fork!(|| surveyProbe("AURORA", 18, 4, 9));
 
-let borealisFiber = perform Fork!(function() {
-    return surveyProbe("BOREALIS", 23, 2, 14);
-});
+let borealisFiber = perform Fork!(|| surveyProbe("BOREALIS", 23, 2, 14));
 
 // This probe represents a real fault: no handler catches an unknown effect.
 // The child fiber dies, while mission control continues safely.
-let chimeraFiber = perform Fork!(function() {
+let chimeraFiber = perform Fork!(|| {
     perform Print!("  [probe CHIMERA ] link established");
-    return perform CorruptedSensorBus!("CHIMERA");
+    perform CorruptedSensorBus!("CHIMERA")
 });
 
 let auroraFate = perform Join!(auroraFiber);
 let borealisFate = perform Join!(borealisFiber);
 let chimeraFate = perform Join!(chimeraFiber);
 
-let aurora = match (auroraFate) {
+let aurora = match auroraFate {
     {ok} => ok,
     {err} => { probe: "AURORA", score: 0, status: "LOST" }
 };
-let borealis = match (borealisFate) {
+let borealis = match borealisFate {
     {ok} => ok,
     {err} => { probe: "BOREALIS", score: 0, status: "LOST" }
 };
-let chimeraStatus = match (chimeraFate) {
+let chimeraStatus = match chimeraFate {
     {ok} => "NOMINAL",
     {err} => "CONTAINED FAILURE"
 };
@@ -84,7 +80,7 @@ perform Print!("  AURORA   score:", aurora.score, "status:", aurora.status);
 perform Print!("  BOREALIS score:", borealis.score, "status:", borealis.status);
 perform Print!("  CHIMERA  status:", chimeraStatus);
 
-if (aurora.score >= borealis.score) {
+if aurora.score >= borealis.score {
     mission.route = "AURORA CORRIDOR";
     mission.confidence = aurora.score;
 } else {
@@ -103,15 +99,15 @@ let timeline = perform Snapshot!("asteria-mission.snap");
 
 perform Print!("");
 perform Print!("Checkpoint timeline:", timeline);
-if (timeline == "restored") {
+if timeline == "restored" {
     perform Print!("Recovery control has assumed command.");
 } else {
     perform Print!("Primary control has committed the checkpoint.");
 }
 
 mission.phase = "LAUNCH";
-let countdown = 3;
-while (countdown > 0) {
+let mut countdown = 3;
+while countdown > 0 {
     perform Print!("T minus", countdown);
     countdown = countdown - 1;
 }

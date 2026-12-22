@@ -25,16 +25,6 @@ impl ExprId {
 }
 
 impl StmtId {
-    pub const NONE: StmtId = StmtId(u32::MAX);
-
-    pub fn is_none(self) -> bool {
-        self.0 == u32::MAX
-    }
-
-    pub fn is_some(self) -> bool {
-        self.0 != u32::MAX
-    }
-
     pub fn index(self) -> usize {
         self.0 as usize
     }
@@ -44,16 +34,6 @@ impl StmtId {
 pub struct PatternId(pub u32);
 
 impl PatternId {
-    pub const NONE: PatternId = PatternId(u32::MAX);
-
-    pub fn is_none(self) -> bool {
-        self.0 == u32::MAX
-    }
-
-    pub fn is_some(self) -> bool {
-        self.0 != u32::MAX
-    }
-
     pub fn index(self) -> usize {
         self.0 as usize
     }
@@ -70,6 +50,8 @@ pub enum Pattern {
     Var(StrId),
     /// Array destructuring: [a, b, c]
     Array { elems_start: u32, elems_count: u16 },
+    /// Tuple destructuring: (a, b)
+    Tuple { elems_start: u32, elems_count: u16 },
     /// Object destructuring: {x, y: pat}
     Object {
         fields_start: u32,
@@ -90,14 +72,15 @@ pub struct PatternField {
     pub pattern: PatternId,
 }
 
-/// Match arm: pattern => body
-#[derive(Debug, Clone, Copy, Default)]
+/// Match arm: pattern if guard => body
+#[derive(Debug, Clone, Copy)]
 pub struct MatchArm {
     pub pattern: PatternId,
+    pub guard: Option<ExprId>,
     pub body: ExprId,
 }
 
-/// Effect handler clause: EffectName!(params, resume) => body
+/// Effect handler clause: EffectName!(params, resume) -> body
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EffectClause {
     pub effect: StrId,     // effect name (e.g., "Get")
@@ -114,7 +97,6 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
-    Pow,
     Eq,
     Ne,
     Lt,
@@ -123,12 +105,6 @@ pub enum BinaryOp {
     Ge,
     And,
     Or,
-    BitAnd,
-    BitOr,
-    BitXor,
-    Shl,
-    Shr,
-    UShr,
 }
 
 impl BinaryOp {
@@ -139,7 +115,6 @@ impl BinaryOp {
             BinaryOp::Mul => "*",
             BinaryOp::Div => "/",
             BinaryOp::Mod => "%",
-            BinaryOp::Pow => "**",
             BinaryOp::Eq => "==",
             BinaryOp::Ne => "!=",
             BinaryOp::Lt => "<",
@@ -148,12 +123,6 @@ impl BinaryOp {
             BinaryOp::Ge => ">=",
             BinaryOp::And => "&&",
             BinaryOp::Or => "||",
-            BinaryOp::BitAnd => "&",
-            BinaryOp::BitOr => "|",
-            BinaryOp::BitXor => "^",
-            BinaryOp::Shl => "<<",
-            BinaryOp::Shr => ">>",
-            BinaryOp::UShr => ">>>",
         }
     }
 }
@@ -163,6 +132,8 @@ impl BinaryOp {
 pub enum UnaryOp {
     Neg,
     Not,
+    ToI64,
+    ToF64,
 }
 
 impl UnaryOp {
@@ -170,19 +141,34 @@ impl UnaryOp {
         match self {
             UnaryOp::Neg => "-",
             UnaryOp::Not => "!",
+            UnaryOp::ToI64 => "as i64",
+            UnaryOp::ToF64 => "as f64",
         }
     }
 }
 
+/// Statements, then the expression the block ends in. A block that ends in no
+/// expression is `()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Block {
+    pub stmts_start: u32,
+    pub stmts_count: u32,
+    pub value: Option<ExprId>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Expr {
-    Empty,
     Unit,
     Bool(bool),
-    Int(i32),
-    Float(u32),
+    Int(i64),
+    Float(f64),
     String(StrId),
     Identifier(StrId),
+    /// `Math::floor`
+    Path {
+        scope: StrId,
+        name: StrId,
+    },
     Binary {
         op: BinaryOp,
         left: ExprId,
@@ -191,12 +177,6 @@ pub enum Expr {
     Unary {
         op: UnaryOp,
         operand: ExprId,
-    },
-    /// `++x`, `x++`, `--x`, `x--`. Only a variable can be updated.
-    Update {
-        name: StrId,
-        is_pre: bool,
-        is_inc: bool,
     },
     Call {
         callee: ExprId,
@@ -211,16 +191,17 @@ pub enum Expr {
         object: ExprId,
         index: ExprId,
     },
+    /// The target is an `Identifier`, a `Member` or an `Index`.
     Assign {
         target: ExprId,
         value: ExprId,
     },
-    Conditional {
-        test: ExprId,
-        consequent: ExprId,
-        alternate: ExprId,
-    },
     Array {
+        elems_start: u32,
+        elems_count: u16,
+    },
+    /// Never empty: `()` is `Unit`.
+    Tuple {
         elems_start: u32,
         elems_count: u16,
     },
@@ -228,11 +209,17 @@ pub enum Expr {
         props_start: u32,
         props_count: u16,
     },
-    Function {
-        name: StrId,
+    /// `Point { x: 1 }`. The head is an `Identifier` or a `Path`.
+    Struct {
+        head: ExprId,
+        props_start: u32,
+        props_count: u16,
+    },
+    /// `|a, b| body`
+    Closure {
         params_start: u32,
         params_count: u16,
-        body: StmtId,
+        body: ExprId,
     },
     Handler {
         clauses_start: u32,
@@ -240,20 +227,33 @@ pub enum Expr {
         return_param: StrId, // parameter name for return clause (StrId::NONE if no return)
         return_body: ExprId, // ExprId::NONE if no return clause
     },
-    Arrow {
-        params_start: u32,
-        params_count: u16,
+    Block(Block),
+    If {
+        test: ExprId,
+        consequent: ExprId,
+        alternate: Option<ExprId>,
+    },
+    While {
+        test: ExprId,
         body: ExprId,
-        is_block: bool,
     },
-    /// Block expression: { stmts; final_expr }
-    /// Evaluates statements in order, returns final expression's value
-    Block {
-        stmts_start: u32,
-        stmts_count: u32,
-        final_expr: ExprId, // ExprId::NONE means ()
+    /// `for name in iter body`
+    ForIn {
+        name: StrId,
+        iter: ExprId,
+        body: ExprId,
     },
-    /// Match expression: match (scrutinee) { arms }
+    /// `for name in start..end body`
+    ForRange {
+        name: StrId,
+        start: ExprId,
+        end: ExprId,
+        body: ExprId,
+    },
+    Return(Option<ExprId>),
+    Break,
+    Continue,
+    /// Match expression: match scrutinee { arms }
     Match {
         scrutinee: ExprId,
         arms_start: u32,
@@ -279,12 +279,6 @@ pub enum Expr {
     },
 }
 
-impl Default for Expr {
-    fn default() -> Self {
-        Expr::Empty
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PropEntry {
     pub key: StrId,
@@ -293,54 +287,20 @@ pub struct PropEntry {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Stmt {
-    Empty,
     Expr(ExprId),
     Let {
         name: StrId,
         init: ExprId,
     },
-    Const {
-        name: StrId,
-        init: ExprId,
-    },
-    If {
-        test: ExprId,
-        consequent: StmtId,
-        alternate: StmtId,
-    },
-    While {
-        test: ExprId,
-        body: StmtId,
-    },
-    For {
-        init: StmtId,
-        test: ExprId,
-        update: ExprId,
-        body: StmtId,
-    },
-    Block {
-        stmts_start: u32,
-        stmts_count: u32,
-    },
-    Declarations {
-        stmts_start: u32,
-        stmts_count: u32,
-    },
-    Return(ExprId),
-    Break,
-    Continue,
-    Function {
+    Fn {
         name: StrId,
         params_start: u32,
         params_count: u16,
-        body: StmtId,
+        body: ExprId,
     },
-}
-
-impl Default for Stmt {
-    fn default() -> Self {
-        Stmt::Empty
-    }
+    /// `struct`, `enum` or `effect`. Nothing runs, so the content is only in
+    /// the parse's `Surface`.
+    Declaration,
 }
 
 #[derive(Clone)]
@@ -356,9 +316,8 @@ pub struct AstArena {
     pub pattern_fields: Vec<PatternField>,
     pub arms: Vec<MatchArm>,
     pub effect_clauses: Vec<EffectClause>,
-    pub floats: Vec<f64>,
-    pub root_start: u32,
-    pub root_count: u32,
+    /// The program that was parsed last.
+    pub root: Block,
 }
 
 impl AstArena {
@@ -375,9 +334,7 @@ impl AstArena {
             pattern_fields: Vec::new(),
             arms: Vec::new(),
             effect_clauses: Vec::new(),
-            floats: Vec::new(),
-            root_start: 0,
-            root_count: 0,
+            root: Block::default(),
         }
     }
 
@@ -401,25 +358,7 @@ impl AstArena {
     }
 
     pub fn get_stmt(&self, id: StmtId) -> Option<Stmt> {
-        if id.is_none() {
-            return None;
-        }
         self.stmts.get(id.index()).copied()
-    }
-
-    pub fn add_float(&mut self, f: f64) -> u32 {
-        for (i, existing) in self.floats.iter().enumerate() {
-            if *existing == f || (existing.is_nan() && f.is_nan()) {
-                return i as u32;
-            }
-        }
-        let id = self.floats.len() as u32;
-        self.floats.push(f);
-        id
-    }
-
-    pub fn get_float(&self, idx: u32) -> Option<f64> {
-        self.floats.get(idx as usize).copied()
     }
 
     pub fn start_expr_list(&self) -> u32 {
@@ -501,9 +440,6 @@ impl AstArena {
     }
 
     pub fn get_pattern(&self, id: PatternId) -> Option<Pattern> {
-        if id.is_none() {
-            return None;
-        }
         self.patterns.get(id.index()).copied()
     }
 
@@ -547,8 +483,8 @@ impl AstArena {
         self.arms.len() as u32
     }
 
-    pub fn push_arm(&mut self, pattern: PatternId, body: ExprId) {
-        self.arms.push(MatchArm { pattern, body });
+    pub fn push_arm(&mut self, arm: MatchArm) {
+        self.arms.push(arm);
     }
 
     pub fn get_arm_list(&self, start: u32, count: u16) -> &[MatchArm] {
@@ -602,9 +538,7 @@ impl AstArena {
         self.pattern_fields.clear();
         self.arms.clear();
         self.effect_clauses.clear();
-        self.floats.clear();
-        self.root_start = 0;
-        self.root_count = 0;
+        self.root = Block::default();
     }
 }
 

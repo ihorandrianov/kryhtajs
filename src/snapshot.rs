@@ -6,11 +6,11 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::arena::Arena;
 use crate::ast::{
-    AstArena, BinaryOp, EffectClause, Expr, ExprId, MatchArm, Pattern, PatternField, PatternId,
+    AstArena, BinaryOp, Block, EffectClause, Expr, ExprId, MatchArm, Pattern, PatternField, PatternId,
     PropEntry, Stmt, StmtId, UnaryOp,
 };
 use crate::cekh::{CEKH, Control};
-use crate::cont::{ContArena, Kont};
+use crate::cont::{ContArena, Kont, SequenceKind};
 use crate::env::{Env, EnvArena, EnvId};
 use crate::error::{JSError, Result};
 use crate::fuel::Meters;
@@ -55,7 +55,7 @@ impl ByteWriter {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    pub fn i32(&mut self, v: i32) {
+    pub fn i64(&mut self, v: i64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -112,8 +112,8 @@ impl<'a> ByteReader<'a> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
 
-    pub fn i32(&mut self) -> Result<i32> {
-        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    pub fn i64(&mut self) -> Result<i64> {
+        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
 
     pub fn f64(&mut self) -> Result<f64> {
@@ -149,7 +149,7 @@ fn write_value(w: &mut ByteWriter, v: JSValue) {
         }
         JSValue::Int(n) => {
             w.u8(3);
-            w.i32(n);
+            w.i64(n);
         }
         JSValue::Float(f) => {
             w.u8(4);
@@ -171,6 +171,10 @@ fn write_value(w: &mut ByteWriter, v: JSValue) {
             w.u8(8);
             w.u32(o.0);
         }
+        JSValue::Tuple(o) => {
+            w.u8(12);
+            w.u32(o.0);
+        }
         JSValue::Handler(h) => {
             w.u8(9);
             w.u32(h.index() as u32);
@@ -181,6 +185,10 @@ fn write_value(w: &mut ByteWriter, v: JSValue) {
             w.u32(e.index() as u32);
             w.u32(h.index() as u32);
         }
+        JSValue::Native(native) => {
+            w.u8(11);
+            w.u8(native as u8);
+        }
     }
 }
 
@@ -188,7 +196,7 @@ fn read_value(r: &mut ByteReader) -> Result<JSValue> {
     Ok(match r.u8()? {
         0 => JSValue::Unit,
         2 => JSValue::Bool(r.bool_()?),
-        3 => JSValue::Int(r.i32()?),
+        3 => JSValue::Int(r.i64()?),
         4 => JSValue::Float(r.f64()?),
         5 => JSValue::String(StrId(r.u32()?)),
         6 => JSValue::Object(ObjId(r.u32()?)),
@@ -201,6 +209,8 @@ fn read_value(r: &mut ByteReader) -> Result<JSValue> {
             let h = ContId::new(r.u32()?);
             JSValue::Continuation(k, e, h)
         }
+        11 => JSValue::Native(read_native_fn(r.u8()?)?),
+        12 => JSValue::Tuple(ObjId(r.u32()?)),
         tag => return Err(JSError::Message(format!("snapshot: bad value tag {tag}"))),
     })
 }
@@ -232,7 +242,7 @@ pub(crate) fn write_host_value(w: &mut ByteWriter, v: &HostValue) {
         }
         HostValue::Int(n) => {
             w.u8(3);
-            w.i32(*n);
+            w.i64(*n);
         }
         HostValue::Float(f) => {
             w.u8(4);
@@ -257,6 +267,13 @@ pub(crate) fn write_host_value(w: &mut ByteWriter, v: &HostValue) {
                 write_host_value(w, value);
             }
         }
+        HostValue::Tuple(items) => {
+            w.u8(8);
+            w.u32(items.len() as u32);
+            for item in items {
+                write_host_value(w, item);
+            }
+        }
     }
 }
 
@@ -279,16 +296,20 @@ fn read_host_value_at(r: &mut ByteReader, depth: u32) -> Result<HostValue> {
     Ok(match r.u8()? {
         0 => HostValue::Unit,
         2 => HostValue::Bool(r.bool_()?),
-        3 => HostValue::Int(r.i32()?),
+        3 => HostValue::Int(r.i64()?),
         4 => HostValue::Float(r.f64()?),
         5 => HostValue::Str(r.str_()?),
-        6 => {
+        tag @ (6 | 8) => {
             let n = r.u32()? as usize;
             let mut items = Vec::with_capacity(n.min(1 << 16));
             for _ in 0..n {
                 items.push(read_host_value_at(r, depth + 1)?);
             }
-            HostValue::Array(items)
+            if tag == 6 {
+                HostValue::Array(items)
+            } else {
+                HostValue::Tuple(items)
+            }
         }
         7 => {
             let n = r.u32()? as usize;
@@ -338,6 +359,20 @@ fn read_opt_u32(r: &mut ByteReader) -> Result<Option<u32>> {
     Ok(if r.bool_()? { Some(r.u32()?) } else { None })
 }
 
+fn write_block(w: &mut ByteWriter, block: &Block) {
+    w.u32(block.stmts_start);
+    w.u32(block.stmts_count);
+    write_opt_u32(w, block.value.map(|value| value.0));
+}
+
+fn read_block(r: &mut ByteReader) -> Result<Block> {
+    Ok(Block {
+        stmts_start: r.u32()?,
+        stmts_count: r.u32()?,
+        value: read_opt_u32(r)?.map(ExprId),
+    })
+}
+
 fn write_object(w: &mut ByteWriter, obj: &Object) {
     w.u32(obj.properties.len() as u32);
     for (key, prop) in &obj.properties {
@@ -354,12 +389,15 @@ fn write_object(w: &mut ByteWriter, obj: &Object) {
             w.u8(1);
             write_seq_values(w, &a.elements);
         }
+        ObjectKind::Tuple(elements) => {
+            w.u8(4);
+            write_seq_values(w, elements);
+        }
         ObjectKind::Function(f) => {
             w.u8(2);
             w.u32(f.params_start);
             w.u16(f.params_count);
             w.u32(f.body.0);
-            write_opt_u32(w, f.expr_body.map(|e| e.0));
             w.u32(f.env.index() as u32);
             write_opt_u32(w, f.name.map(|n| n.0));
         }
@@ -368,10 +406,6 @@ fn write_object(w: &mut ByteWriter, obj: &Object) {
             w.u32(b.target.0);
             write_value(w, b.this_arg);
             write_seq_values(w, &b.bound_args);
-        }
-        ObjectKind::NativeFunction(nf) => {
-            w.u8(4);
-            w.u8(*nf as u8);
         }
     }
 }
@@ -428,15 +462,13 @@ fn read_object(r: &mut ByteReader) -> Result<Object> {
         2 => {
             let params_start = r.u32()?;
             let params_count = r.u16()?;
-            let body = StmtId(r.u32()?);
-            let expr_body = read_opt_u32(r)?.map(ExprId);
+            let body = ExprId(r.u32()?);
             let env = EnvId::new(r.u32()?);
             let name = read_opt_u32(r)?.map(StrId);
             ObjectKind::Function(FunctionData {
                 params_start,
                 params_count,
                 body,
-                expr_body,
                 env,
                 name,
             })
@@ -452,8 +484,11 @@ fn read_object(r: &mut ByteReader) -> Result<Object> {
             })
         }
         4 => {
-            let tag = r.u8()?;
-            ObjectKind::NativeFunction(read_native_fn(tag)?)
+            let elements = read_seq_values(r)?;
+            if elements.is_empty() {
+                return Err(JSError::Message("snapshot: empty tuple object".to_string()));
+            }
+            ObjectKind::Tuple(elements.into_boxed_slice())
         }
         tag => {
             return Err(JSError::Message(format!(
@@ -461,9 +496,9 @@ fn read_object(r: &mut ByteReader) -> Result<Object> {
             )));
         }
     };
-    if matches!(kind, ObjectKind::Array(_)) && !properties.is_empty() {
+    if matches!(kind, ObjectKind::Array(_) | ObjectKind::Tuple(_)) && !properties.is_empty() {
         return Err(JSError::Message(
-            "snapshot: array with named properties".to_string(),
+            "snapshot: array or tuple with named properties".to_string(),
         ));
     }
     Ok(Object {
@@ -688,21 +723,14 @@ fn read_binary_op(r: &mut ByteReader) -> Result<BinaryOp> {
         2 => BinaryOp::Mul,
         3 => BinaryOp::Div,
         4 => BinaryOp::Mod,
-        5 => BinaryOp::Pow,
-        6 => BinaryOp::Eq,
-        7 => BinaryOp::Ne,
-        8 => BinaryOp::Lt,
-        9 => BinaryOp::Le,
-        10 => BinaryOp::Gt,
-        11 => BinaryOp::Ge,
-        12 => BinaryOp::And,
-        13 => BinaryOp::Or,
-        14 => BinaryOp::BitAnd,
-        15 => BinaryOp::BitOr,
-        16 => BinaryOp::BitXor,
-        17 => BinaryOp::Shl,
-        18 => BinaryOp::Shr,
-        19 => BinaryOp::UShr,
+        5 => BinaryOp::Eq,
+        6 => BinaryOp::Ne,
+        7 => BinaryOp::Lt,
+        8 => BinaryOp::Le,
+        9 => BinaryOp::Gt,
+        10 => BinaryOp::Ge,
+        11 => BinaryOp::And,
+        12 => BinaryOp::Or,
         tag => {
             return Err(JSError::Message(format!(
                 "snapshot: bad binary op tag {tag}"
@@ -719,9 +747,23 @@ fn read_unary_op(r: &mut ByteReader) -> Result<UnaryOp> {
     Ok(match r.u8()? {
         0 => UnaryOp::Neg,
         1 => UnaryOp::Not,
+        2 => UnaryOp::ToI64,
+        3 => UnaryOp::ToF64,
         tag => {
             return Err(JSError::Message(format!(
                 "snapshot: bad unary op tag {tag}"
+            )));
+        }
+    })
+}
+
+fn read_sequence_kind(r: &mut ByteReader) -> Result<SequenceKind> {
+    Ok(match r.u8()? {
+        0 => SequenceKind::Array,
+        1 => SequenceKind::Tuple,
+        tag => {
+            return Err(JSError::Message(format!(
+                "snapshot: bad sequence kind tag {tag}"
             )));
         }
     })
@@ -833,19 +875,7 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
         } => {
             w.u8(17);
             w.u32(consequent.0);
-            w.u32(alternate.0);
-            w.u32(env.index() as u32);
-            w.u32(k.index() as u32);
-        }
-        Kont::CondK {
-            consequent,
-            alternate,
-            env,
-            k,
-        } => {
-            w.u8(18);
-            w.u32(consequent.0);
-            w.u32(alternate.0);
+            write_opt_u32(w, alternate.map(|e| e.0));
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
         }
@@ -859,62 +889,6 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
         Kont::WhileBodyK { test, body, env, k } => {
             w.u8(20);
             w.u32(test.0);
-            w.u32(body.0);
-            w.u32(env.index() as u32);
-            w.u32(k.index() as u32);
-        }
-        Kont::ForTestK {
-            test,
-            update,
-            body,
-            env,
-            k,
-        } => {
-            w.u8(21);
-            w.u32(test.0);
-            w.u32(update.0);
-            w.u32(body.0);
-            w.u32(env.index() as u32);
-            w.u32(k.index() as u32);
-        }
-        Kont::ForTestResultK {
-            test,
-            update,
-            body,
-            env,
-            k,
-        } => {
-            w.u8(22);
-            w.u32(test.0);
-            w.u32(update.0);
-            w.u32(body.0);
-            w.u32(env.index() as u32);
-            w.u32(k.index() as u32);
-        }
-        Kont::ForBodyK {
-            test,
-            update,
-            body,
-            env,
-            k,
-        } => {
-            w.u8(23);
-            w.u32(test.0);
-            w.u32(update.0);
-            w.u32(body.0);
-            w.u32(env.index() as u32);
-            w.u32(k.index() as u32);
-        }
-        Kont::ForUpdateK {
-            test,
-            update,
-            body,
-            env,
-            k,
-        } => {
-            w.u8(24);
-            w.u32(test.0);
-            w.u32(update.0);
             w.u32(body.0);
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
@@ -958,7 +932,8 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
             w.u8(28);
             w.u32(k.index() as u32);
         }
-        Kont::ArrayK {
+        Kont::SequenceK {
+            kind,
             done,
             elems_start,
             elems_idx,
@@ -967,6 +942,7 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
             k,
         } => {
             w.u8(29);
+            w.u8(*kind as u8);
             write_seq_values(w, done);
             w.u32(*elems_start);
             w.u16(*elems_idx);
@@ -1000,57 +976,114 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
         }
-        Kont::ConstK { name, env, k } => {
-            w.u8(32);
-            w.u32(name.0);
-            w.u32(env.index() as u32);
-            w.u32(k.index() as u32);
-        }
-        Kont::SeqK {
-            stmts_start,
-            stmts_idx,
-            stmts_count,
-            env,
-            k,
-        } => {
-            w.u8(34);
-            w.u32(*stmts_start);
-            w.u32(*stmts_idx);
-            w.u32(*stmts_count);
-            w.u32(env.index() as u32);
-            w.u32(k.index() as u32);
-        }
-        Kont::ExprStmtK { k } => {
-            w.u8(35);
-            w.u32(k.index() as u32);
-        }
         Kont::BlockK {
-            stmts_start,
+            block,
             stmts_idx,
-            stmts_count,
-            final_expr,
             env,
             k,
         } => {
             w.u8(36);
-            w.u32(*stmts_start);
+            write_block(w, block);
             w.u32(*stmts_idx);
-            w.u32(*stmts_count);
-            w.u32(final_expr.0);
+            w.u32(env.index() as u32);
+            w.u32(k.index() as u32);
+        }
+        Kont::ForInK { name, body, env, k } => {
+            w.u8(42);
+            w.u32(name.0);
+            w.u32(body.0);
+            w.u32(env.index() as u32);
+            w.u32(k.index() as u32);
+        }
+        Kont::ForInBodyK {
+            name,
+            body,
+            array,
+            next,
+            length,
+            env,
+            k,
+        } => {
+            w.u8(43);
+            w.u32(name.0);
+            w.u32(body.0);
+            w.u32(array.0);
+            w.u64(*next);
+            w.u64(*length);
+            w.u32(env.index() as u32);
+            w.u32(k.index() as u32);
+        }
+        Kont::RangeStartK {
+            name,
+            end,
+            body,
+            env,
+            k,
+        } => {
+            w.u8(44);
+            w.u32(name.0);
+            w.u32(end.0);
+            w.u32(body.0);
+            w.u32(env.index() as u32);
+            w.u32(k.index() as u32);
+        }
+        Kont::RangeEndK {
+            name,
+            start,
+            body,
+            env,
+            k,
+        } => {
+            w.u8(45);
+            w.u32(name.0);
+            w.i64(*start);
+            w.u32(body.0);
+            w.u32(env.index() as u32);
+            w.u32(k.index() as u32);
+        }
+        Kont::RangeBodyK {
+            name,
+            next,
+            end,
+            body,
+            env,
+            k,
+        } => {
+            w.u8(46);
+            w.u32(name.0);
+            w.i64(*next);
+            w.i64(*end);
+            w.u32(body.0);
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
         }
         Kont::MatchK {
             arms_start,
-            arms_idx,
             arms_count,
             env,
             k,
         } => {
             w.u8(37);
             w.u32(*arms_start);
+            w.u16(*arms_count);
+            w.u32(env.index() as u32);
+            w.u32(k.index() as u32);
+        }
+        Kont::GuardK {
+            scrutinee,
+            arms_start,
+            arms_idx,
+            arms_count,
+            match_env,
+            env,
+            k,
+        } => {
+            w.u8(41);
+            write_value(w, *scrutinee);
+            w.u32(*arms_start);
             w.u16(*arms_idx);
             w.u16(*arms_count);
+            w.u32(match_env.index() as u32);
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
         }
@@ -1172,54 +1205,20 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
             k: ContId::new(r.u32()?),
         },
         17 => Kont::IfK {
-            consequent: StmtId(r.u32()?),
-            alternate: StmtId(r.u32()?),
-            env: EnvId::new(r.u32()?),
-            k: ContId::new(r.u32()?),
-        },
-        18 => Kont::CondK {
             consequent: ExprId(r.u32()?),
-            alternate: ExprId(r.u32()?),
+            alternate: read_opt_u32(r)?.map(ExprId),
             env: EnvId::new(r.u32()?),
             k: ContId::new(r.u32()?),
         },
         19 => Kont::WhileK {
             test: ExprId(r.u32()?),
-            body: StmtId(r.u32()?),
+            body: ExprId(r.u32()?),
             env: EnvId::new(r.u32()?),
             k: ContId::new(r.u32()?),
         },
         20 => Kont::WhileBodyK {
             test: ExprId(r.u32()?),
-            body: StmtId(r.u32()?),
-            env: EnvId::new(r.u32()?),
-            k: ContId::new(r.u32()?),
-        },
-        21 => Kont::ForTestK {
-            test: ExprId(r.u32()?),
-            update: ExprId(r.u32()?),
-            body: StmtId(r.u32()?),
-            env: EnvId::new(r.u32()?),
-            k: ContId::new(r.u32()?),
-        },
-        22 => Kont::ForTestResultK {
-            test: ExprId(r.u32()?),
-            update: ExprId(r.u32()?),
-            body: StmtId(r.u32()?),
-            env: EnvId::new(r.u32()?),
-            k: ContId::new(r.u32()?),
-        },
-        23 => Kont::ForBodyK {
-            test: ExprId(r.u32()?),
-            update: ExprId(r.u32()?),
-            body: StmtId(r.u32()?),
-            env: EnvId::new(r.u32()?),
-            k: ContId::new(r.u32()?),
-        },
-        24 => Kont::ForUpdateK {
-            test: ExprId(r.u32()?),
-            update: ExprId(r.u32()?),
-            body: StmtId(r.u32()?),
+            body: ExprId(r.u32()?),
             env: EnvId::new(r.u32()?),
             k: ContId::new(r.u32()?),
         },
@@ -1245,7 +1244,8 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
         28 => Kont::ReturnExprK {
             k: ContId::new(r.u32()?),
         },
-        29 => Kont::ArrayK {
+        29 => Kont::SequenceK {
+            kind: read_sequence_kind(r)?,
             done: read_seq_values(r)?,
             elems_start: r.u32()?,
             elems_idx: r.u16()?,
@@ -1275,33 +1275,61 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
             env: EnvId::new(r.u32()?),
             k: ContId::new(r.u32()?),
         },
-        32 => Kont::ConstK {
-            name: StrId(r.u32()?),
-            env: EnvId::new(r.u32()?),
-            k: ContId::new(r.u32()?),
-        },
-        34 => Kont::SeqK {
-            stmts_start: r.u32()?,
-            stmts_idx: r.u32()?,
-            stmts_count: r.u32()?,
-            env: EnvId::new(r.u32()?),
-            k: ContId::new(r.u32()?),
-        },
-        35 => Kont::ExprStmtK {
-            k: ContId::new(r.u32()?),
-        },
         36 => Kont::BlockK {
-            stmts_start: r.u32()?,
+            block: read_block(r)?,
             stmts_idx: r.u32()?,
-            stmts_count: r.u32()?,
-            final_expr: ExprId(r.u32()?),
+            env: EnvId::new(r.u32()?),
+            k: ContId::new(r.u32()?),
+        },
+        42 => Kont::ForInK {
+            name: StrId(r.u32()?),
+            body: ExprId(r.u32()?),
+            env: EnvId::new(r.u32()?),
+            k: ContId::new(r.u32()?),
+        },
+        43 => Kont::ForInBodyK {
+            name: StrId(r.u32()?),
+            body: ExprId(r.u32()?),
+            array: ObjId(r.u32()?),
+            next: r.u64()?,
+            length: r.u64()?,
+            env: EnvId::new(r.u32()?),
+            k: ContId::new(r.u32()?),
+        },
+        44 => Kont::RangeStartK {
+            name: StrId(r.u32()?),
+            end: ExprId(r.u32()?),
+            body: ExprId(r.u32()?),
+            env: EnvId::new(r.u32()?),
+            k: ContId::new(r.u32()?),
+        },
+        45 => Kont::RangeEndK {
+            name: StrId(r.u32()?),
+            start: r.i64()?,
+            body: ExprId(r.u32()?),
+            env: EnvId::new(r.u32()?),
+            k: ContId::new(r.u32()?),
+        },
+        46 => Kont::RangeBodyK {
+            name: StrId(r.u32()?),
+            next: r.i64()?,
+            end: r.i64()?,
+            body: ExprId(r.u32()?),
             env: EnvId::new(r.u32()?),
             k: ContId::new(r.u32()?),
         },
         37 => Kont::MatchK {
             arms_start: r.u32()?,
+            arms_count: r.u16()?,
+            env: EnvId::new(r.u32()?),
+            k: ContId::new(r.u32()?),
+        },
+        41 => Kont::GuardK {
+            scrutinee: read_value(r)?,
+            arms_start: r.u32()?,
             arms_idx: r.u16()?,
             arms_count: r.u16()?,
+            match_env: EnvId::new(r.u32()?),
             env: EnvId::new(r.u32()?),
             k: ContId::new(r.u32()?),
         },
@@ -1333,7 +1361,6 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
 
 fn write_expr(w: &mut ByteWriter, e: &Expr) {
     match e {
-        Expr::Empty => w.u8(0),
         Expr::Unit => w.u8(1),
         Expr::Bool(b) => {
             w.u8(3);
@@ -1341,11 +1368,11 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
         }
         Expr::Int(n) => {
             w.u8(4);
-            w.i32(*n);
+            w.i64(*n);
         }
-        Expr::Float(idx) => {
+        Expr::Float(f) => {
             w.u8(5);
-            w.u32(*idx);
+            w.f64(*f);
         }
         Expr::String(s) => {
             w.u8(6);
@@ -1354,6 +1381,11 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
         Expr::Identifier(s) => {
             w.u8(7);
             w.u32(s.0);
+        }
+        Expr::Path { scope, name } => {
+            w.u8(27);
+            w.u32(scope.0);
+            w.u32(name.0);
         }
         Expr::Binary { op, left, right } => {
             w.u8(8);
@@ -1365,16 +1397,6 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
             w.u8(9);
             write_unary_op(w, *op);
             w.u32(operand.0);
-        }
-        Expr::Update {
-            name,
-            is_pre,
-            is_inc,
-        } => {
-            w.u8(26);
-            w.u32(name.0);
-            w.bool_(*is_pre);
-            w.bool_(*is_inc);
         }
         Expr::Call {
             callee,
@@ -1401,21 +1423,19 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
             w.u32(target.0);
             w.u32(value.0);
         }
-        Expr::Conditional {
-            test,
-            consequent,
-            alternate,
-        } => {
-            w.u8(14);
-            w.u32(test.0);
-            w.u32(consequent.0);
-            w.u32(alternate.0);
-        }
         Expr::Array {
             elems_start,
             elems_count,
         } => {
             w.u8(15);
+            w.u32(*elems_start);
+            w.u16(*elems_count);
+        }
+        Expr::Tuple {
+            elems_start,
+            elems_count,
+        } => {
+            w.u8(28);
             w.u32(*elems_start);
             w.u16(*elems_count);
         }
@@ -1426,18 +1446,6 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
             w.u8(16);
             w.u32(*props_start);
             w.u16(*props_count);
-        }
-        Expr::Function {
-            name,
-            params_start,
-            params_count,
-            body,
-        } => {
-            w.u8(17);
-            w.u32(name.0);
-            w.u32(*params_start);
-            w.u16(*params_count);
-            w.u32(body.0);
         }
         Expr::Handler {
             clauses_start,
@@ -1451,28 +1459,69 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
             w.u32(return_param.0);
             w.u32(return_body.0);
         }
-        Expr::Arrow {
+        Expr::Block(block) => {
+            w.u8(21);
+            write_block(w, block);
+        }
+        Expr::Struct {
+            head,
+            props_start,
+            props_count,
+        } => {
+            w.u8(29);
+            w.u32(head.0);
+            w.u32(*props_start);
+            w.u16(*props_count);
+        }
+        Expr::Closure {
             params_start,
             params_count,
             body,
-            is_block,
         } => {
-            w.u8(19);
+            w.u8(30);
             w.u32(*params_start);
             w.u16(*params_count);
             w.u32(body.0);
-            w.bool_(*is_block);
         }
-        Expr::Block {
-            stmts_start,
-            stmts_count,
-            final_expr,
+        Expr::If {
+            test,
+            consequent,
+            alternate,
         } => {
-            w.u8(21);
-            w.u32(*stmts_start);
-            w.u32(*stmts_count);
-            w.u32(final_expr.0);
+            w.u8(31);
+            w.u32(test.0);
+            w.u32(consequent.0);
+            write_opt_u32(w, alternate.map(|e| e.0));
         }
+        Expr::While { test, body } => {
+            w.u8(32);
+            w.u32(test.0);
+            w.u32(body.0);
+        }
+        Expr::ForIn { name, iter, body } => {
+            w.u8(33);
+            w.u32(name.0);
+            w.u32(iter.0);
+            w.u32(body.0);
+        }
+        Expr::ForRange {
+            name,
+            start,
+            end,
+            body,
+        } => {
+            w.u8(34);
+            w.u32(name.0);
+            w.u32(start.0);
+            w.u32(end.0);
+            w.u32(body.0);
+        }
+        Expr::Return(value) => {
+            w.u8(35);
+            write_opt_u32(w, value.map(|e| e.0));
+        }
+        Expr::Break => w.u8(36),
+        Expr::Continue => w.u8(37),
         Expr::Match {
             scrutinee,
             arms_start,
@@ -1517,11 +1566,10 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
 
 fn read_expr(r: &mut ByteReader) -> Result<Expr> {
     Ok(match r.u8()? {
-        0 => Expr::Empty,
         1 => Expr::Unit,
         3 => Expr::Bool(r.bool_()?),
-        4 => Expr::Int(r.i32()?),
-        5 => Expr::Float(r.u32()?),
+        4 => Expr::Int(r.i64()?),
+        5 => Expr::Float(r.f64()?),
         6 => Expr::String(StrId(r.u32()?)),
         7 => Expr::Identifier(StrId(r.u32()?)),
         8 => Expr::Binary {
@@ -1550,11 +1598,6 @@ fn read_expr(r: &mut ByteReader) -> Result<Expr> {
             target: ExprId(r.u32()?),
             value: ExprId(r.u32()?),
         },
-        14 => Expr::Conditional {
-            test: ExprId(r.u32()?),
-            consequent: ExprId(r.u32()?),
-            alternate: ExprId(r.u32()?),
-        },
         15 => Expr::Array {
             elems_start: r.u32()?,
             elems_count: r.u16()?,
@@ -1563,29 +1606,46 @@ fn read_expr(r: &mut ByteReader) -> Result<Expr> {
             props_start: r.u32()?,
             props_count: r.u16()?,
         },
-        17 => Expr::Function {
-            name: StrId(r.u32()?),
-            params_start: r.u32()?,
-            params_count: r.u16()?,
-            body: StmtId(r.u32()?),
-        },
         18 => Expr::Handler {
             clauses_start: r.u32()?,
             clauses_count: r.u16()?,
             return_param: StrId(r.u32()?),
             return_body: ExprId(r.u32()?),
         },
-        19 => Expr::Arrow {
+        21 => Expr::Block(read_block(r)?),
+        29 => Expr::Struct {
+            head: ExprId(r.u32()?),
+            props_start: r.u32()?,
+            props_count: r.u16()?,
+        },
+        30 => Expr::Closure {
             params_start: r.u32()?,
             params_count: r.u16()?,
             body: ExprId(r.u32()?),
-            is_block: r.bool_()?,
         },
-        21 => Expr::Block {
-            stmts_start: r.u32()?,
-            stmts_count: r.u32()?,
-            final_expr: ExprId(r.u32()?),
+        31 => Expr::If {
+            test: ExprId(r.u32()?),
+            consequent: ExprId(r.u32()?),
+            alternate: read_opt_u32(r)?.map(ExprId),
         },
+        32 => Expr::While {
+            test: ExprId(r.u32()?),
+            body: ExprId(r.u32()?),
+        },
+        33 => Expr::ForIn {
+            name: StrId(r.u32()?),
+            iter: ExprId(r.u32()?),
+            body: ExprId(r.u32()?),
+        },
+        34 => Expr::ForRange {
+            name: StrId(r.u32()?),
+            start: ExprId(r.u32()?),
+            end: ExprId(r.u32()?),
+            body: ExprId(r.u32()?),
+        },
+        35 => Expr::Return(read_opt_u32(r)?.map(ExprId)),
+        36 => Expr::Break,
+        37 => Expr::Continue,
         22 => Expr::Match {
             scrutinee: ExprId(r.u32()?),
             arms_start: r.u32()?,
@@ -1607,10 +1667,13 @@ fn read_expr(r: &mut ByteReader) -> Result<Expr> {
             body: ExprId(r.u32()?),
             handler: ExprId(r.u32()?),
         },
-        26 => Expr::Update {
+        28 => Expr::Tuple {
+            elems_start: r.u32()?,
+            elems_count: r.u16()?,
+        },
+        27 => Expr::Path {
+            scope: StrId(r.u32()?),
             name: StrId(r.u32()?),
-            is_pre: r.bool_()?,
-            is_inc: r.bool_()?,
         },
         tag => return Err(JSError::Message(format!("snapshot: bad expr tag {tag}"))),
     })
@@ -1618,7 +1681,6 @@ fn read_expr(r: &mut ByteReader) -> Result<Expr> {
 
 fn write_stmt(w: &mut ByteWriter, s: &Stmt) {
     match s {
-        Stmt::Empty => w.u8(0),
         Stmt::Expr(e) => {
             w.u8(1);
             w.u32(e.0);
@@ -1628,119 +1690,36 @@ fn write_stmt(w: &mut ByteWriter, s: &Stmt) {
             w.u32(name.0);
             w.u32(init.0);
         }
-        Stmt::Const { name, init } => {
-            w.u8(3);
-            w.u32(name.0);
-            w.u32(init.0);
-        }
-        Stmt::If {
-            test,
-            consequent,
-            alternate,
-        } => {
-            w.u8(5);
-            w.u32(test.0);
-            w.u32(consequent.0);
-            w.u32(alternate.0);
-        }
-        Stmt::While { test, body } => {
-            w.u8(6);
-            w.u32(test.0);
-            w.u32(body.0);
-        }
-        Stmt::For {
-            init,
-            test,
-            update,
-            body,
-        } => {
-            w.u8(7);
-            w.u32(init.0);
-            w.u32(test.0);
-            w.u32(update.0);
-            w.u32(body.0);
-        }
-        Stmt::Block {
-            stmts_start,
-            stmts_count,
-        } => {
-            w.u8(8);
-            w.u32(*stmts_start);
-            w.u32(*stmts_count);
-        }
-        Stmt::Declarations {
-            stmts_start,
-            stmts_count,
-        } => {
-            w.u8(9);
-            w.u32(*stmts_start);
-            w.u32(*stmts_count);
-        }
-        Stmt::Return(e) => {
-            w.u8(10);
-            w.u32(e.0);
-        }
-        Stmt::Break => w.u8(11),
-        Stmt::Continue => w.u8(12),
-        Stmt::Function {
+        Stmt::Fn {
             name,
             params_start,
             params_count,
             body,
         } => {
-            w.u8(13);
+            w.u8(14);
             w.u32(name.0);
             w.u32(*params_start);
             w.u16(*params_count);
             w.u32(body.0);
         }
+        Stmt::Declaration => w.u8(15),
     }
 }
 
 fn read_stmt(r: &mut ByteReader) -> Result<Stmt> {
     Ok(match r.u8()? {
-        0 => Stmt::Empty,
         1 => Stmt::Expr(ExprId(r.u32()?)),
         2 => Stmt::Let {
             name: StrId(r.u32()?),
             init: ExprId(r.u32()?),
         },
-        3 => Stmt::Const {
-            name: StrId(r.u32()?),
-            init: ExprId(r.u32()?),
-        },
-        5 => Stmt::If {
-            test: ExprId(r.u32()?),
-            consequent: StmtId(r.u32()?),
-            alternate: StmtId(r.u32()?),
-        },
-        6 => Stmt::While {
-            test: ExprId(r.u32()?),
-            body: StmtId(r.u32()?),
-        },
-        7 => Stmt::For {
-            init: StmtId(r.u32()?),
-            test: ExprId(r.u32()?),
-            update: ExprId(r.u32()?),
-            body: StmtId(r.u32()?),
-        },
-        8 => Stmt::Block {
-            stmts_start: r.u32()?,
-            stmts_count: r.u32()?,
-        },
-        9 => Stmt::Declarations {
-            stmts_start: r.u32()?,
-            stmts_count: r.u32()?,
-        },
-        10 => Stmt::Return(ExprId(r.u32()?)),
-        11 => Stmt::Break,
-        12 => Stmt::Continue,
-        13 => Stmt::Function {
+        14 => Stmt::Fn {
             name: StrId(r.u32()?),
             params_start: r.u32()?,
             params_count: r.u16()?,
-            body: StmtId(r.u32()?),
+            body: ExprId(r.u32()?),
         },
+        15 => Stmt::Declaration,
         tag => return Err(JSError::Message(format!("snapshot: bad stmt tag {tag}"))),
     })
 }
@@ -1761,6 +1740,14 @@ fn write_pattern(w: &mut ByteWriter, p: &Pattern) {
             elems_count,
         } => {
             w.u8(3);
+            w.u32(*elems_start);
+            w.u16(*elems_count);
+        }
+        Pattern::Tuple {
+            elems_start,
+            elems_count,
+        } => {
+            w.u8(5);
             w.u32(*elems_start);
             w.u16(*elems_count);
         }
@@ -1787,6 +1774,10 @@ fn read_pattern(r: &mut ByteReader) -> Result<Pattern> {
         4 => Pattern::Object {
             fields_start: r.u32()?,
             fields_count: r.u16()?,
+        },
+        5 => Pattern::Tuple {
+            elems_start: r.u32()?,
+            elems_count: r.u16()?,
         },
         tag => return Err(JSError::Message(format!("snapshot: bad pattern tag {tag}"))),
     })
@@ -1834,6 +1825,7 @@ fn write_ast(w: &mut ByteWriter, ast: &AstArena) {
     w.u32(ast.arms.len() as u32);
     for a in &ast.arms {
         w.u32(a.pattern.0);
+        write_opt_u32(w, a.guard.map(|guard| guard.0));
         w.u32(a.body.0);
     }
     w.u32(ast.effect_clauses.len() as u32);
@@ -1843,12 +1835,7 @@ fn write_ast(w: &mut ByteWriter, ast: &AstArena) {
         w.u16(c.params_count);
         w.u32(c.body.0);
     }
-    w.u32(ast.floats.len() as u32);
-    for f in &ast.floats {
-        w.f64(*f);
-    }
-    w.u32(ast.root_start);
-    w.u32(ast.root_count);
+    write_block(w, &ast.root);
 }
 
 fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
@@ -1916,8 +1903,13 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
     ast.arms = Vec::with_capacity(n.min(1 << 16));
     for _ in 0..n {
         let pattern = PatternId(r.u32()?);
+        let guard = read_opt_u32(r)?.map(ExprId);
         let body = ExprId(r.u32()?);
-        ast.arms.push(MatchArm { pattern, body });
+        ast.arms.push(MatchArm {
+            pattern,
+            guard,
+            body,
+        });
     }
 
     let n = r.u32()? as usize;
@@ -1935,14 +1927,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
         });
     }
 
-    let n = r.u32()? as usize;
-    ast.floats = Vec::with_capacity(n.min(1 << 16));
-    for _ in 0..n {
-        ast.floats.push(r.f64()?);
-    }
-
-    ast.root_start = r.u32()?;
-    ast.root_count = r.u32()?;
+    ast.root = read_block(r)?;
 
     Ok(ast)
 }
@@ -1950,7 +1935,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 10;
+pub const VERSION: u8 = 12;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();
@@ -2273,9 +2258,9 @@ mod tests {
         use crate::parser::Parser;
 
         let parser =
-            Parser::new("function f(x) { return match (x) { {ok} => ok, _ => 0 } } f({ok: 5})")
+            Parser::new("fn f(x) { match x { {ok} => ok, _ => 0 } } f({ok: 5})")
                 .unwrap();
-        let (ast, _strings) = parser.parse_program().unwrap();
+        let ast = parser.parse_program().unwrap().arena;
 
         let mut w = ByteWriter::new();
         write_ast(&mut w, &ast);
@@ -2285,8 +2270,8 @@ mod tests {
         assert!(r.is_at_end());
         assert_eq!(ast2.exprs.len(), ast.exprs.len());
         assert_eq!(ast2.stmts.len(), ast.stmts.len());
-        assert_eq!(ast2.root_start, ast.root_start);
-        assert_eq!(ast2.root_count, ast.root_count);
+        assert_eq!(ast2.root, ast.root);
+        assert!(ast.root.value.is_some());
     }
 
     #[test]
@@ -2317,7 +2302,7 @@ mod tests {
         w.u16(65_000);
         w.u32(4_000_000_000);
         w.u64(u64::MAX);
-        w.i32(-42);
+        w.i64(i64::MIN);
         w.f64(-0.5);
         w.bool_(true);
         w.str_("крихта");
@@ -2328,7 +2313,7 @@ mod tests {
         assert_eq!(r.u16().unwrap(), 65_000);
         assert_eq!(r.u32().unwrap(), 4_000_000_000);
         assert_eq!(r.u64().unwrap(), u64::MAX);
-        assert_eq!(r.i32().unwrap(), -42);
+        assert_eq!(r.i64().unwrap(), i64::MIN);
         assert_eq!(r.f64().unwrap(), -0.5);
         assert!(r.bool_().unwrap());
         assert_eq!(r.str_().unwrap(), "крихта");
@@ -2369,6 +2354,7 @@ mod tests {
             ),
         );
         write_value(&mut w, JSValue::Float(6.25));
+        write_value(&mut w, JSValue::Native(NativeFn::MathSign));
 
         let mut obj = Object::new();
         obj.properties
@@ -2387,6 +2373,10 @@ mod tests {
             )
         );
         assert_eq!(read_value(&mut r).unwrap(), JSValue::Float(6.25));
+        assert_eq!(
+            read_value(&mut r).unwrap(),
+            JSValue::Native(NativeFn::MathSign)
+        );
         let obj2 = read_object(&mut r).unwrap();
         assert_eq!(obj2.get(StrId(4)), Some(JSValue::Int(7)));
         assert_eq!(obj2.prototype, Some(crate::ObjId(11)));
@@ -2397,7 +2387,7 @@ mod tests {
     #[test]
     fn object_kind_variants_round_trip() {
         use crate::object::{
-            ArrayData, BoundFunctionData, FunctionData, NativeFn, Object, ObjectKind,
+            ArrayData, BoundFunctionData, FunctionData, Object, ObjectKind,
         };
 
         let mut arr = Object::new();
@@ -2409,11 +2399,12 @@ mod tests {
         func.kind = ObjectKind::Function(FunctionData {
             params_start: 2,
             params_count: 3,
-            body: StmtId(5),
-            expr_body: Some(ExprId(6)),
+            body: ExprId(5),
             env: EnvId::new(7),
             name: Some(StrId(8)),
         });
+
+        let tuple = Object::tuple(vec![JSValue::Int(4)]);
 
         let mut bound = Object::new();
         bound.kind = ObjectKind::BoundFunction(BoundFunctionData {
@@ -2422,14 +2413,11 @@ mod tests {
             bound_args: vec![JSValue::Int(9)],
         });
 
-        let mut native = Object::new();
-        native.kind = ObjectKind::NativeFunction(NativeFn::MathSign);
-
         let mut w = ByteWriter::new();
         write_object(&mut w, &arr);
         write_object(&mut w, &func);
         write_object(&mut w, &bound);
-        write_object(&mut w, &native);
+        write_object(&mut w, &tuple);
         let bytes = w.finish();
 
         let mut r = ByteReader::new(&bytes);
@@ -2443,8 +2431,7 @@ mod tests {
             ObjectKind::Function(f) => {
                 assert_eq!(f.params_start, 2);
                 assert_eq!(f.params_count, 3);
-                assert_eq!(f.body, StmtId(5));
-                assert_eq!(f.expr_body, Some(ExprId(6)));
+                assert_eq!(f.body, ExprId(5));
                 assert_eq!(f.env.index(), 7);
                 assert_eq!(f.name, Some(StrId(8)));
             }
@@ -2459,8 +2446,8 @@ mod tests {
             _ => panic!("expected BoundFunction"),
         }
         match read_object(&mut r).unwrap().kind {
-            ObjectKind::NativeFunction(nf) => assert_eq!(nf, NativeFn::MathSign),
-            _ => panic!("expected NativeFunction"),
+            ObjectKind::Tuple(elements) => assert_eq!(*elements, [JSValue::Int(4)]),
+            _ => panic!("expected Tuple"),
         }
         assert!(r.is_at_end());
 
@@ -2485,9 +2472,22 @@ mod tests {
             panic!("decoded an array that carries named properties");
         };
         assert!(
-            err.to_string().contains("array with named properties"),
+            err.to_string().contains("array or tuple with named properties"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn an_empty_tuple_object_is_rejected() {
+        let mut empty = Object::new();
+        empty.kind = ObjectKind::Tuple(Box::new([]));
+        let mut w = ByteWriter::new();
+        write_object(&mut w, &empty);
+        let bytes = w.finish();
+        let Err(err) = read_object(&mut ByteReader::new(&bytes)) else {
+            panic!("decoded a second spelling of the unit value");
+        };
+        assert!(err.to_string().contains("empty tuple"), "{err}");
     }
 
     #[test]
@@ -2693,7 +2693,6 @@ mod tests {
             BinaryOp::Mul,
             BinaryOp::Div,
             BinaryOp::Mod,
-            BinaryOp::Pow,
             BinaryOp::Eq,
             BinaryOp::Ne,
             BinaryOp::Lt,
@@ -2702,18 +2701,12 @@ mod tests {
             BinaryOp::Ge,
             BinaryOp::And,
             BinaryOp::Or,
-            BinaryOp::BitAnd,
-            BinaryOp::BitOr,
-            BinaryOp::BitXor,
-            BinaryOp::Shl,
-            BinaryOp::Shr,
-            BinaryOp::UShr,
         ];
         let mut w = ByteWriter::new();
         for op in bin_ops {
             write_binary_op(&mut w, op);
         }
-        let unary_ops = [UnaryOp::Neg, UnaryOp::Not];
+        let unary_ops = [UnaryOp::Neg, UnaryOp::Not, UnaryOp::ToI64, UnaryOp::ToF64];
         for op in unary_ops {
             write_unary_op(&mut w, op);
         }
@@ -2739,8 +2732,11 @@ mod tests {
         let e = ExprId(1);
         let e2 = ExprId(2);
         let e3 = ExprId(3);
-        let s = StmtId(1);
-        let s2 = StmtId(2);
+        let block = Block {
+            stmts_start: 1,
+            stmts_count: 3,
+            value: Some(e),
+        };
         let env = EnvId::new(1);
         let k = ContId::new(1);
         let name = StrId(1);
@@ -2800,54 +2796,20 @@ mod tests {
                 k,
             },
             Kont::IfK {
-                consequent: s,
-                alternate: s2,
-                env,
-                k,
-            },
-            Kont::CondK {
                 consequent: e,
-                alternate: e2,
+                alternate: Some(e2),
                 env,
                 k,
             },
             Kont::WhileK {
                 test: e,
-                body: s,
+                body: e2,
                 env,
                 k,
             },
             Kont::WhileBodyK {
                 test: e,
-                body: s,
-                env,
-                k,
-            },
-            Kont::ForTestK {
-                test: e,
-                update: e2,
-                body: s,
-                env,
-                k,
-            },
-            Kont::ForTestResultK {
-                test: e,
-                update: e2,
-                body: s,
-                env,
-                k,
-            },
-            Kont::ForBodyK {
-                test: e,
-                update: e2,
-                body: s,
-                env,
-                k,
-            },
-            Kont::ForUpdateK {
-                test: e,
-                update: e2,
-                body: s,
+                body: e2,
                 env,
                 k,
             },
@@ -2868,7 +2830,8 @@ mod tests {
             },
             Kont::ReturnK { env, k },
             Kont::ReturnExprK { k },
-            Kont::ArrayK {
+            Kont::SequenceK {
+                kind: SequenceKind::Tuple,
                 done: vec![JSValue::Int(9)],
                 elems_start: 1,
                 elems_idx: 0,
@@ -2885,27 +2848,61 @@ mod tests {
                 k,
             },
             Kont::LetK { name, env, k },
-            Kont::ConstK { name, env, k },
-            Kont::SeqK {
-                stmts_start: 1,
+            Kont::BlockK {
+                block,
                 stmts_idx: 2,
-                stmts_count: 3,
                 env,
                 k,
             },
-            Kont::ExprStmtK { k },
-            Kont::BlockK {
-                stmts_start: 1,
-                stmts_idx: 2,
-                stmts_count: 3,
-                final_expr: e,
+            Kont::ForInK {
+                name,
+                body: e,
+                env,
+                k,
+            },
+            Kont::ForInBodyK {
+                name,
+                body: e,
+                array: ObjId(3),
+                next: 1,
+                length: u64::MAX,
+                env,
+                k,
+            },
+            Kont::RangeStartK {
+                name,
+                end: e,
+                body: e2,
+                env,
+                k,
+            },
+            Kont::RangeEndK {
+                name,
+                start: i64::MIN,
+                body: e,
+                env,
+                k,
+            },
+            Kont::RangeBodyK {
+                name,
+                next: -1,
+                end: i64::MAX,
+                body: e,
                 env,
                 k,
             },
             Kont::MatchK {
                 arms_start: 1,
+                arms_count: 2,
+                env,
+                k,
+            },
+            Kont::GuardK {
+                scrutinee: JSValue::Int(1),
+                arms_start: 1,
                 arms_idx: 0,
                 arms_count: 2,
+                match_env: env,
                 env,
                 k,
             },
@@ -2929,7 +2926,7 @@ mod tests {
             Kont::HandleWithK { body: e3, env, k },
         ];
 
-        assert_eq!(variants.len(), 38, "expected all 38 Kont variants covered");
+        assert_eq!(variants.len(), 36, "expected all 36 Kont variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -2952,17 +2949,28 @@ mod tests {
         let e = ExprId(1);
         let e2 = ExprId(2);
         let e3 = ExprId(3);
-        let s = StmtId(1);
+        let block = Block {
+            stmts_start: 1,
+            stmts_count: 2,
+            value: None,
+        };
         let name = StrId(1);
 
         let variants = vec![
-            Expr::Empty,
             Expr::Unit,
             Expr::Bool(true),
-            Expr::Int(42),
-            Expr::Float(3),
+            Expr::Int(i64::MIN),
+            Expr::Float(2.5),
             Expr::String(name),
             Expr::Identifier(name),
+            Expr::Path {
+                scope: name,
+                name: StrId(2),
+            },
+            Expr::Tuple {
+                elems_start: 1,
+                elems_count: 2,
+            },
             Expr::Binary {
                 op: BinaryOp::Add,
                 left: e,
@@ -2971,11 +2979,6 @@ mod tests {
             Expr::Unary {
                 op: UnaryOp::Neg,
                 operand: e,
-            },
-            Expr::Update {
-                name,
-                is_pre: false,
-                is_inc: true,
             },
             Expr::Call {
                 callee: e,
@@ -2994,11 +2997,6 @@ mod tests {
                 target: e,
                 value: e2,
             },
-            Expr::Conditional {
-                test: e,
-                consequent: e2,
-                alternate: e3,
-            },
             Expr::Array {
                 elems_start: 1,
                 elems_count: 2,
@@ -3007,29 +3005,49 @@ mod tests {
                 props_start: 1,
                 props_count: 2,
             },
-            Expr::Function {
-                name,
-                params_start: 1,
-                params_count: 2,
-                body: s,
-            },
             Expr::Handler {
                 clauses_start: 1,
                 clauses_count: 2,
                 return_param: name,
                 return_body: e,
             },
-            Expr::Arrow {
+            Expr::Block(block),
+            Expr::Struct {
+                head: e,
+                props_start: 1,
+                props_count: 2,
+            },
+            Expr::Closure {
                 params_start: 1,
                 params_count: 2,
                 body: e,
-                is_block: true,
             },
-            Expr::Block {
-                stmts_start: 1,
-                stmts_count: 2,
-                final_expr: e,
+            Expr::If {
+                test: e,
+                consequent: e2,
+                alternate: None,
             },
+            Expr::If {
+                test: e,
+                consequent: e2,
+                alternate: Some(e3),
+            },
+            Expr::While { test: e, body: e2 },
+            Expr::ForIn {
+                name,
+                iter: e,
+                body: e2,
+            },
+            Expr::ForRange {
+                name,
+                start: e,
+                end: e2,
+                body: e3,
+            },
+            Expr::Return(None),
+            Expr::Return(Some(e)),
+            Expr::Break,
+            Expr::Continue,
             Expr::Match {
                 scrutinee: e,
                 arms_start: 1,
@@ -3053,7 +3071,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(variants.len(), 25, "expected all 25 Expr variants covered");
+        assert_eq!(variants.len(), 33, "expected all 31 Expr variants, two of them twice");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -3076,48 +3094,21 @@ mod tests {
     #[test]
     fn all_stmt_variants_round_trip() {
         let e = ExprId(1);
-        let s = StmtId(1);
-        let s2 = StmtId(2);
-        let s3 = StmtId(3);
         let name = StrId(1);
 
         let variants = vec![
-            Stmt::Empty,
             Stmt::Expr(e),
             Stmt::Let { name, init: e },
-            Stmt::Const { name, init: e },
-            Stmt::If {
-                test: e,
-                consequent: s,
-                alternate: s2,
-            },
-            Stmt::While { test: e, body: s },
-            Stmt::For {
-                init: s,
-                test: e,
-                update: e,
-                body: s2,
-            },
-            Stmt::Block {
-                stmts_start: 1,
-                stmts_count: 2,
-            },
-            Stmt::Declarations {
-                stmts_start: 1,
-                stmts_count: 2,
-            },
-            Stmt::Return(e),
-            Stmt::Break,
-            Stmt::Continue,
-            Stmt::Function {
+            Stmt::Fn {
                 name,
                 params_start: 1,
                 params_count: 2,
-                body: s3,
+                body: e,
             },
+            Stmt::Declaration,
         ];
 
-        assert_eq!(variants.len(), 13, "expected all 13 Stmt variants covered");
+        assert_eq!(variants.len(), 4, "expected all 4 Stmt variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -3147,13 +3138,17 @@ mod tests {
                 elems_start: 1,
                 elems_count: 2,
             },
+            Pattern::Tuple {
+                elems_start: 1,
+                elems_count: 2,
+            },
             Pattern::Object {
                 fields_start: 1,
                 fields_count: 2,
             },
         ];
 
-        assert_eq!(variants.len(), 5, "expected all 5 Pattern variants covered");
+        assert_eq!(variants.len(), 6, "expected all 6 Pattern variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -3178,7 +3173,7 @@ mod tests {
         use crate::Runtime;
 
         let mut rt = Runtime::new();
-        rt.eval("function inc(x) { return x + 1 } let state = { count: inc(41) }")
+        rt.eval("fn inc(x: i64) -> i64 { x + 1 } let state = { count: inc(41) };")
             .unwrap();
 
         let bytes = write_runtime(&rt, &rt.ready_queue);
@@ -3320,7 +3315,7 @@ mod tests {
     fn crafted_out_of_range_fiber_meter_is_rejected() {
         use crate::fuel::MeterId;
         let mut rt = Runtime::new();
-        rt.eval_hosted("1;").unwrap();
+        rt.eval_hosted("1").unwrap();
         rt.fibers[0].meter = MeterId(99);
         let bytes = write_runtime(&rt, &rt.ready_queue.clone());
         let Err(err) = read_runtime(&bytes) else {
@@ -3378,7 +3373,7 @@ mod tests {
         let mut rt = Runtime::new();
         rt.set_fuel(Some(300)).unwrap();
         rt.set_quantum(64).unwrap();
-        let outcome = rt.eval_hosted("while (true) { let x = 1; }").unwrap();
+        let outcome = rt.eval_hosted("while true { let x = 1; }").unwrap();
         assert!(matches!(outcome, RunOutcome::OutOfFuel { .. }));
 
         let bytes = write_runtime(&rt, &rt.ready_queue.clone());

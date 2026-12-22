@@ -13,8 +13,10 @@ use crate::host::{CallId, HostValue, PendingCall, RunOutcome};
 use crate::object::{Object, ObjectKind};
 use crate::parser::Parser;
 use crate::replay::{LogEvent, LogHeader, LogMode, LogWriter};
+use crate::span::LineCol;
 use crate::storage::StorageRef;
 use crate::string_pool::{StrId, StringPool};
+use crate::surface::Declaration;
 use crate::value::{JSValue, ObjId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -359,16 +361,34 @@ impl Runtime {
     /// Parses against clones and commits only on success, so a syntax error
     /// leaves the session (string pool, AST, top-level bindings) intact.
     pub fn eval(&mut self, source: &str) -> Result<JSValue> {
-        let parser =
-            Parser::with_state(source, self.interpreter.strings.clone(), self.ast.clone())?;
-        let (arena, strings) = parser.parse_program()?;
-        self.interpreter.strings = strings;
-        self.ast = arena;
-
+        self.load(source)?;
         let ast = std::mem::take(&mut self.ast);
         let result = self.run(&ast);
         self.ast = ast;
         result
+    }
+
+    /// Makes `source` the program that runs next. A program that is refused
+    /// changes nothing.
+    pub(crate) fn load(&mut self, source: &str) -> Result<()> {
+        let program =
+            Parser::with_state(source, self.interpreter.strings.clone(), self.ast.clone())?
+                .parse_program()?;
+        for (stmt, declaration) in program.surface.declarations() {
+            let word = match declaration {
+                Declaration::Struct(_) => "struct",
+                Declaration::Enum(_) => "enum",
+                Declaration::Effect(_) => continue,
+            };
+            let start = program.surface.stmt(stmt).span.start;
+            return Err(JSError::syntax(
+                format!("`{word}` declarations are not supported yet"),
+                LineCol::of(source, start),
+            ));
+        }
+        self.interpreter.strings = program.strings;
+        self.ast = program.arena;
+        Ok(())
     }
 
     /// Run to completion, requiring the whole program to stay inside the
@@ -501,11 +521,7 @@ impl Runtime {
                     .to_string(),
             ));
         }
-        let parser =
-            Parser::with_state(source, self.interpreter.strings.clone(), self.ast.clone())?;
-        let (arena, strings) = parser.parse_program()?;
-        self.interpreter.strings = strings;
-        self.ast = arena;
+        self.load(source)?;
 
         if matches!(self.log, LogMode::Armed { .. }) {
             let LogMode::Armed { key } = std::mem::replace(&mut self.log, LogMode::Off) else {
@@ -683,7 +699,8 @@ impl Runtime {
                             self.current = None;
                         }
                         Ok(EffectResult::Spawned(id)) => {
-                            self.interpreter.control = Control::Value(JSValue::Int(id.0 as i32));
+                            self.interpreter.control =
+                                Control::Value(JSValue::Int(i64::from(id.0)));
                         }
                         Err(err) => {
                             // Contain like the interpreter-error arm below:
@@ -931,16 +948,8 @@ impl Runtime {
         self.interpreter.check_function_arity(&func_data, 0)?;
 
         let env = func_data.env;
-        let halt = self.interpreter.conts.alloc(Kont::Halt);
-        // A block body gets the frame a call gives it, so falling off its end
-        // yields () as it does in a call.
-        let (control, cont) = match func_data.expr_body {
-            Some(expr_body) => (Control::Expr(expr_body), halt),
-            None => (
-                Control::Stmt(func_data.body),
-                self.interpreter.conts.alloc(Kont::ReturnK { env, k: halt }),
-            ),
-        };
+        let control = Control::Expr(func_data.body);
+        let cont = self.interpreter.conts.alloc(Kont::Halt);
 
         let parent_meter = self.current_fiber_meter();
         let child_meter = match args.get(1).copied() {
@@ -954,13 +963,12 @@ impl Runtime {
                     .ok_or(JSError::InternalError("Invalid options object"))?;
                 match obj.get(fuel_key) {
                     None => parent_meter,
-                    Some(JSValue::Int(n)) if n >= 0 => {
-                        self.meters.carve(parent_meter, n as u64)?
-                    }
-                    Some(_) => {
-                        return Err(JSError::type_error(
-                            "Fork: fuel must be a non-negative integer",
-                        ));
+                    Some(fuel) => {
+                        let amount = fuel
+                            .as_int()
+                            .and_then(|n| u64::try_from(n).ok())
+                            .ok_or(JSError::type_error("Fork: fuel must be a non-negative i64"))?;
+                        self.meters.carve(parent_meter, amount)?
                     }
                 }
             }
@@ -978,14 +986,14 @@ impl Runtime {
             return Err(JSError::type_error("Join: expected fiber id"));
         };
 
-        let target_id = FiberId(id as u32);
         let current_id = self.current.expect("No current fiber");
 
-        let target = self
-            .fibers
-            .iter()
-            .find(|f| f.id == target_id)
+        // An id past u32 names no fiber. Truncating it would join another one.
+        let target = u32::try_from(id)
+            .ok()
+            .and_then(|id| self.fibers.iter().find(|f| f.id == FiberId(id)))
             .ok_or(JSError::runtime_error("Join: fiber not found"))?;
+        let target_id = target.id;
 
         match &target.status {
             FiberStatus::Completed(value) => {
@@ -1122,7 +1130,7 @@ impl Runtime {
         }
     }
 
-    /// A fiber's error, surfaced as a plain JS value in another fiber.
+    /// A fiber's error, surfaced as a plain value in another fiber.
     fn error_value(&mut self, error: &JSError) -> JSValue {
         JSValue::String(self.interpreter.strings.intern(&error.to_string()))
     }
@@ -1242,7 +1250,7 @@ mod host_effect_tests {
     fn unconvertible_args_fault_at_perform_site() {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
-        let err = rt.eval("perform Ask!((x) => x)").unwrap_err();
+        let err = rt.eval("perform Ask!(|x| x)").unwrap_err();
         assert!(err.to_string().contains("cannot convert"), "{err}");
     }
 
@@ -1253,8 +1261,8 @@ mod host_effect_tests {
         rt.grant("Ask").unwrap();
         let outcome = rt
             .eval_hosted(
-                "let a = perform Fork!(() => perform Ask!(\"first\"));\n\
-                 let b = perform Fork!(() => perform Ask!(\"second\"));\n\
+                "let a = perform Fork!(|| perform Ask!(\"first\"));\n\
+                 let b = perform Fork!(|| perform Ask!(\"second\"));\n\
                  let ra = perform Join!(a);\n\
                  let rb = perform Join!(b);\n\
                  [ra.ok, rb.ok]",
@@ -1295,8 +1303,8 @@ mod host_effect_tests {
         rt.grant("Ask").unwrap();
         let outcome = rt
             .eval_hosted(
-                "let a = perform Fork!(() => perform Ask!(\"one\"));\n\
-                 let b = perform Fork!(() => perform Ask!(\"two\"));\n\
+                "let a = perform Fork!(|| perform Ask!(\"one\"));\n\
+                 let b = perform Fork!(|| perform Ask!(\"two\"));\n\
                  let ra = perform Join!(a);\n\
                  let rb = perform Join!(b);\n\
                  0",
@@ -1341,7 +1349,7 @@ mod host_effect_tests {
         // completes on its own. run_hosted_continue must report the root's
         // recorded result once the child is answered, not the () placeholder.
         let outcome = rt
-            .eval_hosted("let a = perform Fork!(() => perform Ask!(\"bg\")); 7")
+            .eval_hosted("let a = perform Fork!(|| perform Ask!(\"bg\")); 7")
             .unwrap();
         let RunOutcome::Pending(calls) = outcome else {
             panic!("expected Pending, child should be blocked on Ask");
@@ -1402,8 +1410,8 @@ mod host_effect_tests {
         let outcome = rt
             .eval_hosted(
                 "let o = {v: 1};\n\
-                 let a = perform Fork!(() => perform Ask!(o));\n\
-                 let b = perform Fork!(() => { o.v = 2; 0 });\n\
+                 let a = perform Fork!(|| perform Ask!(o));\n\
+                 let b = perform Fork!(|| { o.v = 2; 0; });\n\
                  0",
             )
             .unwrap();
@@ -1438,7 +1446,7 @@ mod fuel_budget_tests {
     fn root_budget_pauses_an_infinite_loop() {
         let mut rt = Runtime::new();
         rt.set_fuel(Some(5_000)).unwrap();
-        let outcome = rt.eval_hosted("while (true) { let x = 1; }").unwrap();
+        let outcome = rt.eval_hosted("while true { let x = 1; }").unwrap();
         let RunOutcome::OutOfFuel { spent } = outcome else {
             panic!("expected OutOfFuel, got {outcome:?}");
         };
@@ -1450,7 +1458,7 @@ mod fuel_budget_tests {
         let mut rt = Runtime::new();
         rt.set_fuel(Some(50)).unwrap();
         let outcome = rt
-            .eval_hosted("let x = 0; while (x < 100) { x = x + 1; } x;")
+            .eval_hosted("let mut x = 0; while x < 100 { x = x + 1; } x")
             .unwrap();
         assert!(matches!(outcome, RunOutcome::OutOfFuel { .. }));
         rt.add_fuel(1_000_000).unwrap();
@@ -1471,7 +1479,7 @@ mod fuel_budget_tests {
     #[test]
     fn set_fuel_requires_a_fresh_runtime() {
         let mut rt = Runtime::new();
-        rt.eval("1;").unwrap();
+        rt.eval("1").unwrap();
         let err = rt.set_fuel(Some(10)).unwrap_err();
         assert!(err.to_string().contains("fresh"), "{err}");
     }
@@ -1487,7 +1495,7 @@ mod fuel_budget_tests {
     fn plain_run_reports_out_of_fuel_as_error() {
         let mut rt = Runtime::new();
         rt.set_fuel(Some(100)).unwrap();
-        let err = rt.eval("while (true) { let x = 1; }").unwrap_err();
+        let err = rt.eval("while true { let x = 1; }").unwrap_err();
         assert!(err.to_string().contains("out of fuel"), "{err}");
     }
 }
@@ -1505,7 +1513,7 @@ mod fuel_scheduler_tests {
     #[test]
     fn steps_total_accumulates_across_slices() {
         let mut rt = Runtime::new();
-        rt.eval("let x = 0; while (x < 100) { x = x + 1; }").unwrap();
+        rt.eval("let mut x = 0; while x < 100 { x = x + 1; }").unwrap();
         assert!(rt.steps_total > 100);
     }
 
@@ -1513,8 +1521,8 @@ mod fuel_scheduler_tests {
     fn steps_total_is_deterministic() {
         let mut a = Runtime::new();
         let mut b = Runtime::new();
-        a.eval("let x = 0; while (x < 100) { x = x + 1; }").unwrap();
-        b.eval("let x = 0; while (x < 100) { x = x + 1; }").unwrap();
+        a.eval("let mut x = 0; while x < 100 { x = x + 1; }").unwrap();
+        b.eval("let mut x = 0; while x < 100 { x = x + 1; }").unwrap();
         assert_eq!(a.steps_total, b.steps_total);
     }
 
@@ -1524,8 +1532,8 @@ mod fuel_scheduler_tests {
         // GC only ran inside handle_effect, so collections stayed at 0.
         let mut rt = Runtime::new();
         rt.eval(
-            "let i = 0;\n\
-             while (i < 20000) { let o = { a: 1 }; i = i + 1; }",
+            "let mut i = 0;\n\
+             while i < 20000 { let o = { a: 1 }; i = i + 1; }",
         )
         .unwrap();
         assert!(
@@ -1546,9 +1554,9 @@ mod fuel_fork_tests {
         rt.set_fuel(Some(1_000_000)).unwrap();
         let v = rt
             .eval(
-                "let f = perform Fork!(() => { while (true) { let x = 1; } }, { fuel: 2000 });\n\
+                "let f = perform Fork!(|| { while true { let x = 1; } }, { fuel: 2000 });\n\
                  let r = perform Join!(f);\n\
-                 r.err;",
+                 r.err",
             )
             .unwrap();
         let JSValue::String(s) = v else {
@@ -1572,9 +1580,9 @@ mod fuel_fork_tests {
         // (proving the eventual refund is a distinct, later event).
         let outcome = rt
             .eval_hosted(
-                "let f = perform Fork!(() => 42, { fuel: 50000 });\n\
+                "let f = perform Fork!(|| 42, { fuel: 50000 });\n\
                  perform Probe!();\n\
-                 perform Join!(f);",
+                 perform Join!(f)",
             )
             .unwrap();
         let RunOutcome::Pending(calls) = outcome else {
@@ -1608,8 +1616,8 @@ mod fuel_fork_tests {
         // whole run pauses rather than the child failing alone.
         let outcome = rt
             .eval_hosted(
-                "let f = perform Fork!(() => { while (true) { let x = 1; } });\n\
-                 perform Join!(f);",
+                "let f = perform Fork!(|| { while true { let x = 1; } });\n\
+                 perform Join!(f)",
             )
             .unwrap();
         assert!(matches!(
@@ -1623,7 +1631,7 @@ mod fuel_fork_tests {
         let mut rt = Runtime::new();
         rt.set_fuel(Some(100)).unwrap();
         let err = rt
-            .eval("let f = perform Fork!(() => 1, { fuel: 5000 }); 1;")
+            .eval("let f = perform Fork!(|| 1, { fuel: 5000 }); 1")
             .unwrap_err();
         assert!(err.to_string().contains("insufficient fuel"), "{err}");
     }
@@ -1632,7 +1640,7 @@ mod fuel_fork_tests {
     fn fork_with_non_integer_fuel_is_a_type_error() {
         let mut rt = Runtime::new();
         let err = rt
-            .eval("perform Fork!(() => 1, { fuel: \"lots\" });")
+            .eval("perform Fork!(|| 1, { fuel: \"lots\" })")
             .unwrap_err();
         assert!(err.to_string().contains("fuel"), "{err}");
     }
@@ -1651,14 +1659,14 @@ mod fuel_fork_tests {
         // of the scheduler and killed the whole run.
         let v = rt
             .eval(
-                "let child = perform Fork!(() => {\n\
-                     perform Fork!(() => 1, { fuel: 100000 });\n\
+                "let child = perform Fork!(|| {\n\
+                     perform Fork!(|| 1, { fuel: 100000 });\n\
                      1;\n\
                  }, { fuel: 2000 });\n\
                  let r = perform Join!(child);\n\
                  let survived = 40 + 2;\n\
                  let out = { reason: r.err, survived: survived };\n\
-                 out;",
+                 out",
             )
             .unwrap();
         let HostValue::Object(fields) = to_host_value(&rt.interpreter, v).unwrap() else {
@@ -1687,9 +1695,9 @@ mod fuel_fork_tests {
         // join sees {err}; the run is unaffected.
         let v = rt
             .eval(
-                "let f = perform Fork!(() => 1, { fuel: 0 });\n\
+                "let f = perform Fork!(|| 1, { fuel: 0 });\n\
                  let r = perform Join!(f);\n\
-                 r.err;",
+                 r.err",
             )
             .unwrap();
         let JSValue::String(s) = v else {

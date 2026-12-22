@@ -4,13 +4,21 @@
 //! The continuation stack makes control flow explicit.
 
 use crate::arena::{Arena, ArenaId};
-use crate::ast::{BinaryOp, ExprId, StmtId, UnaryOp};
+use crate::ast::{BinaryOp, Block, ExprId, UnaryOp};
 use crate::env::EnvId;
 use crate::string_pool::StrId;
-use crate::value::JSValue;
+use crate::value::{JSValue, ObjId};
 
 /// Continuation ID - index into the continuation arena
 pub type ContId = ArenaId<Kont>;
+
+/// What a `SequenceK` frame builds from its elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SequenceKind {
+    Array,
+    Tuple,
+}
 
 /// Continuation frame - what to do when we have a value
 #[derive(Clone, Debug, PartialEq)]
@@ -119,70 +127,77 @@ pub enum Kont {
         k: ContId,
     },
 
-    //Conditionals    /// if (test) { consequent } else { alternate }
+    /// if test { consequent } else { alternate } - evaluating the test
     IfK {
-        consequent: StmtId,
-        alternate: StmtId,
-        env: EnvId,
-        k: ContId,
-    },
-
-    /// test ? consequent : alternate
-    CondK {
         consequent: ExprId,
-        alternate: ExprId,
+        alternate: Option<ExprId>,
         env: EnvId,
         k: ContId,
     },
 
-    //Loops    /// while (test) { body } - loop marker for break/continue
+    //Loops
+    /// while test { body } - evaluating the test
     WhileK {
         test: ExprId,
-        body: StmtId,
+        body: ExprId,
         env: EnvId,
         k: ContId,
     },
 
-    /// while body evaluated, continue to test
+    /// while test { body } - evaluating the body
     WhileBodyK {
         test: ExprId,
-        body: StmtId,
+        body: ExprId,
         env: EnvId,
         k: ContId,
     },
 
-    /// for loop - evaluating test
-    ForTestK {
-        test: ExprId,
-        update: ExprId,
-        body: StmtId,
+    /// for name in iter { body } - evaluating the array
+    ForInK {
+        name: StrId,
+        body: ExprId,
         env: EnvId,
         k: ContId,
     },
 
-    /// for loop - test result check
-    ForTestResultK {
-        test: ExprId,
-        update: ExprId,
-        body: StmtId,
+    /// for name in iter { body } - evaluating the body. Goes on with the
+    /// element at `next`. The loop ends at `length`, which the array had when
+    /// the loop started.
+    ForInBodyK {
+        name: StrId,
+        body: ExprId,
+        array: ObjId,
+        next: u64,
+        length: u64,
         env: EnvId,
         k: ContId,
     },
 
-    /// for loop - evaluating body
-    ForBodyK {
-        test: ExprId,
-        update: ExprId,
-        body: StmtId,
+    /// for name in start..end { body } - evaluating the start
+    RangeStartK {
+        name: StrId,
+        end: ExprId,
+        body: ExprId,
         env: EnvId,
         k: ContId,
     },
 
-    /// for loop - evaluating update
-    ForUpdateK {
-        test: ExprId,
-        update: ExprId,
-        body: StmtId,
+    /// for name in start..end { body } - have the start, evaluating the end
+    RangeEndK {
+        name: StrId,
+        start: i64,
+        body: ExprId,
+        env: EnvId,
+        k: ContId,
+    },
+
+    /// for name in start..end { body } - evaluating the body. Goes on with
+    /// `next`.
+    RangeBodyK {
+        name: StrId,
+        next: i64,
+        end: i64,
+        body: ExprId,
         env: EnvId,
         k: ContId,
     },
@@ -213,14 +228,15 @@ pub enum Kont {
         k: ContId,
     },
 
-    /// Return expression - convert value to Returning control
+    /// `return value` - evaluating the value
     ReturnExprK {
         k: ContId,
     },
 
     // Literals
-    /// Array literal - evaluating elements
-    ArrayK {
+    /// Array or tuple literal - evaluating elements
+    SequenceK {
+        kind: SequenceKind,
         done: Vec<JSValue>,
         elems_start: u32,
         elems_idx: u16,
@@ -246,42 +262,31 @@ pub enum Kont {
         k: ContId,
     },
 
-    /// const x = init
-    ConstK {
-        name: StrId,
-        env: EnvId,
-        k: ContId,
-    },
-
-    //Statement Sequences    /// Block/sequence of statements
-    SeqK {
-        stmts_start: u32,
-        stmts_idx: u32,
-        stmts_count: u32,
-        env: EnvId,
-        k: ContId,
-    },
-
-    /// Expression statement - discard value
-    ExprStmtK {
-        k: ContId,
-    },
-
-    //Block Expression    /// Block expression - evaluating statements, then final expr
+    /// Block or program - evaluating a statement, whose value is dropped.
+    /// Goes on with the statement at `stmts_idx`, then the block's value.
     BlockK {
-        stmts_start: u32,
+        block: Block,
         stmts_idx: u32,
-        stmts_count: u32,
-        final_expr: ExprId,
         env: EnvId,
         k: ContId,
     },
 
-    //Pattern Matching    /// Match expression - trying arms in order
+    //Pattern Matching    /// Match expression - evaluating the scrutinee
     MatchK {
+        arms_start: u32,
+        arms_count: u16,
+        env: EnvId,
+        k: ContId,
+    },
+
+    /// Match expression - evaluating the guard of arm `arms_idx`, whose
+    /// pattern matched
+    GuardK {
+        scrutinee: JSValue,
         arms_start: u32,
         arms_idx: u16,
         arms_count: u16,
+        match_env: EnvId,
         env: EnvId,
         k: ContId,
     },
@@ -334,41 +339,35 @@ impl Kont {
             | Kont::AssignIndexKeyK { k, .. }
             | Kont::AssignIndexValK { k, .. }
             | Kont::IfK { k, .. }
-            | Kont::CondK { k, .. }
             | Kont::WhileK { k, .. }
             | Kont::WhileBodyK { k, .. }
-            | Kont::ForTestK { k, .. }
-            | Kont::ForTestResultK { k, .. }
-            | Kont::ForBodyK { k, .. }
-            | Kont::ForUpdateK { k, .. }
+            | Kont::ForInK { k, .. }
+            | Kont::ForInBodyK { k, .. }
+            | Kont::RangeStartK { k, .. }
+            | Kont::RangeEndK { k, .. }
+            | Kont::RangeBodyK { k, .. }
             | Kont::CalleeK { k, .. }
             | Kont::ArgsK { k, .. }
             | Kont::ReturnK { k, .. }
             | Kont::ReturnExprK { k, .. }
-            | Kont::ArrayK { k, .. }
+            | Kont::SequenceK { k, .. }
             | Kont::ObjectK { k, .. }
             | Kont::LetK { k, .. }
-            | Kont::ConstK { k, .. }
-            | Kont::SeqK { k, .. }
-            | Kont::ExprStmtK { k, .. }
             | Kont::BlockK { k, .. }
             | Kont::MatchK { k, .. }
+            | Kont::GuardK { k, .. }
             | Kont::HandlerK { k, .. }
             | Kont::PerformArgsK { k, .. }
             | Kont::HandleWithK { k, .. } => Some(*k),
         }
     }
 
-    /// Check if this is a loop continuation (for break/continue)
-    pub fn is_loop(&self) -> bool {
+    /// Whether this frame waits for the body of a loop, so that `break` and
+    /// `continue` stop at it.
+    pub fn is_loop_body(&self) -> bool {
         matches!(
             self,
-            Kont::WhileK { .. }
-                | Kont::WhileBodyK { .. }
-                | Kont::ForTestK { .. }
-                | Kont::ForTestResultK { .. }
-                | Kont::ForBodyK { .. }
-                | Kont::ForUpdateK { .. }
+            Kont::WhileBodyK { .. } | Kont::ForInBodyK { .. } | Kont::RangeBodyK { .. }
         )
     }
 }

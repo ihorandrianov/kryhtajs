@@ -42,8 +42,8 @@ let t5 = handle {
 } == 20;
 
 // Effect in function
-function useEffect() {
-    return perform Get!();
+fn useEffect() -> i64 / {Get} {
+    perform Get!()
 }
 let t6 = handle {
     useEffect() + useEffect()
@@ -76,9 +76,9 @@ let t9 = handle {
     perform Inc!();
     perform Read!()
 } with {
-    Inc!(resume) -> (s) => resume(())(s + 1),
-    Read!(resume) -> (s) => resume(s)(s),
-    return(x) -> (s) => x
+    Inc!(resume) -> |s| resume(())(s + 1),
+    Read!(resume) -> |s| resume(s)(s),
+    return(x) -> |s| x
 }(0) == 3;
 
 // Mutable cell pattern
@@ -88,9 +88,9 @@ let t10 = handle {
     perform Set!(x * 2);
     perform Read!()
 } with {
-    Set!(v, resume) -> (s) => resume(())(v),
-    Read!(resume) -> (s) => resume(s)(s),
-    return(x) -> (s) => x
+    Set!(v, resume) -> |s| resume(())(v),
+    Read!(resume) -> |s| resume(s)(s),
+    return(x) -> |s| x
 }(0) == 20;
 
 t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8 && t9 && t10

@@ -41,10 +41,12 @@ pub enum HostValue {
     /// or a shape the program can match, such as an object without the key.
     Unit,
     Bool(bool),
-    Int(i32),
+    Int(i64),
     Float(f64),
     Str(String),
     Array(Vec<HostValue>),
+    /// The empty tuple is `()`, so the runtime reads it as `Unit`.
+    Tuple(Vec<HostValue>),
     Object(Vec<(String, HostValue)>),
 }
 
@@ -63,7 +65,7 @@ fn convert_out(interp: &CEKH, v: JSValue, visiting: &mut HashSet<u32>) -> Result
         JSValue::Int(i) => HostValue::Int(i),
         JSValue::Float(f) => HostValue::Float(f),
         JSValue::String(id) => HostValue::Str(interp.strings.get(id).unwrap_or("").to_string()),
-        JSValue::Array(id) | JSValue::Object(id) => {
+        JSValue::Array(id) | JSValue::Tuple(id) | JSValue::Object(id) => {
             if !visiting.insert(id.0) {
                 return Err(JSError::Message(
                     "host boundary: cyclic object cannot cross".to_string(),
@@ -75,11 +77,10 @@ fn convert_out(interp: &CEKH, v: JSValue, visiting: &mut HashSet<u32>) -> Result
                 .ok_or(JSError::InternalError("host boundary: dangling object id"))?;
             let out = match &obj.kind {
                 ObjectKind::Array(data) => {
-                    let mut items = Vec::with_capacity(data.elements.len());
-                    for el in &data.elements {
-                        items.push(convert_out(interp, *el, visiting)?);
-                    }
-                    HostValue::Array(items)
+                    HostValue::Array(convert_all_out(interp, &data.elements, visiting)?)
+                }
+                ObjectKind::Tuple(elements) => {
+                    HostValue::Tuple(convert_all_out(interp, elements, visiting)?)
                 }
                 ObjectKind::Ordinary => {
                     let mut pairs = Vec::with_capacity(obj.properties.len());
@@ -101,13 +102,27 @@ fn convert_out(interp: &CEKH, v: JSValue, visiting: &mut HashSet<u32>) -> Result
             visiting.remove(&id.0);
             out
         }
-        JSValue::Function(_) | JSValue::Handler(_) | JSValue::Continuation(..) => {
+        JSValue::Function(_)
+        | JSValue::Native(_)
+        | JSValue::Handler(_)
+        | JSValue::Continuation(..) => {
             return Err(JSError::Message(
                 "host boundary: cannot convert code (function/handler/continuation) to a host value"
                     .to_string(),
             ));
         }
     })
+}
+
+fn convert_all_out(
+    interp: &CEKH,
+    values: &[JSValue],
+    visiting: &mut HashSet<u32>,
+) -> Result<Vec<HostValue>> {
+    values
+        .iter()
+        .map(|value| convert_out(interp, *value, visiting))
+        .collect()
 }
 
 /// Materialize a host value into the runtime's arenas.
@@ -127,6 +142,12 @@ pub fn from_host_value(interp: &mut CEKH, hv: &HostValue) -> JSValue {
             }
             let id = interp.objects.alloc(obj);
             JSValue::Array(ObjId(id.index() as u32))
+        }
+        HostValue::Tuple(items) if items.is_empty() => JSValue::Unit,
+        HostValue::Tuple(items) => {
+            let elements = items.iter().map(|el| from_host_value(interp, el)).collect();
+            let id = interp.objects.alloc(Object::tuple(elements));
+            JSValue::Tuple(ObjId(id.index() as u32))
         }
         HostValue::Object(pairs) => {
             let values: Vec<(String, JSValue)> = pairs
@@ -195,7 +216,7 @@ mod tests {
     #[test]
     fn function_cannot_cross() {
         let mut rt = Runtime::new();
-        let v = rt.eval("let f = (x) => x; f").unwrap();
+        let v = rt.eval("let f = |x| x; f").unwrap();
         let err = to_host_value(&rt.interpreter, v).unwrap_err();
         assert!(err.to_string().contains("cannot convert"), "{err}");
     }
@@ -203,7 +224,7 @@ mod tests {
     #[test]
     fn cyclic_object_errors_instead_of_hanging() {
         let mut rt = Runtime::new();
-        let v = rt.eval("let o = {}; o.me = o; o").unwrap();
+        let v = rt.eval("let o = { me: 0 }; o.me = o; o").unwrap();
         let err = to_host_value(&rt.interpreter, v).unwrap_err();
         assert!(err.to_string().contains("cyclic"), "{err}");
     }

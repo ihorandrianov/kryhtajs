@@ -1,8 +1,8 @@
 // Test objects and arrays
 
-// An empty object has no keys, so a key pattern does not match
-let obj1 = {};
-let t1 = match (obj1) { {a} => false, _ => true };
+// A key pattern does not match an object without that key
+let obj1 = { b: 1 };
+let t1 = match obj1 { {a} => false, _ => true };
 
 // Object with properties
 let obj2 = { a: 1, b: 2, c: 3 };
@@ -22,12 +22,12 @@ let obj5 = { z: 30 };
 let t5 = obj5[key] == 30;
 
 // Property assignment
-let obj6 = {};
+let obj6 = { a: 0 };
 obj6.a = 100;
 let t6 = obj6.a == 100;
 
 // Bracket property assignment
-let obj7 = {};
+let obj7 = { a: 0 };
 obj7["b"] = 200;
 let t7 = obj7["b"] == 200;
 
@@ -83,7 +83,7 @@ let t17 = arr7[0].a == 1 && arr7[1].b == 2;
 
 // Computed property names
 let propName = "dynamic";
-let obj11 = {};
+let obj11 = { fixed: 0 };
 obj11[propName] = "value";
 let t18 = obj11.dynamic == "value";
 

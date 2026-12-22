@@ -3,7 +3,6 @@
 
 use crate::error::{JSError, Result};
 use crate::host::{HostValue, RunOutcome};
-use crate::parser::Parser;
 use crate::runtime::{FiberId, FiberStatus};
 use crate::snapshot::{read_host_value, write_host_value, ByteReader, ByteWriter};
 use crate::storage::StorageRef;
@@ -11,7 +10,7 @@ use crate::storage::StorageRef;
 // Legacy wire identifier retained so logs created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub(crate) const LOG_MAGIC: &[u8; 4] = b"KRLG";
-pub(crate) const LOG_VERSION: u8 = 7;
+pub(crate) const LOG_VERSION: u8 = 9;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LogHeader {
@@ -265,7 +264,8 @@ pub(crate) fn host_value_bit_eq(a: &HostValue, b: &HostValue) -> bool {
         (HostValue::Int(x), HostValue::Int(y)) => x == y,
         (HostValue::Float(x), HostValue::Float(y)) => x.to_bits() == y.to_bits(),
         (HostValue::Str(x), HostValue::Str(y)) => x == y,
-        (HostValue::Array(xs), HostValue::Array(ys)) => {
+        (HostValue::Array(xs), HostValue::Array(ys))
+        | (HostValue::Tuple(xs), HostValue::Tuple(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| host_value_bit_eq(x, y))
         }
         (HostValue::Object(xs), HostValue::Object(ys)) => {
@@ -407,15 +407,8 @@ impl Runtime {
         rt.set_memory_limit(header.memory)?;
         rt.log = LogMode::Replaying;
 
-        // Mirror eval_hosted's parse-then-run, minus its mode guards.
-        let parser = Parser::with_state(
-            &header.source,
-            rt.interpreter.strings.clone(),
-            rt.ast.clone(),
-        )?;
-        let (arena, strings) = parser.parse_program()?;
-        rt.interpreter.strings = strings;
-        rt.ast = arena;
+        // Mirror eval_hosted's load-then-run, minus its mode guards.
+        rt.load(&header.source)?;
         let ast = std::mem::take(&mut rt.ast);
         let initial = rt.run_hosted_fresh(&ast);
         rt.ast = ast;
@@ -687,8 +680,8 @@ mod tests {
         // and must replay bit-faithfully, landing on the same final value
         // and the same execution index as its live run.
         use crate::host::{HostValue, RunOutcome, to_host_value};
-        let source = "let a = perform Fork!(() => perform Ask!(\"first\"));\n\
-                      let b = perform Fork!(() => perform Ask!(\"second\"));\n\
+        let source = "let a = perform Fork!(|| perform Ask!(\"first\"));\n\
+                      let b = perform Fork!(|| perform Ask!(\"second\"));\n\
                       let ra = perform Join!(a);\n\
                       let rb = perform Join!(b);\n\
                       [ra.ok, rb.ok]";
@@ -745,10 +738,10 @@ mod tests {
         // schedule-independent, not just GC-free-path independent.
         use crate::host::{HostValue, RunOutcome, to_host_value};
         let source = "let digits = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\"];\n\
-                      function decimal(n) { return n < 10 ? digits[n] : decimal(Math.floor(n / 10)) + digits[n % 10]; }\n\
-                      let w = 0; while (w < 5000) { let s = \"x\" + decimal(w); w = w + 1; }\n\
-                      let a = perform Fork!(() => perform Ask!(\"first\"));\n\
-                      let b = perform Fork!(() => perform Ask!(\"second\"));\n\
+                      fn decimal(n: i64) -> str { if n < 10 { digits[n] } else { decimal(n / 10) + digits[n % 10] } }\n\
+                      let mut w = 0; while w < 5000 { let s = \"x\" + decimal(w); w = w + 1; }\n\
+                      let a = perform Fork!(|| perform Ask!(\"first\"));\n\
+                      let b = perform Fork!(|| perform Ask!(\"second\"));\n\
                       let ra = perform Join!(a);\n\
                       let rb = perform Join!(b);\n\
                       [ra.ok, rb.ok]";
@@ -860,8 +853,8 @@ mod tests {
         rt.record_to(&path).unwrap();
         let RunOutcome::Pending(calls) = rt
             .eval_hosted(
-                "let a = perform Fork!(() => perform Ask!(\"first\"));\n\
-                 let b = perform Fork!(() => perform Ask!(\"second\"));\n\
+                "let a = perform Fork!(|| perform Ask!(\"first\"));\n\
+                 let b = perform Fork!(|| perform Ask!(\"second\"));\n\
                  let ra = perform Join!(a);\n\
                  let rb = perform Join!(b);\n\
                  [ra.ok, rb.ok]",
@@ -923,7 +916,7 @@ mod tests {
         let path = temp_path("fnresult.klog");
         let mut rt = Runtime::new();
         rt.record_to(&path).unwrap();
-        rt.eval_hosted("(x) => x").unwrap();
+        rt.eval_hosted("|x| x").unwrap();
         let parsed = parse_log(&std::fs::read(&path).unwrap()).unwrap();
         assert!(matches!(
             parsed.events.as_slice(),
@@ -942,8 +935,8 @@ mod tests {
     #[test]
     fn flagship_record_crash_recover_then_full_replay() {
         let path = temp_path("flagship.klog");
-        let script = "let a = perform Fork!(() => perform Ask!(\"one\"));\n\
-                      let b = perform Fork!(() => perform Ask!(\"two\"));\n\
+        let script = "let a = perform Fork!(|| perform Ask!(\"one\"));\n\
+                      let b = perform Fork!(|| perform Ask!(\"two\"));\n\
                       let ra = perform Join!(a);\n\
                       let rb = perform Join!(b);\n\
                       [ra.ok, rb.ok]";
@@ -1291,7 +1284,7 @@ mod tests {
     #[test]
     fn header_roundtrips_fuel_config() {
         let h = LogHeader {
-            source: "1;".to_string(),
+            source: "1".to_string(),
             grants: vec![],
             fuel: Some(9000),
             quantum: 512,
@@ -1305,7 +1298,7 @@ mod tests {
     #[test]
     fn events_carry_execution_index_stamps() {
         let mut bytes = encode_header(&LogHeader {
-            source: "1;".to_string(),
+            source: "1".to_string(),
             grants: vec![],
             fuel: None,
             quantum: crate::fuel::DEFAULT_QUANTUM,
@@ -1321,7 +1314,7 @@ mod tests {
     #[test]
     fn recorded_out_of_fuel_run_replays_through_its_refuel() {
         let log = temp_path("refuel.klog");
-        let source = "let x = 0; while (x < 200) { x = x + 1; } x;";
+        let source = "let mut x = 0; while x < 200 { x = x + 1; } x";
         let (spent_first, final_steps);
         {
             let mut rt = Runtime::new();
@@ -1348,7 +1341,7 @@ mod tests {
     fn refuel_without_continue_recovers_via_auto_continue() {
         use crate::host::to_host_value;
         let log = temp_path("refuel_crash.klog");
-        let source = "let x = 0; while (x < 200) { x = x + 1; } x;";
+        let source = "let mut x = 0; while x < 200 { x = x + 1; } x";
         {
             let mut rt = Runtime::new();
             rt.set_fuel(Some(100)).unwrap();
@@ -1392,7 +1385,7 @@ mod tests {
         let mut rt = Runtime::new();
         rt.set_fuel(Some(100)).unwrap();
         rt.record_to(&log).unwrap();
-        rt.eval_hosted("while (true) { let x = 1; }").unwrap();
+        rt.eval_hosted("while true { let x = 1; }").unwrap();
         assert!(rt.set_fuel(None).is_err());
         assert!(rt.set_quantum(5).is_err());
     }
@@ -1406,9 +1399,9 @@ mod tests {
             rt.record_to(&path).unwrap();
             let outcome = rt
                 .eval_hosted(
-                    "let a = []; let i = 0;\n\
-                     while (i < 100000) { a[i] = i; i = i + 1; }\n\
-                     i;",
+                    "let a = []; let mut i = 0;\n\
+                     while i < 100000 { a[i] = i; i = i + 1; }\n\
+                     i",
                 )
                 .unwrap();
             assert!(matches!(outcome, RunOutcome::OutOfMemory { .. }));
@@ -1431,7 +1424,7 @@ mod tests {
         let path = temp_path("memfrozen.klog");
         let mut rt = Runtime::new();
         rt.record_to(&path).unwrap();
-        let _ = rt.eval_hosted("1;").unwrap();
+        let _ = rt.eval_hosted("1").unwrap();
         let err = rt.set_memory_limit(Some(1)).unwrap_err();
         assert!(err.to_string().contains("frozen"), "{err}");
     }
@@ -1439,7 +1432,7 @@ mod tests {
     #[test]
     fn identical_runs_produce_bit_identical_logs() {
         let (a, b) = (temp_path("det_a.klog"), temp_path("det_b.klog"));
-        let source = "let x = 0; while (x < 500) { x = x + 1; } x;";
+        let source = "let mut x = 0; while x < 500 { x = x + 1; } x";
         for path in [&a, &b] {
             let mut rt = Runtime::new();
             rt.set_fuel(Some(1_000_000)).unwrap();

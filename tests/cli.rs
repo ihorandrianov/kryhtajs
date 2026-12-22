@@ -7,7 +7,7 @@ fn resume_continues_a_snapshotted_run() {
     let dir = std::env::temp_dir().join("vuzol_cli_test");
     std::fs::create_dir_all(&dir).unwrap();
     let snap = dir.join("cli.snap");
-    let script = dir.join("job.js");
+    let script = dir.join("job.vzl");
     std::fs::write(
         &script,
         format!(
@@ -60,7 +60,7 @@ fn record_then_replay_reproduces_the_run() {
     let dir = std::env::temp_dir().join("vuzol_cli_test");
     std::fs::create_dir_all(&dir).unwrap();
     let log = dir.join("run.klog");
-    let script = dir.join("pure.js");
+    let script = dir.join("pure.vzl");
     std::fs::write(&script, "perform Print!(\"hi\"); 40 + 2").unwrap();
 
     let bin = env!("CARGO_BIN_EXE_vuzol");
@@ -99,8 +99,8 @@ fn replay_rejects_garbage_logs() {
 fn fuel_flag_works_in_any_position() {
     let dir = std::env::temp_dir().join("vuzol_cli_fuel");
     std::fs::create_dir_all(&dir).unwrap();
-    let script = dir.join("bounded.js");
-    std::fs::write(&script, "let x = 0; while (x < 500) { x = x + 1; } x").unwrap();
+    let script = dir.join("bounded.vzl");
+    std::fs::write(&script, "let mut x = 0; while x < 500 { x = x + 1; } x").unwrap();
 
     let bin = env!("CARGO_BIN_EXE_vuzol");
 
@@ -129,4 +129,62 @@ fn fuel_flag_works_in_any_position() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("more than once"));
+}
+
+#[test]
+fn a_tuple_result_prints_as_a_tuple() {
+    let dir = std::env::temp_dir().join("vuzol_cli_tuples");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("tuple.vzl");
+    let bin = env!("CARGO_BIN_EXE_vuzol");
+
+    for (source, shown) in [
+        ("(1, \"a\")", "(1, 'a')\n"),
+        ("(1,)", "(1,)\n"),
+        ("[(1, 2)]", "[[Tuple]]\n"),
+    ] {
+        std::fs::write(&script, source).unwrap();
+        let out = Command::new(bin).arg(&script).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), shown, "{source}");
+    }
+}
+
+#[test]
+fn printing_shows_the_kind_of_a_number() {
+    let dir = std::env::temp_dir().join("vuzol_cli_numbers");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("number.vzl");
+    let bin = env!("CARGO_BIN_EXE_vuzol");
+
+    for (number, expected) in [
+        ("2", "2"),
+        ("2.0", "2.0"),
+        ("2.5", "2.5"),
+        ("-0.0", "-0.0"),
+        ("9007199254740993", "9007199254740993"),
+        ("9223372036854775808.0", "9.223372036854776e18"),
+        ("Math::pow(10.0, 16.0)", "1e16"),
+        ("0.0 / 0.0", "NaN"),
+        ("1.0 / 0.0", "Infinity"),
+        ("-1.0 / 0.0", "-Infinity"),
+    ] {
+        // Print!, the program result, and a result nested in an array.
+        for (tail, shown) in [
+            ("perform Print!(x); x", format!("{expected}\n{expected}\n")),
+            ("[x]", format!("[{expected}]\n")),
+        ] {
+            std::fs::write(&script, format!("let x = {number}; {tail}")).unwrap();
+            let out = Command::new(bin).arg(&script).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                shown,
+                "{number}; {tail}"
+            );
+        }
+    }
 }

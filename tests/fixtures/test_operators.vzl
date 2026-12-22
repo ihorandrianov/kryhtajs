@@ -7,12 +7,12 @@ let t2 = 10 - 4 == 6;
 let t3 = 3 * 4 == 12;
 let t4 = 15 / 3 == 5;
 let t5 = 17 % 5 == 2;
-let t6 = 2 ** 10 == 1024;
+let t6 = Math::pow(2.0, 10.0) == 1024.0;
 
 // Unary
 let t7 = -5 == 0 - 5;
 let t8 = -(-3) == 3;
-let t9 = -1.5 == 0 - 1.5;
+let t9 = -1.5 == 0.0 - 1.5;
 
 // Comparison
 let t10 = 5 > 3;
@@ -51,9 +51,9 @@ let t32 = true;
 let t33 = true;
 let t34 = true;
 
-// Ternary
-let t35 = (true ? 1 : 2) == 1;
-let t36 = (false ? 1 : 2) == 2;
+// if as an expression
+let t35 = (if true { 1 } else { 2 }) == 1;
+let t36 = (if false { 1 } else { 2 }) == 2;
 
 // Nullish coalescing (not yet implemented)
 let t37 = true;
