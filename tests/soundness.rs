@@ -9,7 +9,7 @@
 //! another type. It takes few names, so that blocks and closures shadow and
 //! capture each other all the time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::slice;
 
@@ -18,7 +18,7 @@ use vuzol::parser::Parser;
 use vuzol::string_pool::StringPool;
 use vuzol::typecheck::diagnostics::Severity;
 use vuzol::typecheck::{Checked, Session};
-use vuzol::types::Type;
+use vuzol::types::{EffectRow, Type};
 use vuzol::{JSValue, RunOutcome, Runtime};
 
 const SEED: u64 = 0x05ee_d0fa_5afe;
@@ -30,7 +30,7 @@ const MEMORY: u64 = 4 * 1024 * 1024;
 const ALLOWED_FAULTS: [&str; 4] = [
     "i64 overflow in ",
     "division by zero in ",
-    "index ",
+    " is out of range for an array of length ",
     " does not fit i64",
 ];
 
@@ -86,7 +86,7 @@ enum Entry {
         ty: Ty,
         mutable: bool,
     },
-    Generic(Shape),
+    Generic(Shape, Declared),
     /// A name whose type the program leaves to inference. One wrong use of it
     /// is a mistake that only shows far away.
     Loose {
@@ -118,6 +118,19 @@ enum Shape {
     /// `(Vec<T>, fn(T) -> U / E) -> Vec<U> / E`. Never a closure, because a
     /// closure cannot say that its parameter is a `Vec` of any type.
     Map,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Declared {
+    Fn,
+    Closure,
+}
+
+#[derive(Debug, Clone)]
+struct Generic {
+    name: String,
+    shape: Shape,
+    declared: Declared,
 }
 
 impl Ty {
@@ -184,6 +197,8 @@ struct Generator {
     /// Chance in 1000 for an expression of a wrong type.
     mistakes: usize,
     counters: usize,
+    /// Features of the current program that its text does not show.
+    written: BTreeSet<&'static str>,
 }
 
 impl Generator {
@@ -204,6 +219,7 @@ impl Generator {
             }],
             mistakes,
             counters: 0,
+            written: BTreeSet::new(),
         }
     }
 
@@ -259,11 +275,15 @@ impl Generator {
             .collect()
     }
 
-    fn generics(&self) -> Vec<(String, Shape)> {
+    fn generics(&self) -> Vec<Generic> {
         self.visible()
             .into_iter()
             .filter_map(|(name, entry)| match entry {
-                Entry::Generic(shape) => Some((name, shape)),
+                Entry::Generic(shape, declared) => Some(Generic {
+                    name,
+                    shape,
+                    declared,
+                }),
                 _ => None,
             })
             .collect()
@@ -333,7 +353,12 @@ impl Generator {
             7 | 8 => self.generic_call(ty, depth - 1),
             9 => {
                 let item = self.expr(ty, depth - 1);
-                let index = self.random.below(2);
+                let index = if self.mistakes > 0 && self.random.percent(10) {
+                    let ty = self.ty(0);
+                    self.small_expr(&ty)
+                } else {
+                    self.random.below(2).to_string()
+                };
                 format!("[{item}, {}][{index}]", self.expr(ty, 0))
             }
             10 => self.leave(ty, depth - 1),
@@ -556,27 +581,41 @@ impl Generator {
         if generics.is_empty() {
             return self.small_expr(ty);
         }
-        let (name, shape) = self.random.pick(&generics).clone();
+        let generic = self.random.pick(&generics).clone();
+        match self.call_of(&generic, ty, depth) {
+            Some(call) => call,
+            None => self.own_expr(ty, depth),
+        }
+    }
+
+    /// A call that gives a `ty`, if the shape of the function has one.
+    fn call_of(&mut self, generic: &Generic, ty: &Ty, depth: usize) -> Option<String> {
         let row = self.function().row;
-        match (shape, ty) {
-            (Shape::Same, _) => format!("{name}({})", self.expr(ty, depth)),
-            (Shape::Wrap, Ty::Vec(item)) => format!("{name}({})", self.expr(item, depth)),
+        let name = &generic.name;
+        let args = match (generic.shape, ty) {
+            (Shape::Same, _) => self.expr(ty, depth),
+            (Shape::Wrap, Ty::Vec(item)) => self.expr(item, depth),
             (Shape::Swap, Ty::Tuple(items)) if items.len() == 2 => {
                 let (first, second) = (self.expr(&items[1], depth), self.expr(&items[0], depth));
-                format!("{name}({first}, {second})")
+                format!("{first}, {second}")
             }
             (Shape::Apply, _) => {
                 let param = self.ty(0);
                 let arg = self.expr(&param, depth);
-                format!("{name}({}, {arg})", self.closure(&[param], ty, row, depth))
+                format!("{}, {arg}", self.closure(&[param], ty, row, depth))
             }
             (Shape::Map, Ty::Vec(item)) => {
                 let param = self.ty(0);
                 let xs = self.expr(&Ty::Vec(Box::new(param.clone())), depth);
-                format!("{name}({xs}, {})", self.closure(&[param], item, row, depth))
+                format!("{xs}, {}", self.closure(&[param], item, row, depth))
             }
-            _ => self.own_expr(ty, depth),
-        }
+            _ => return None,
+        };
+        self.written.insert(match generic.declared {
+            Declared::Fn => "call of a generic fn",
+            Declared::Closure => "call of a generic closure",
+        });
+        Some(format!("{name}({args})"))
     }
 
     fn loose_use(&mut self, ty: &Ty, depth: usize) -> String {
@@ -609,6 +648,7 @@ impl Generator {
     }
 
     fn closure(&mut self, params: &[Ty], ret: &Ty, row: Row, depth: usize) -> String {
+        self.written.insert("closure");
         self.scopes.push(Scope { names: vec![] });
         let annotate = self.random.percent(80);
         let mut written = vec![];
@@ -740,7 +780,8 @@ impl Generator {
                 let test = self.expr(&Ty::Bool, depth);
                 format!("(if {test} {})", self.block(&Ty::Unit, depth))
             }
-            6 if self.function().row == Row::Gc || self.random.percent(2) => "perform Gc!()".into(),
+            6 if self.function().row == Row::Gc => "perform Gc!()".into(),
+            6 if self.mistakes > 0 && self.random.percent(20) => "perform Gc!()".into(),
             _ => self.call(&Ty::Unit, depth),
         }
     }
@@ -1001,12 +1042,36 @@ impl Generator {
         } else {
             write!(text, "fn {name}{} ", function.replace('@', &before)).unwrap();
         }
-        self.declare(&name, Entry::Generic(shape));
+        let declared = if as_closure {
+            Declared::Closure
+        } else {
+            Declared::Fn
+        };
+        self.declare(&name, Entry::Generic(shape, declared));
+        if self.random.percent(30) {
+            return;
+        }
+        let generic = Generic {
+            name,
+            shape,
+            declared,
+        };
+        for _ in 0..2 {
+            let (one, other) = (self.ty(0), self.ty(0));
+            let ty = match shape {
+                Shape::Same | Shape::Apply => one,
+                Shape::Wrap | Shape::Map => Ty::Vec(Box::new(one)),
+                Shape::Swap => Ty::Tuple(vec![one, other]),
+            };
+            let call = self.call_of(&generic, &ty, depth.min(1));
+            probe(&call.expect("the type fits the shape"), &ty, text);
+        }
     }
 
     /// A program for the same session as the ones before it. It ends in a tuple
     /// of variables, so that their values can be compared with their types.
     fn program(&mut self) -> String {
+        self.written.clear();
         let mut text = String::new();
         for _ in 0..2 + self.random.below(5) {
             self.statement(3, &mut text);
@@ -1069,6 +1134,9 @@ struct Tally {
     finished: usize,
     faulted: usize,
     unfinished: usize,
+    /// Accepted programs that perform an effect somewhere in their text and
+    /// have no effect by their type.
+    pure_with_effects: usize,
     /// Accepted programs with each feature.
     features: BTreeMap<&'static str, usize>,
     /// The code of the first error of each rejected program.
@@ -1077,10 +1145,8 @@ struct Tally {
     clean: (usize, usize),
 }
 
-const FEATURES: [(&str, &str); 10] = [
-    ("closure", "|"),
-    ("generic fn", "<T"),
-    ("generic closure", "|x"),
+/// Features that show in the text of a program.
+const FEATURES: [(&str, &str); 7] = [
     ("assignment", " = "),
     ("push", ".push("),
     ("match", "match "),
@@ -1105,7 +1171,10 @@ fn probe(value: &str, ty: &Ty, text: &mut String) {
     write!(text, "{probe}; ").unwrap();
 }
 
-fn note_features(source: &str, tally: &mut Tally) {
+fn note_features(source: &str, written: &BTreeSet<&'static str>, tally: &mut Tally) {
+    for feature in written {
+        *tally.features.entry(feature).or_default() += 1;
+    }
     for (feature, text) in FEATURES {
         let found = match feature {
             // Not the `=` of a `let`.
@@ -1121,6 +1190,17 @@ fn note_features(source: &str, tally: &mut Tally) {
         };
         *tally.features.entry(feature).or_default() += usize::from(found);
     }
+}
+
+/// Whether a run of `source` performs `Gc`. The value of a program here is a
+/// tuple or `()`, so a string can only come from the handler.
+fn performs_gc(source: &str) -> bool {
+    let mut runtime = Runtime::new();
+    runtime.set_fuel(Some(FUEL)).unwrap();
+    runtime.set_memory_limit(Some(MEMORY)).unwrap();
+    let handled = format!("handle {{ {source} }} with {{ Gc!(resume) -> \"performed\" }}");
+    let outcome = runtime.eval_hosted(&handled);
+    matches!(outcome, Ok(RunOutcome::Done(JSValue::String(_))))
 }
 
 /// Runs one session of up to three programs.
@@ -1147,6 +1227,7 @@ fn run_session(seed: u64, tally: &mut Tally) {
         let Checked {
             session: next,
             value,
+            effects,
             ..
         } = match session.check(&program) {
             Ok(checked) => checked,
@@ -1163,8 +1244,12 @@ fn run_session(seed: u64, tally: &mut Tally) {
         };
         tally.accepted += 1;
         tally.clean.0 += usize::from(clean);
-        note_features(&source, tally);
+        note_features(&source, &generator.written, tally);
         session = next;
+        if history.is_empty() && effects == EffectRow::pure() && source.contains("perform Gc!") {
+            tally.pure_with_effects += 1;
+            assert!(!performs_gc(&source), "seed {seed}: is not pure\n{source}");
+        }
         write!(history, "{source}\n\n").unwrap();
 
         match runtime.eval_hosted(&source) {
@@ -1211,6 +1296,7 @@ fn assert_useful(tally: &Tally) {
     assert!(share >= 40, "only {share}% of the programs are accepted");
     let share = tally.finished * 100 / tally.accepted;
     assert!(share >= 50, "only {share}% of the accepted programs finish");
+    assert!(tally.pure_with_effects > 0, "no pure row was put to a test");
     for (feature, count) in &tally.features {
         let share = count * 100 / tally.accepted;
         assert!(
