@@ -74,8 +74,7 @@ Vuzol has no exceptions. A failure is a value, an effect, or a fault:
 - **Recoverable failures** are effects. Call `perform Fail!(reason)` and let a
   handler decide. The handler can call `resume(fallback)` to continue from
   the `perform`. If it returns without resuming, the handled block stops and
-  the clause's value becomes the block's result. A handler that never resumes
-  behaves like `catch`, but a handler can also resume.
+  the clause's value becomes the block's result.
 - **Faults**, such as calling a non-function, passing the wrong number of
   arguments, reading an unknown name, testing a condition that is not a
   boolean, adding a string to a number, or performing an unknown effect, kill

@@ -16,12 +16,9 @@ let t3 = sub(10, 3) == 7;
 let div = |a, b| { a / b };
 let t4 = div(20, 4) == 5;
 
-// Nested calls (using intermediate vars due to nested call bug)
+// Nested calls
 fn inc(x: i64) -> i64 { x + 1 }
-let r1 = inc(0);
-let r2 = inc(r1);
-let r3 = inc(r2);
-let t5 = r3 == 3;
+let t5 = inc(inc(inc(0))) == 3;
 
 // Recursion
 fn fib(n: i64) -> i64 {

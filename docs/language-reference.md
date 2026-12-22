@@ -53,7 +53,9 @@ answer
 
 These words are reserved: `as`, `break`, `continue`, `effect`, `else`, `enum`,
 `false`, `fn`, `for`, `handle`, `handler`, `if`, `in`, `let`, `match`, `mut`,
-`perform`, `return`, `struct`, `true`, `while`, `with`.
+`perform`, `return`, `struct`, `true`, `while`, `with`. The words `const`, `do`,
+`function`, `null`, `this`, `throw`, `try`, `typeof`, `undefined`, and `var`
+mean nothing in Vuzol, and each is a syntax error.
 
 A number literal is decimal. `1` is an `i64`, a signed 64-bit integer.
 `1.0`, `1e16`, and `2.5e-3` are `f64`, a 64-bit float. A float literal has a
@@ -787,5 +789,5 @@ for these `0.1` limitations:
 - String escapes are retained rather than decoded.
 - There are no modules, imports, methods, or string interpolation.
 
-These behaviors are documented so programs can avoid depending on accidental
-compatibility. Tightening them may be intentionally breaking before `1.0`.
+These behaviors are documented so programs can avoid depending on them.
+Tightening them may be intentionally breaking before `1.0`.

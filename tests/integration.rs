@@ -904,7 +904,7 @@ fn unit_equals_unit_and_faults_against_other_kinds() {
 }
 
 #[test]
-fn empty_parentheses_are_unit_unless_an_arrow_follows() {
+fn empty_parentheses_are_unit() {
     assert_eq!(
         run_js("let f = || (); f() == ()").unwrap(),
         JSValue::Bool(true)

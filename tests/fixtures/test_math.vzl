@@ -62,11 +62,9 @@ let t34 = Math::sign(5.0) == 1.0;
 let t35 = Math::sign(-5.0) == -1.0;
 let t36 = Math::sign(0.0) == 0.0;
 
-// Chained operations (using intermediate vars due to nested call bug)
-let sqrt10 = Math::sqrt(10.0);
-let t37 = Math::floor(sqrt10) == 3.0;
-let floorNeg = Math::floor(-2.5);
-let t38 = Math::abs(floorNeg) == 3.0;
+// Nested calls
+let t37 = Math::floor(Math::sqrt(10.0)) == 3.0;
+let t38 = Math::abs(Math::floor(-2.5)) == 3.0;
 
 // Final result
 t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8 && t9 && t10 &&
