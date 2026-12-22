@@ -1136,6 +1136,57 @@ mod effects {
         );
     }
 
+    /// A call performs its open row at once, but nothing has to be decided about
+    /// that row before the end of the function.
+    #[test]
+    fn a_call_does_not_tie_its_result_to_the_effects_around() {
+        let keep = "let keep = |h| { h(); h };";
+        accepts(
+            &format!("{keep} let mut x = keep(|| ()); perform Print!(1); let y: fn() = x; y"),
+            "fn() -> () / {Print}",
+        );
+        accepts(
+            "fn keep<effect E>(h: fn() / E) -> (fn() / E) / E { h(); h }
+             fn run() -> (fn()) / {Print} {
+                 let x = keep(|| ());
+                 perform Print!(1);
+                 x
+             }
+             run()",
+            "fn() -> () / {Print}",
+        );
+        accepts(
+            "|h| { h(); let y: fn() = h; perform Print!(1); }",
+            "fn(fn() -> ()) -> () / {Print}",
+        );
+    }
+
+    #[test]
+    fn a_row_cannot_contain_itself() {
+        let traced = "fn traced<effect E>(f: fn() / E) / {Print, ..E} { perform Print!(1); f() }
+                      fn swept<effect E>(f: fn() / E) / {Gc, ..E} { perform Gc!(); f() }";
+        accepts(
+            &format!("{traced} let f = |g| {{ g(); traced(g); g(); }}; f(|| ())"),
+            "() / {Print}",
+        );
+        accepts(
+            &format!("{traced} let f = |g: fn()| {{ traced(g); swept(g); }}; f(|| ())"),
+            "() / {Print, Gc}",
+        );
+        rejects(
+            &format!("{traced} |g| {{ traced(g); swept(g); }}"),
+            &["E0282 ‹swept(g)› cannot tell this `Gc` from the effects of a parameter"],
+        );
+    }
+
+    #[test]
+    fn a_closure_passes_on_one_row_only() {
+        rejects(
+            "fn both<effect E, effect F>(f: fn() / E, g: fn() / F) { let h = || { f(); g(); }; }",
+            &["E0401 ‹g()› this closure already performs `..E`, and a row has one such part"],
+        );
+    }
+
     #[test]
     fn a_missing_effect_is_reported_once_per_function() {
         rejects(
