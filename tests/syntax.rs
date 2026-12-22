@@ -2,12 +2,19 @@
 //! what a syntax error says and points at.
 
 use vuzol::error::SyntaxError;
-use vuzol::{JSError, JSValue, Runtime};
+use vuzol::{HostValue, JSError, JSValue, RunOutcome, Runtime};
 
 fn eval(source: &str) -> JSValue {
     Runtime::new()
         .eval(source)
         .unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
+fn fault(source: &str) -> String {
+    match Runtime::new().eval(source) {
+        Ok(value) => panic!("{source}: expected a fault, got {value:?}"),
+        Err(error) => error.to_string(),
+    }
 }
 
 fn syntax_error(source: &str) -> SyntaxError {
@@ -117,4 +124,50 @@ fn a_pattern_can_be_a_negative_number() {
         ("match (1) { -9223372036854775809 => 1 }", "out of range"),
         ("match (1) { -x => 1 }", "number"),
     ]);
+}
+
+#[test]
+fn a_path_names_a_builtin() {
+    for (source, expected) in [
+        ("Math::floor(2.5)", JSValue::Float(2.0)),
+        ("Math::PI", JSValue::Float(std::f64::consts::PI)),
+        ("Math :: E", JSValue::Float(std::f64::consts::E)),
+        ("let up = Math::ceil; up(1.5)", JSValue::Float(2.0)),
+        ("Math::floor == Math::floor", JSValue::Bool(true)),
+        ("Math::floor == Math::ceil", JSValue::Bool(false)),
+    ] {
+        assert_eq!(eval(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn a_path_to_nothing_is_an_error() {
+    assert_eq!(fault("Math::flor(1.5)"), "unknown path `Math::flor`");
+    assert_eq!(fault("Nope::x"), "unknown path `Nope::x`");
+    assert_eq!(fault("let m = Math; m"), "unknown name `Math`");
+    assert_syntax_errors(&[
+        ("Math::", "expected a name after `::`"),
+        ("Math::5", "expected a name after `::`"),
+        ("A::b::c", "a path has two names"),
+        ("Math.floor(1.5)", "`Math::floor`"),
+    ]);
+}
+
+#[test]
+fn a_builtin_function_survives_a_snapshot() {
+    let mut runtime = Runtime::new();
+    runtime.grant("Ask").unwrap();
+    runtime
+        .eval_hosted("let fs = [Math::floor, Math::ceil]; perform Ask!(); perform Gc!(); fs[1](1.5)")
+        .unwrap();
+    let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
+    let mut restored = Runtime::from_snapshot(&bytes).unwrap();
+    let RunOutcome::Pending(calls) = restored.run_resumed().unwrap() else {
+        panic!("the restored run must ask again");
+    };
+    restored.resume_with(calls[0].id, HostValue::Unit).unwrap();
+    let RunOutcome::Done(value) = restored.run_hosted_continue().unwrap() else {
+        panic!("the restored run must finish");
+    };
+    assert_eq!(value, JSValue::Float(2.0));
 }
