@@ -9,6 +9,7 @@ use super::{Checker, Unknown, UnknownOrigin};
 use crate::ast::{Block, Expr, ExprId, Stmt, StmtId};
 use crate::span::Span;
 use crate::string_pool::StrId;
+use crate::type_table::RecordId;
 use crate::types::{EffectDefId, Names, RowParamId, RowTail, Type};
 
 impl Checker<'_> {
@@ -119,7 +120,12 @@ impl Checker<'_> {
         if let Cause::Row(RowError::NotIncluded { missing, .. }) = &error.cause
             && matches!(
                 kind,
-                Some(ReasonKind::Annotation | ReasonKind::Return | ReasonKind::Parameter)
+                Some(
+                    ReasonKind::Annotation
+                        | ReasonKind::Return
+                        | ReasonKind::Parameter
+                        | ReasonKind::Field
+                )
             )
         {
             let missing = list(&self.effect_names(&missing.effects, missing.param));
@@ -169,7 +175,13 @@ impl Checker<'_> {
             .with_help("move the declaration up"),
             // The name can be the one that the `let` around `span` declares.
             Lookup::Unknown { .. } => {
-                Diagnostic::new(Code::UnknownName, unknown.clone(), span, unknown)
+                let mut diagnostic =
+                    Diagnostic::new(Code::UnknownName, unknown.clone(), span, unknown);
+                if let Some(variant) = self.session.types.variants_named(name).next() {
+                    let path = self.record_name(RecordId::Variant(variant));
+                    diagnostic = diagnostic.with_help(format!("write `{path}`"));
+                }
+                diagnostic
             }
             Lookup::Found(_) => unreachable!("the name is known"),
         }
@@ -190,6 +202,10 @@ impl Checker<'_> {
             UnknownOrigin::Elements => (
                 "cannot tell the type of the elements".to_string(),
                 "write the type, as in `let xs: Vec<i64> = [];`".to_string(),
+            ),
+            UnknownOrigin::Entries => (
+                "cannot tell the types of the keys and the values".to_string(),
+                "write the type, as in `let m: Map<str, i64> = Map::new();`".to_string(),
             ),
             UnknownOrigin::Parameter(name) => {
                 let name = self.text(name);
@@ -329,6 +345,7 @@ fn explain(kind: ReasonKind) -> Option<&'static str> {
         ReasonKind::NoReturn => "expected because this function declares no return type",
         ReasonKind::Parameter => "expected because of this parameter",
         ReasonKind::Variable => "expected because of this variable",
+        ReasonKind::Field => "expected because of this field",
         ReasonKind::SameAs => "expected because of this value",
         ReasonKind::NoElse => "expected because this `if` has no `else`",
         ReasonKind::LoopBody => "expected because the body of a loop has no value",

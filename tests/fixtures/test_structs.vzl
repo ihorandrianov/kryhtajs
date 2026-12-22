@@ -50,7 +50,7 @@ s9.items.count = s9.items.count + 1;
 let t9 = s9.items.count == 6;
 
 // Empty array
-let arr1 = [];
+let arr1: Vec<i64> = [];
 let t10 = arr1.len() == 0;
 
 // Array with elements

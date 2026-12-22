@@ -32,6 +32,8 @@ pub(super) enum ReasonKind {
     Variable,
     /// Another value that must have the same type.
     SameAs,
+    /// The field or the part of a payload that a value is for.
+    Field,
     /// The span is the `if`.
     NoElse,
     /// The span is the `while` or the `for`.
@@ -141,6 +143,9 @@ impl Checker<'_> {
         }
         for operator in &self.pending {
             self.solver.add_free_vars(&operator.operand, &mut fixed);
+        }
+        for key in &self.keys {
+            self.solver.add_free_vars(&key.ty, &mut fixed);
         }
         fixed
     }

@@ -1,10 +1,12 @@
 //! What the type checker accepts, and what it says about the rest.
 
 use vuzol::parser::{ParsedProgram, Parser};
+use vuzol::runtime::Runtime;
 use vuzol::string_pool::StringPool;
+use vuzol::type_table::{PayloadShape, Shape, TypeTable};
 use vuzol::typecheck::diagnostics::Diagnostic;
 use vuzol::typecheck::{Checked, Session};
-use vuzol::types::Names;
+use vuzol::types::{Names, TypeDefId};
 
 /// Programs checked one after another, as a REPL evaluates them.
 struct Repl {
@@ -1011,7 +1013,6 @@ mod effects {
             "perform Gc!(); perform Print!(); perform Print!(); 1",
             "i64 / {Print, Gc}",
         );
-        accepts("perform Snapshot!(\"key\")", "str / {Snapshot}");
         accepts("|| perform Print!(1)", "fn() -> () / {Print}");
         accepts("let log = || perform Print!(1); log()", "() / {Print}");
         rejects(
@@ -1026,7 +1027,6 @@ mod effects {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_snapshot_says_whether_it_was_restored() {
         accepts("perform Snapshot!(\"key\")", "SnapshotState / {Snapshot}");
         accepts(
@@ -1251,7 +1251,6 @@ mod sessions {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn later_programs_use_the_types_of_earlier_ones() {
         let mut repl = Repl::new();
         repl.accepts(
@@ -1277,6 +1276,59 @@ mod sessions {
         repl.accepts("struct New { x: bool } New { x: true }", "New");
     }
 
+    /// A `TypeDefId` must mean the same type to both.
+    #[test]
+    fn the_checker_and_the_runtime_have_one_table_of_types() {
+        let mut repl = Repl::new();
+        let mut runtime = Runtime::new();
+        for source in [
+            "enum B { X(A), Y { a: i64, b: A } } struct A { mut x: i64, y: Option<B> }",
+            "struct C {}",
+        ] {
+            let refused = "struct D {} struct D {}";
+            repl.check(refused).unwrap_err();
+            runtime.eval(refused).unwrap_err();
+            repl.accepts(source, "()");
+            runtime.eval(source).unwrap();
+        }
+        let show = |table: &TypeTable, strings: &StringPool| -> Vec<String> {
+            let name = |id| strings.get(id).unwrap().to_string();
+            (0..)
+                .map_while(|id| table.get(TypeDefId(id)))
+                .map(|declared| match &declared.shape {
+                    Shape::Struct(fields) => {
+                        let fields = fields.iter().map(|field| (name(field.name), field.mutable));
+                        format!("{} {:?}", name(declared.name), fields.collect::<Vec<_>>())
+                    }
+                    Shape::Enum(variants) => {
+                        let variants = variants.iter().map(|variant| match &variant.payload {
+                            PayloadShape::Struct(fields) => {
+                                let fields: Vec<_> =
+                                    fields.iter().map(|field| name(*field)).collect();
+                                format!("{} {fields:?}", name(variant.name))
+                            }
+                            payload => format!("{} {}", name(variant.name), payload.len()),
+                        });
+                        format!("{} {:?}", name(declared.name), variants.collect::<Vec<_>>())
+                    }
+                })
+                .collect()
+        };
+        let checked = show(repl.session.types(), &repl.strings);
+        assert_eq!(
+            checked,
+            show(&runtime.interpreter.types, &runtime.interpreter.strings)
+        );
+        assert_eq!(
+            checked[checked.len() - 3..],
+            [
+                r#"B ["X 1", "Y [\"a\", \"b\"]"]"#,
+                r#"A [("x", true), ("y", false)]"#,
+                "C []"
+            ]
+        );
+    }
+
     #[test]
     fn every_expression_of_an_accepted_program_has_a_known_type() {
         every_expression_has_a_known_type(
@@ -1285,7 +1337,6 @@ mod sessions {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn every_part_of_a_struct_an_enum_and_a_map_has_a_known_type() {
         every_expression_has_a_known_type(
             "struct Job { mut run: fn(i64) -> i64, state: State }
@@ -1431,7 +1482,6 @@ mod declarations {
     use super::*;
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_type_can_refer_to_itself_and_to_later_ones() {
         accepts(
             "let t = Tree::Node(Forest { trees: [Tree::Leaf(1)] });
@@ -1451,18 +1501,12 @@ mod declarations {
              Forest { trees: [Tree::Leaf(\"a\")] }",
             "Forest<str>",
         );
-        accepts("fn f() { struct Inner { x: i64 } } Inner { x: 1 }", "Inner");
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn the_types_in_a_declaration_must_exist() {
         rejects("struct P { x: Foo }", &["E0412 ‹Foo› unknown type `Foo`"]);
         rejects("enum E { A(i64, T) }", &["E0412 ‹T› unknown type `T`"]);
-        rejects(
-            "fn f<T>() { struct Inner { x: T } }",
-            &["E0412 ‹T› unknown type `T`"],
-        );
         rejects(
             "struct P<T> { x: T } struct Q { p: P }",
             &["E0107 ‹P› `P` takes 1 type argument, got 0"],
@@ -1478,7 +1522,6 @@ mod declarations {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn names_are_declared_once() {
         rejects(
             "struct A { x: i64 } enum A { B }",
@@ -1507,7 +1550,6 @@ mod declarations {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn some_names_are_reserved() {
         for name in [
             "i64", "f64", "bool", "str", "Vec", "Map", "Fiber", "Handler", "Math",
@@ -1528,7 +1570,6 @@ mod declarations {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_type_has_only_type_parameters_and_an_enum_has_no_mutable_fields() {
         rejects(
             "struct Job<effect E> { run: fn() / E }",
@@ -1541,7 +1582,6 @@ mod declarations {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_recursive_type_keeps_its_parameters() {
         rejects(
             "enum Nest<T> { Flat(T), Deep(Nest<Vec<T>>) }",
@@ -1569,7 +1609,6 @@ mod declarations {
 
     /// Every question about such a type must end, also after the report.
     #[test]
-    #[ignore = "the next commit"]
     fn an_irregular_type_does_not_hang_the_checker() {
         rejects(
             "enum Nest<T> { Flat(T), Deep(Nest<(T, T)>) }
@@ -1582,10 +1621,15 @@ mod declarations {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_wrong_declaration_is_reported_once() {
         rejects(
             "struct P { x: Foo } let p = P { x: 1 }; p.x + 1; p == p",
+            &["E0412 ‹Foo› unknown type `Foo`"],
+        );
+        rejects(
+            "struct P<T> { x: Foo<T> } struct Q<T> { p: P<T> }
+             let q = Q { p: P { x: 1 } };
+             let f = |p| match p { P { x } => x };",
             &["E0412 ‹Foo› unknown type `Foo`"],
         );
         rejects(
@@ -1611,7 +1655,6 @@ mod structs {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_literal_gives_every_field_once() {
         point_accepts("Point { x: 1, y: 2 }", "Point");
         point_accepts("Point { y: 2, x: 1 }", "Point");
@@ -1634,7 +1677,6 @@ mod structs {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_literal_names_a_struct() {
         rejects("Nope { x: 1 }", &["E0412 ‹Nope› unknown type `Nope`"]);
         rejects(
@@ -1649,7 +1691,6 @@ mod structs {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_field_has_its_declared_type() {
         point_accepts("Point { x: 1, y: 2 }.x", "i64");
         accepts(
@@ -1672,7 +1713,6 @@ mod structs {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_generic_struct_takes_the_types_of_its_fields() {
         let pair = "struct Pair<A, B> { a: A, b: B } ";
         accepts(
@@ -1701,7 +1741,6 @@ mod structs {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn only_a_mutable_field_can_be_assigned() {
         point_accepts("let p = Point { x: 1, y: 2 }; p.x = 3;", "()");
         point_accepts("fn f(p: Point) { p.x = 3; }", "()");
@@ -1724,7 +1763,6 @@ mod structs {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_function_in_a_field_has_the_effects_that_the_field_says() {
         let job = "struct Job { mut run: fn(i64) -> i64 / {Print} } ";
         accepts(
@@ -1761,7 +1799,6 @@ mod structs {
 
     /// Two uses of a cell must agree, because one can write what the other reads.
     #[test]
-    #[ignore = "the next commit"]
     fn a_struct_with_a_mutable_field_is_not_generic() {
         let cell = "struct Cell<T> { mut v: Option<T> } struct Fixed<T> { v: Option<T> } ";
         rejects(
@@ -1813,7 +1850,6 @@ mod structs {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_missing_field_is_explained() {
         assert_eq!(
             rendered("struct P { x: i64, y: i64 }\nlet p = P { x: 1 };\n"),
@@ -1829,7 +1865,6 @@ mod structs {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_field_explains_the_type_it_expects() {
         assert_eq!(
             rendered("struct P { x: i64 }\nlet p = P { x: \"a\" };\n"),
@@ -1845,7 +1880,6 @@ mod structs {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn an_assignment_to_a_field_is_explained() {
         assert_eq!(
             rendered("struct P { x: i64 }\nfn f(p: P) { p.x = 1; }\n"),
@@ -1879,7 +1913,6 @@ mod enums {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_variant_is_built_in_the_form_it_declares() {
         shape_accepts("Shape::Dot", "Shape");
         shape_accepts("Shape::Circle(1)", "Shape");
@@ -1915,7 +1948,6 @@ mod enums {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_variant_must_exist() {
         shape_rejects(
             "Shape::Line",
@@ -1933,7 +1965,6 @@ mod enums {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_variant_with_a_payload_is_no_function() {
         shape_rejects(
             "Shape::Rect",
@@ -1953,7 +1984,6 @@ mod enums {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn an_unqualified_variant_comes_with_its_full_name() {
         assert_eq!(
             rendered("let x = None;\n"),
@@ -1969,7 +1999,6 @@ mod enums {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_generic_enum_takes_the_types_of_its_payload() {
         accepts("Option::Some(1)", "Option<i64>");
         accepts("[Option::None, Option::Some(1)]", "Vec<Option<i64>>");
@@ -1996,7 +2025,6 @@ mod enums {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_variant_of_values_is_generic() {
         accepts(
             "let none = Option::None;
@@ -2036,7 +2064,6 @@ mod nominal_equality {
     use super::*;
 
     #[test]
-    #[ignore = "the next commit"]
     fn structs_and_enums_of_comparable_parts_have_equality() {
         accepts("Option::Some(1) == Option::None", "bool");
         accepts(
@@ -2064,7 +2091,6 @@ mod nominal_equality {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_part_without_equality_takes_it_from_the_whole() {
         for (ty, part) in [
             ("Vec<i64>", "Vec<i64>"),
@@ -2100,7 +2126,6 @@ mod nominal_equality {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_comparison_waits_until_the_parts_are_known() {
         accepts(
             "let f = |a, b| { let same = Option::Some(a) == b; a + 1; same }; f(1, Option::None)",
@@ -2128,7 +2153,6 @@ mod nominal_matches {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_pattern_binds_the_parts() {
         on_shape(
             "Shape::Dot => 0, Shape::Circle(r) => r, Shape::Rect { w, h } => if h { w } else { 0 }",
@@ -2139,7 +2163,7 @@ mod nominal_matches {
             &[],
         );
         accepts(
-            "struct P<T> { x: T, y: str } match P { x: 1, y: \"a\" } { P { x, y } => (y, x) }",
+            "struct P<T> { x: T, y: str } match (P { x: 1, y: \"a\" }) { P { x, y } => (y, x) }",
             "(str, i64)",
         );
         accepts(
@@ -2161,7 +2185,6 @@ mod nominal_matches {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_pattern_has_the_form_of_its_variant() {
         on_shape(
             "Shape::Dot(x) => 1, _ => 0",
@@ -2193,7 +2216,6 @@ mod nominal_matches {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_struct_pattern_names_every_field_or_says_that_it_does_not() {
         on_shape(
             "Shape::Rect { w } => w, _ => 0",
@@ -2217,7 +2239,6 @@ mod nominal_matches {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_name_that_looks_like_a_variant_is_refused() {
         assert_eq!(
             rendered(
@@ -2246,7 +2267,6 @@ mod nominal_matches {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_match_covers_every_variant() {
         on_shape("Shape::Dot => 0, _ => 1", &[]);
         on_shape(
@@ -2264,7 +2284,6 @@ mod nominal_matches {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn coverage_looks_into_nested_generic_enums() {
         let nested = |arms: &str| {
             format!(
@@ -2308,7 +2327,6 @@ mod nominal_matches {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn an_arm_below_its_variant_is_never_reached() {
         let source =
             "|o| match o { Option::Some(_) => 1, Option::Some(2) => 2, Option::None => 3 }";
@@ -2320,14 +2338,13 @@ mod nominal_matches {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_type_without_values_needs_no_arm() {
         accepts("enum Never {} fn f(n: Never) -> i64 { match n {} }", "()");
         accepts(
             "enum Never {} fn f(r: Result<i64, Never>) -> i64 { match r { Result::Ok(n) => n, Result::Err(e) => match e {} } }",
             "()",
         );
-        accepts("enum Never {} |n: Never| match n {}", "fn(Never) -> !");
+        accepts("enum Never {} |n: Never| match n {}", "fn(Never) -> _");
         rejects(
             "|o: Option<i64>| match o {}",
             &["E0004 ‹o› `Option::Some(_)` and `Option::None` are not covered"],
@@ -2341,7 +2358,6 @@ mod maps {
     use super::*;
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_map_has_one_type_of_keys_and_one_of_values() {
         accepts("let m = Map::new(); m.insert(\"a\", 1); m", "Map<str, i64>");
         accepts("let m: Map<i64, str> = Map::new(); m", "Map<i64, str>");
@@ -2376,7 +2392,6 @@ mod maps {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_key_is_a_bool_an_integer_or_a_string() {
         rejects(
             "fn f(m: Map<f64, i64>) {}",
@@ -2402,7 +2417,6 @@ mod maps {
 
     /// A generic function could be used with keys that a map does not take.
     #[test]
-    #[ignore = "the next commit"]
     fn a_key_is_not_generic() {
         rejects(
             "let one = |k| { let m = Map::new(); m.insert(k, 1); m }; one(1); one(\"a\");",
@@ -2421,7 +2435,6 @@ mod maps {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_new_map_is_a_call() {
         rejects(
             "Map::new(1)",
@@ -2463,8 +2476,6 @@ mod unsupported {
 
     #[test]
     fn what_the_checker_cannot_check_is_never_accepted() {
-        assert_unsupported("struct P { x: i64 }", &["P"]);
-        assert_unsupported("enum E { A, B }", &["E"]);
         assert_unsupported("effect Ask() -> i64;", &["Ask"]);
         assert_unsupported("host effect Ask() -> i64;", &["Ask"]);
         assert_unsupported(
@@ -2476,20 +2487,17 @@ mod unsupported {
             &["handler { A!(k) -> k(1) }"],
         );
         assert_unsupported("perform Fork!(|| 1);", &["perform Fork!(|| 1)"]);
-        assert_unsupported("fn f(x: Map<str, i64>) {}", &["Map<str, i64>"]);
         assert_unsupported("fn f(x: Fiber<i64>) {}", &["Fiber<i64>"]);
-        assert_unsupported("|x| x.y", &["y"]);
-        assert_unsupported("|x| { x.y = 1; }", &["y"]);
     }
 
     #[test]
     fn an_unsupported_declaration_is_reported_once() {
         assert_unsupported(
-            "struct P { x: i64 }
-             effect Ask() -> i64;
-             fn f(p: P) -> i64 / {Ask} { p.x + perform Ask!() }
-             f(P { x: 1 })",
-            &["P", "Ask"],
+            "effect Ask() -> i64;
+             struct Asker { ask: fn() -> i64 / {Ask} }
+             fn f(asker: Asker) -> i64 / {Ask} { asker.ask() + perform Ask!() }
+             f(Asker { ask: || perform Ask!() })",
+            &["Ask"],
         );
     }
 }

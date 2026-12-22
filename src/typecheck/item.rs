@@ -3,14 +3,13 @@
 use std::collections::HashMap;
 
 use super::Checker;
-use super::Effect;
 use super::context::{Expected, Function, FunctionKind, ReasonKind};
 use super::diagnostics::{Code, Diagnostic};
 use super::effect::RefusedEffects;
 use super::scope::{Binding, BindingKind, GenericName};
 use crate::ast::{Expr, ExprId, Stmt, StmtId};
 use crate::string_pool::StrId;
-use crate::surface::{Declaration, FnSignature, GenericKind, Name, Param, StmtDetail};
+use crate::surface::{FnSignature, GenericKind, Name, Param, StmtDetail};
 use crate::types::{EffectRow, FnType, Generics, RowTail, Scheme, Type};
 
 /// A `fn` whose signature is declared and whose body is still to check.
@@ -25,29 +24,6 @@ struct FnItem<'p> {
 }
 
 impl<'p> Checker<'p> {
-    /// The `struct`, `enum` and `effect` declarations, which the whole program
-    /// sees.
-    pub(super) fn declarations(&mut self) {
-        for (_, declaration) in self.surface.declarations() {
-            let (name, what) = match declaration {
-                Declaration::Struct(declared) => {
-                    self.reported_types.insert(declared.name.id);
-                    (declared.name, "`struct` declarations are")
-                }
-                Declaration::Enum(declared) => {
-                    self.reported_types.insert(declared.name.id);
-                    (declared.name, "`enum` declarations are")
-                }
-                Declaration::Effect(declared) => {
-                    let effects = &mut self.session.effects;
-                    effects.insert(declared.name.id, Effect::Reported);
-                    (declared.name, "`effect` declarations are")
-                }
-            };
-            self.unsupported(name.span, what);
-        }
-    }
-
     /// Checks the statements of a block in the innermost scope.
     pub(super) fn statements(&mut self, statements: &'p [StmtId]) {
         for id in statements {
@@ -144,6 +120,24 @@ impl<'p> Checker<'p> {
                 .get_expr_list(elems_start, elems_count)
                 .iter()
                 .all(|elem| self.is_value(*elem)),
+            Expr::Struct {
+                props_start,
+                props_count,
+                ..
+            } => {
+                let entries = self.arena.get_prop_list(props_start, props_count);
+                !self.builds_mutable(id) && entries.iter().all(|entry| self.is_value(entry.value))
+            }
+            // A call of a path is a value only if it builds a variant.
+            Expr::Call {
+                args_start,
+                args_count,
+                ..
+            } if self.built_type(id).is_some() => self
+                .arena
+                .get_expr_list(args_start, args_count)
+                .iter()
+                .all(|arg| self.is_value(*arg)),
             _ => false,
         }
     }
@@ -245,7 +239,7 @@ impl<'p> Checker<'p> {
         params: &'p [Param],
         body: ExprId,
     ) -> FnItem<'p> {
-        let (generics, names) = self.lower_generics(&signature.generics);
+        let (generics, names) = self.lower_generics(&signature.generics, "function");
         self.generics.push(names);
         let types = param_names
             .iter()

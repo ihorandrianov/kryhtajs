@@ -16,9 +16,22 @@ pub enum Severity {
 pub enum Code {
     /// A `match` misses values.
     MissingPattern,
+    VariantPatternArity,
+    PatternFieldTwice,
+    UnknownPatternField,
+    MissingPatternField,
     ArgumentCount,
+    FieldGivenTwice,
+    MissingField,
+    DuplicateField,
+    /// A pattern binds a name that a variant has.
+    VariantAsBinding,
+    /// A type that cannot be the key of a `Map`.
+    WrongKey,
     AnnotationNeeded,
     TypeMismatch,
+    /// A type contains itself with other type arguments.
+    IrregularRecursion,
     Operands,
     ImmutableAssignment,
     /// A function performs an effect that its row does not have.
@@ -26,11 +39,20 @@ pub enum Code {
     DuplicateGeneric,
     WrongTypeArguments,
     UnknownEffect,
+    /// A `struct` or `enum` has a part that it cannot have.
+    WrongDeclaration,
+    ReservedName,
     UnknownType,
     DuplicateInPattern,
     UnknownName,
     Redeclaration,
+    /// A pattern does not have the form of its variant.
+    VariantPattern,
+    /// An expression does not have the form of its variant.
+    VariantForm,
+    UnknownField,
     ReturnOutsideFunction,
+    NotAStruct,
     UnknownMember,
     NotIndexable,
     NotCallable,
@@ -64,20 +86,36 @@ impl Code {
         match self {
             Code::UnreachableArm => Severity::Warning,
             Code::MissingPattern
+            | Code::VariantPatternArity
+            | Code::PatternFieldTwice
+            | Code::UnknownPatternField
+            | Code::MissingPatternField
             | Code::ArgumentCount
+            | Code::FieldGivenTwice
+            | Code::MissingField
+            | Code::DuplicateField
+            | Code::VariantAsBinding
+            | Code::WrongKey
             | Code::AnnotationNeeded
             | Code::TypeMismatch
+            | Code::IrregularRecursion
             | Code::Operands
             | Code::ImmutableAssignment
             | Code::MissingEffect
             | Code::DuplicateGeneric
             | Code::WrongTypeArguments
             | Code::UnknownEffect
+            | Code::WrongDeclaration
+            | Code::ReservedName
             | Code::UnknownType
             | Code::DuplicateInPattern
             | Code::UnknownName
             | Code::Redeclaration
+            | Code::VariantPattern
+            | Code::VariantForm
+            | Code::UnknownField
             | Code::ReturnOutsideFunction
+            | Code::NotAStruct
             | Code::UnknownMember
             | Code::NotIndexable
             | Code::NotCallable
@@ -92,21 +130,37 @@ impl fmt::Display for Code {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Code::MissingPattern => "E0004",
+            Code::VariantPatternArity => "E0023",
+            Code::PatternFieldTwice => "E0025",
+            Code::UnknownPatternField => "E0026",
+            Code::MissingPatternField => "E0027",
             Code::ArgumentCount => "E0061",
+            Code::FieldGivenTwice => "E0062",
+            Code::MissingField => "E0063",
             Code::WrongTypeArguments => "E0107",
+            Code::DuplicateField => "E0124",
+            Code::VariantAsBinding => "E0170",
+            Code::WrongKey => "E0277",
             Code::AnnotationNeeded => "E0282",
             Code::TypeMismatch => "E0308",
+            Code::IrregularRecursion => "E0320",
             Code::Operands => "E0369",
             Code::ImmutableAssignment => "E0384",
             Code::MissingEffect => "E0401",
             Code::CapturedBeforeDeclaration => "E0402",
             Code::DuplicateGeneric => "E0403",
             Code::UnknownEffect => "E0405",
+            Code::WrongDeclaration => "E0406",
+            Code::ReservedName => "E0410",
             Code::UnknownType => "E0412",
             Code::DuplicateInPattern => "E0416",
             Code::UnknownName => "E0425",
             Code::Redeclaration => "E0428",
+            Code::VariantPattern => "E0532",
+            Code::VariantForm => "E0533",
+            Code::UnknownField => "E0560",
             Code::ReturnOutsideFunction => "E0572",
+            Code::NotAStruct => "E0574",
             Code::UnknownMember => "E0599",
             Code::NotIndexable => "E0608",
             Code::NotCallable => "E0618",

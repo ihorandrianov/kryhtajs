@@ -11,8 +11,8 @@ semantics.
 
 `vuzol --check file.vzl` checks types and effects without running the program.
 It prints each mistake with its source line and exits with 1, or exits with 0
-if there is none. It does not cover declared types, handlers, and fibers yet,
-and a normal run does not use it.
+if there is none. It does not cover handlers and fibers yet, and a normal run
+does not use it.
 
 ## CEKH machine
 

@@ -5,9 +5,9 @@
 //! the same type. No type is passed in: the constructors in a position name
 //! their declaration, which lists the others.
 //!
-//! Every type counts as inhabited. A match on `!` or on an enum without variants
-//! still needs a `_` arm, and no arm is unreachable just because its type has no
-//! values.
+//! Every type counts as inhabited, so no arm is unreachable just because its type
+//! has no values. The caller handles `match x {}`, which has no pattern that
+//! names the enum.
 
 use std::fmt;
 

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use crate::error::FaultKind;
-use crate::parser::Parser;
+use crate::parser::{ParsedProgram, Parser};
 use crate::span::Span;
 use crate::string_pool::{StrId, StringPool};
 use crate::surface::{Declaration, FieldDecl, Name, Payload, Surface};
@@ -45,11 +45,29 @@ pub struct VariantId {
     pub index: VariantIndex,
 }
 
-/// What has named fields: a struct, or a variant such as `Shape::Rect { w, h }`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl VariantId {
+    pub(crate) const fn nth(def: TypeDefId, index: u32) -> Self {
+        Self {
+            def,
+            index: VariantIndex(index),
+        }
+    }
+}
+
+/// What a value is built as: a struct, or one variant of an enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecordId {
     Struct(TypeDefId),
     Variant(VariantId),
+}
+
+impl RecordId {
+    pub fn def(self) -> TypeDefId {
+        match self {
+            RecordId::Struct(def) => def,
+            RecordId::Variant(variant) => variant.def,
+        }
+    }
 }
 
 /// Why the names in a literal or a pattern are not the fields of its record.
@@ -61,7 +79,7 @@ pub enum FieldMismatch {
 }
 
 pub mod prelude {
-    use super::{FaultKind, TypeDefId, VariantId, VariantIndex};
+    use super::{FaultKind, TypeDefId, VariantId};
 
     pub const OPTION: TypeDefId = TypeDefId(0);
     pub const RESULT: TypeDefId = TypeDefId(1);
@@ -70,19 +88,12 @@ pub mod prelude {
     pub const FORK_OPTIONS: TypeDefId = TypeDefId(4);
     pub(super) const COUNT: usize = 5;
 
-    pub const SOME: VariantId = variant(OPTION, 0);
-    pub const NONE: VariantId = variant(OPTION, 1);
-    pub const OK: VariantId = variant(RESULT, 0);
-    pub const ERR: VariantId = variant(RESULT, 1);
-    pub const SAVED: VariantId = variant(SNAPSHOT_STATE, 0);
-    pub const RESTORED: VariantId = variant(SNAPSHOT_STATE, 1);
-
-    const fn variant(def: TypeDefId, index: u32) -> VariantId {
-        VariantId {
-            def,
-            index: VariantIndex(index),
-        }
-    }
+    pub const SOME: VariantId = VariantId::nth(OPTION, 0);
+    pub const NONE: VariantId = VariantId::nth(OPTION, 1);
+    pub const OK: VariantId = VariantId::nth(RESULT, 0);
+    pub const ERR: VariantId = VariantId::nth(RESULT, 1);
+    pub const SAVED: VariantId = VariantId::nth(SNAPSHOT_STATE, 0);
+    pub const RESTORED: VariantId = VariantId::nth(SNAPSHOT_STATE, 1);
 
     /// The variant of `Fault` for `kind`.
     pub fn fault(kind: FaultKind) -> VariantId {
@@ -97,7 +108,7 @@ pub mod prelude {
             FaultKind::HostError => 7,
             FaultKind::Internal => 8,
         };
-        variant(FAULT, index)
+        VariantId::nth(FAULT, index)
     }
 }
 
@@ -200,23 +211,26 @@ pub struct TypeTable {
     by_name: HashMap<StrId, TypeDefId>,
 }
 
-/// The declarations of the prelude.
-pub(crate) fn parse_prelude(strings: &mut StringPool) -> Surface {
-    let pool = std::mem::replace(strings, StringPool::new());
-    let program = Parser::with_strings(PRELUDE, pool)
+pub(crate) fn is_built_in(name: &str) -> bool {
+    BUILT_IN_NAMES.contains(&name)
+}
+
+/// Parses the declarations of the prelude. The program has `strings` with
+/// their names added.
+pub(crate) fn parse_prelude(strings: StringPool) -> ParsedProgram {
+    Parser::with_strings(PRELUDE, strings)
         .and_then(Parser::parse_program)
-        .expect("the prelude parses");
-    *strings = program.strings;
-    program.surface
+        .expect("the prelude parses")
 }
 
 impl TypeTable {
     pub fn with_prelude(strings: &mut StringPool) -> Self {
-        let surface = parse_prelude(strings);
+        let program = parse_prelude(std::mem::replace(strings, StringPool::new()));
         let mut table = Self::without_prelude();
-        let declared = table.declare(strings, &surface);
+        let declared = table.declare(&program.strings, &program.surface);
         debug_assert!(declared.errors.is_empty(), "{:?}", declared.errors);
         debug_assert_eq!(table.types.len(), prelude::COUNT);
+        *strings = program.strings;
         table
     }
 
@@ -297,7 +311,7 @@ impl TypeTable {
     ) -> Result<TypeDefId, Problem> {
         match strings.get(declared.name) {
             Some("_") => return Err(Problem::Underscore),
-            Some(name) if BUILT_IN_NAMES.contains(&name) => return Err(Problem::BuiltInName),
+            Some(name) if is_built_in(name) => return Err(Problem::BuiltInName),
             _ => {}
         }
         if self.by_name.contains_key(&declared.name) {
@@ -348,8 +362,17 @@ impl TypeTable {
         })
     }
 
-    /// The names of the fields of a record, in declaration order. `None` if
-    /// `id` names nothing with named fields.
+    /// The variants called `name`, of any enum.
+    pub(crate) fn variants_named(&self, name: StrId) -> impl Iterator<Item = VariantId> + '_ {
+        (0..self.types.len()).filter_map(move |id| self.find_variant(TypeDefId(id as u32), name))
+    }
+
+    pub fn is_prelude(&self, id: TypeDefId) -> bool {
+        (id.0 as usize) < prelude::COUNT
+    }
+
+    /// The names of the fields of `id`, in declaration order. `None` if it has
+    /// no named fields.
     pub fn field_names(&self, id: RecordId) -> Option<Vec<StrId>> {
         match id {
             RecordId::Struct(def) => {

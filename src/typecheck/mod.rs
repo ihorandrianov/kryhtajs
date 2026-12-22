@@ -11,10 +11,13 @@ pub mod exhaustiveness;
 pub mod unify;
 
 mod context;
+mod declare;
 mod effect;
 mod expr;
 mod item;
 mod lower;
+mod map;
+mod nominal;
 mod operator;
 mod pattern;
 mod report;
@@ -27,12 +30,15 @@ use crate::parser::ParsedProgram;
 use crate::span::Span;
 use crate::string_pool::{StrId, StringPool};
 use crate::surface::Surface;
+use crate::type_table::{RecordId, TypeTable, parse_prelude, prelude};
 use crate::types::{
     BuiltInSignature, Declarations, EffectDef, EffectDefId, EffectOrigin, EffectRow, Scheme,
     Signature, Type,
 };
 use context::Body;
+use declare::{NominalUse, Place};
 use diagnostics::{Diagnostic, Severity};
+use map::PendingKey;
 use operator::PendingOperator;
 use scope::{Binding, GenericName, Scopes};
 use unify::Solver;
@@ -44,6 +50,9 @@ use unify::Solver;
 #[derive(Debug, Clone)]
 pub struct Session {
     declarations: Declarations,
+    /// The names and shapes of the types in `declarations`, under the same ids.
+    /// A runtime that loads the same programs has the same table.
+    types: TypeTable,
     effects: HashMap<StrId, Effect>,
     globals: HashMap<StrId, Binding>,
     /// `_`, the name of a generic parameter that the checker made up.
@@ -103,8 +112,20 @@ impl ExprTypes {
 
 impl Session {
     pub fn new(strings: &mut StringPool) -> Self {
-        let mut declarations = Declarations::default();
-        let mut effects = HashMap::new();
+        let mut session = Self {
+            declarations: Declarations::default(),
+            types: TypeTable::without_prelude(),
+            effects: HashMap::new(),
+            globals: HashMap::new(),
+            unnamed: strings.intern("_"),
+        };
+        let program = parse_prelude(std::mem::replace(strings, StringPool::new()));
+        let mut checker = Checker::new(session, &program);
+        checker.declarations();
+        debug_assert!(checker.diagnostics.is_empty(), "the prelude is fine");
+        session = checker.session;
+        *strings = program.strings;
+
         for (name, signature) in [
             ("Print", BuiltInSignature::Variadic { ret: Type::Unit }),
             (
@@ -118,30 +139,30 @@ impl Session {
                 "Snapshot",
                 BuiltInSignature::Monomorphic(Signature {
                     params: vec![Type::Str],
-                    ret: Type::Str,
+                    ret: Type::Nominal(prelude::SNAPSHOT_STATE, vec![]),
                 }),
             ),
         ] {
             let name = strings.intern(name);
-            let id = declarations.declare_effect(EffectDef {
+            let id = session.declarations.declare_effect(EffectDef {
                 name,
                 origin: EffectOrigin::BuiltIn(signature),
             });
-            effects.insert(name, Effect::Known(id));
+            session.effects.insert(name, Effect::Known(id));
         }
         for name in ["Fork", "ForkWith", "Join"] {
-            effects.insert(strings.intern(name), Effect::NotSupported);
+            let name = strings.intern(name);
+            session.effects.insert(name, Effect::NotSupported);
         }
-        Self {
-            declarations,
-            effects,
-            globals: HashMap::new(),
-            unnamed: strings.intern("_"),
-        }
+        session
     }
 
     pub fn declarations(&self) -> &Declarations {
         &self.declarations
+    }
+
+    pub fn types(&self) -> &TypeTable {
+        &self.types
     }
 
     /// Checks a program without changing this session. The diagnostics are in
@@ -163,9 +184,14 @@ struct Checker<'p> {
     generics: Vec<HashMap<StrId, GenericName>>,
     /// Types whose declaration was reported, so their uses are not.
     reported_types: HashSet<StrId>,
+    /// Where this program declares the parts of its structs and variants.
+    places: HashMap<RecordId, Vec<Place>>,
+    /// The structs and enums in the types written so far.
+    nominal_uses: Vec<NominalUse>,
     /// The program and then each function around the current place.
     bodies: Vec<Body>,
     pending: Vec<PendingOperator>,
+    keys: Vec<PendingKey>,
     unknowns: Vec<Unknown>,
     /// Expected types that met a `!`, which solves nothing.
     met_never: Vec<Type>,
@@ -184,6 +210,8 @@ struct Unknown {
 #[derive(Debug, Clone, Copy)]
 enum UnknownOrigin {
     Elements,
+    /// The keys and the values of a new map.
+    Entries,
     Parameter(StrId),
     /// The generic parameter of an item, at one use of the item.
     Generic(StrId),
@@ -200,8 +228,11 @@ impl<'p> Checker<'p> {
             solver: Solver::default(),
             generics: vec![],
             reported_types: HashSet::new(),
+            places: HashMap::new(),
+            nominal_uses: vec![],
             bodies: vec![Body::default()],
             pending: vec![],
+            keys: vec![],
             unknowns: vec![],
             met_never: vec![],
             types: ExprTypes::new(&program.surface),
@@ -261,6 +292,7 @@ impl<'p> Checker<'p> {
                 self.poison(&ty);
             }
         }
+        self.settle_keys();
     }
 
     /// Turns what the solver knows into types without variables.

@@ -54,6 +54,12 @@ impl Method {
     }
 }
 
+/// Whether `scope::name` makes a map. It has no value of its own, so a program
+/// can only call it.
+pub(crate) fn is_map_new(scope: &str, name: &str) -> bool {
+    (scope, name) == ("Map", "new")
+}
+
 /// The builtin that `scope::name` stands for.
 pub(crate) fn lookup_path(scope: &str, name: &str) -> Option<JSValue> {
     match (scope, name) {

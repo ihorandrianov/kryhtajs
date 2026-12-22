@@ -833,8 +833,8 @@ deterministic and auditable.
 ## Types
 
 A program can state its types. `vuzol --check` holds the program to them, and
-a run ignores them. The check reports `struct`, `enum`, `Map`, `handle`,
-`handler`, `Fork`, `ForkWith`, `Join`, and `effect` as not supported yet.
+a run ignores them. The check reports `handle`, `handler`, `Fork`,
+`ForkWith`, `Join`, and `effect` as not supported yet.
 
 ```vuzol
 fn twice<T, effect E>(value: T, f: fn(T) -> T / E) -> T / E {
@@ -853,7 +853,8 @@ twice(limit, |n: i64| -> i64 { n + 1 })
 A type is one of:
 
 - a name, such as `i64`, `f64`, `bool`, `str`, or a type parameter
-- a name with type arguments, such as `Vec<Vec<i64>>`
+- a name with type arguments, such as `Vec<Vec<i64>>`, `Map<str, i64>`, or
+  `Option<Route>`
 - `()`, the unit type, and `!`, the type of an expression that never has a
   value
 - a tuple type such as `(i64, str)` or `(i64,)`
@@ -868,6 +869,23 @@ function type; parentheses move it, as in `fn() -> (fn() -> i64) / E`.
 A function can have type parameters and effect parameters, as in
 `<T, effect E>`. A closure can state the types of its parameters and its
 result, but not a row.
+
+The check holds structs, enums, and maps to these rules:
+
+- A `struct` or `enum` has type parameters only. A function in a field states
+  its whole row, as in `run: fn() / {Print}`.
+- A type that contains itself, directly or through other types, does so with
+  its own type parameters in order. `enum Nest<T> { Deep(Nest<Vec<T>>) }` is
+  refused.
+- The key of a `Map` is `bool`, `i64`, or `str`. A type parameter is no key.
+- `==` takes a struct or an enum if it takes the type of every part.
+- A `match` covers every variant. `match x {}` is complete when the type of `x`
+  is an enum without variants.
+- A pattern cannot bind the name of a variant, because `None` alone would match
+  every value. Write `Option::None`.
+- `let none = Option::None;` can be used as an `Option<i64>` and as an
+  `Option<str>`. A struct with a `mut` field has one type everywhere, because
+  one use can write what another reads.
 
 ## Current stability caveats
 

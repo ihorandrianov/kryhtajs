@@ -1,5 +1,7 @@
 //! Operators, and the ones that wait until their operands are known.
 
+use std::collections::HashSet;
+
 use super::Checker;
 use super::context::{Expected, ReasonKind};
 use super::diagnostics::{Code, Diagnostic};
@@ -18,7 +20,8 @@ struct Operator {
 enum Operands {
     Numbers,
     NumbersAndStrings,
-    /// Primitives and tuples of them, the values that `==` compares.
+    /// Primitives, and tuples, structs and enums whose parts are comparable:
+    /// the values that `==` compares.
     Comparable,
 }
 
@@ -34,7 +37,9 @@ pub(super) struct PendingOperator {
 
 enum Verdict {
     Takes,
-    Refuses,
+    /// The type that the operator does not take, which can be a part of the
+    /// operand.
+    Refuses(Type),
     Unknown,
 }
 
@@ -43,7 +48,9 @@ impl Operands {
         match self {
             Operands::Numbers => "`i64` or `f64`",
             Operands::NumbersAndStrings => "`i64`, `f64` or `str`",
-            Operands::Comparable => "`()`, `bool`, `i64`, `f64`, `str` or a tuple of them",
+            Operands::Comparable => {
+                "`()`, `bool`, `i64`, `f64`, `str`, or a tuple, struct or enum of them"
+            }
         }
     }
 }
@@ -114,8 +121,8 @@ impl Checker<'_> {
         right: ExprId,
     ) -> Type {
         let left_ty = self.solver.resolve(&left_ty);
-        if let Verdict::Refuses = self.verdict(operator, &left_ty) {
-            self.report_operand(operator, &left_ty, self.span(left));
+        if let Verdict::Refuses(part) = self.verdict(operator, &left_ty) {
+            self.report_operand(operator, &left_ty, &part, self.span(left));
             self.infer_misplaced(right);
             return Type::Error;
         }
@@ -171,8 +178,8 @@ impl Checker<'_> {
     fn apply(&mut self, operator: Operator, operand: Type, span: Span) -> Type {
         match self.verdict(operator, &operand) {
             Verdict::Takes => operand,
-            Verdict::Refuses => {
-                self.report_operand(operator, &operand, span);
+            Verdict::Refuses(part) => {
+                self.report_operand(operator, &operand, &part, span);
                 Type::Error
             }
             Verdict::Unknown => {
@@ -188,24 +195,50 @@ impl Checker<'_> {
 
     fn verdict(&self, operator: Operator, operand: &Type) -> Verdict {
         match (self.solver.resolve(operand), operator.takes) {
-            (Type::Error | Type::Never, _) => Verdict::Takes,
+            (Type::Error | Type::Never | Type::I64 | Type::F64, _) => Verdict::Takes,
+            (Type::Str, Operands::NumbersAndStrings) => Verdict::Takes,
             (Type::Var(_), _) => Verdict::Unknown,
-            (Type::I64 | Type::F64, _) => Verdict::Takes,
-            (Type::Str, Operands::NumbersAndStrings | Operands::Comparable) => Verdict::Takes,
-            (Type::Unit | Type::Bool, Operands::Comparable) => Verdict::Takes,
-            (Type::Tuple(items), Operands::Comparable) => {
-                let mut result = Verdict::Takes;
-                for item in &items {
-                    match self.verdict(operator, item) {
-                        Verdict::Takes => {}
-                        Verdict::Refuses => return Verdict::Refuses,
-                        Verdict::Unknown => result = Verdict::Unknown,
+            (_, Operands::Comparable) => self.compares(operand),
+            (refused, Operands::Numbers | Operands::NumbersAndStrings) => Verdict::Refuses(refused),
+        }
+    }
+
+    /// Whether values of type `ty` have `==`. A type can contain itself, so each
+    /// one is looked at once. There are finitely many, because a recursive type
+    /// contains itself only with the same type arguments.
+    fn compares(&self, ty: &Type) -> Verdict {
+        let mut seen = HashSet::new();
+        let mut waiting = vec![ty.clone()];
+        let mut verdict = Verdict::Takes;
+        while let Some(ty) = waiting.pop() {
+            match self.solver.resolve(&ty) {
+                Type::Error
+                | Type::Never
+                | Type::Unit
+                | Type::Bool
+                | Type::I64
+                | Type::F64
+                | Type::Str => {}
+                Type::Var(_) => verdict = Verdict::Unknown,
+                Type::Tuple(items) => waiting.extend(items.into_iter().rev()),
+                Type::Nominal(def, args) => {
+                    let ty = self.solver.expand(&Type::Nominal(def, args.clone()));
+                    if seen.insert(ty) {
+                        let def = self.session.declarations.type_def(def);
+                        let substitution = def.substitution(&args);
+                        let parts = def.body().component_types().into_iter().rev();
+                        waiting.extend(parts.map(|part| part.substitute(&substitution)));
                     }
                 }
-                result
+                refused @ (Type::Vec(_)
+                | Type::Map(..)
+                | Type::Fiber(_)
+                | Type::Fn(_)
+                | Type::Handler(_)
+                | Type::Param(_)) => return Verdict::Refuses(refused),
             }
-            _ => Verdict::Refuses,
         }
+        verdict
     }
 
     /// Settles the operators that wait since there were `from` of them.
@@ -213,8 +246,8 @@ impl Checker<'_> {
         for waiting in self.pending.split_off(from) {
             match self.verdict(waiting.operator, &waiting.operand) {
                 Verdict::Takes => {}
-                Verdict::Refuses => {
-                    self.report_operand(waiting.operator, &waiting.operand, waiting.span);
+                Verdict::Refuses(part) => {
+                    self.report_operand(waiting.operator, &waiting.operand, &part, waiting.span);
                 }
                 Verdict::Unknown => {
                     self.report_unknown_operand(waiting.span);
@@ -224,9 +257,16 @@ impl Checker<'_> {
         }
     }
 
-    fn report_operand(&mut self, operator: Operator, operand: &Type, span: Span) {
+    /// `part` is what the operator does not take: `operand` or a part of it.
+    fn report_operand(&mut self, operator: Operator, operand: &Type, part: &Type, span: Span) {
         let Operator { symbol, takes } = operator;
         let ty = self.show(operand);
+        let part = self.show(part);
+        let help = if part == ty {
+            format!("`{symbol}` takes {}", takes.describe())
+        } else {
+            format!("`{ty}` contains `{part}`, which has no `{symbol}`")
+        };
         self.report(
             Diagnostic::new(
                 Code::Operands,
@@ -234,7 +274,7 @@ impl Checker<'_> {
                 span,
                 format!("`{symbol}` does not take `{ty}`"),
             )
-            .with_help(format!("`{symbol}` takes {}", takes.describe())),
+            .with_help(help),
         );
     }
 }

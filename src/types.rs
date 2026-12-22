@@ -398,7 +398,17 @@ impl TypeDef {
 }
 
 impl TypeBody {
-    fn component_types(&self) -> Vec<&Type> {
+    pub(crate) fn types_mut(&mut self) -> Vec<&mut Type> {
+        match self {
+            TypeBody::Struct(fields) => fields.iter_mut().map(|field| &mut field.ty).collect(),
+            TypeBody::Enum(variants) => variants
+                .iter_mut()
+                .flat_map(|variant| variant.payload.types_mut())
+                .collect(),
+        }
+    }
+
+    pub(crate) fn component_types(&self) -> Vec<&Type> {
         match self {
             TypeBody::Struct(fields) => fields.iter().map(|field| &field.ty).collect(),
             TypeBody::Enum(variants) => variants
@@ -410,6 +420,14 @@ impl TypeBody {
 }
 
 impl Payload {
+    fn types_mut(&mut self) -> Vec<&mut Type> {
+        match self {
+            Payload::Unit => vec![],
+            Payload::Tuple(types) => types.iter_mut().collect(),
+            Payload::Named(fields) => fields.iter_mut().map(|field| &mut field.ty).collect(),
+        }
+    }
+
     pub fn types(&self) -> Vec<&Type> {
         match self {
             Payload::Unit => vec![],

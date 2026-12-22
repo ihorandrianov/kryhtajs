@@ -10,12 +10,13 @@ use super::scope::{Binding, BindingKind, Lookup};
 use super::{Checker, Effect, Unknown, UnknownOrigin};
 use crate::arity::Arity;
 use crate::ast::{Block, Expr, ExprId};
-use crate::builtins::lookup_path;
+use crate::builtins::{Method, is_map_new, lookup_path};
 use crate::span::{BytePos, Span};
 use crate::string_pool::StrId;
-use crate::surface::ExprDetail;
+use crate::surface::{ExprDetail, Name};
+use crate::type_table::prelude;
 use crate::types::{BuiltInSignature, EffectOrigin, EffectRow, FnType, Scheme, Type};
-use crate::value::JSValue;
+use crate::value::{JSValue, Kind};
 
 /// The one type of several branches.
 pub(super) enum Join<'a> {
@@ -128,6 +129,20 @@ impl<'p> Checker<'p> {
                 }
                 Type::Tuple(items)
             }
+            (Expr::Struct { .. }, Type::Nominal(def, args)) if self.built_type(id) == Some(def) => {
+                self.struct_literal(id, Some(&args))
+            }
+            (
+                Expr::Call {
+                    callee,
+                    args_start,
+                    args_count,
+                },
+                Type::Nominal(def, wanted),
+            ) if self.built_type(id) == Some(def) => {
+                let args = self.arena.get_expr_list(args_start, args_count);
+                self.variant_call(id, callee, args, Some(&wanted))
+            }
             _ => {
                 let found = self.infer(id);
                 return self.fit(id, expected, found);
@@ -158,7 +173,7 @@ impl<'p> Checker<'p> {
         self.poison(&ty);
     }
 
-    fn infer_all_misplaced(&mut self, ids: &[ExprId]) {
+    pub(super) fn infer_all_misplaced(&mut self, ids: &[ExprId]) {
         for id in ids {
             self.infer_misplaced(*id);
         }
@@ -185,7 +200,7 @@ impl<'p> Checker<'p> {
             }
             Expr::Member { object, field } => {
                 let ty = self.infer(object);
-                self.field(id, &ty, field)
+                self.field(id, object, &ty, field)
             }
             Expr::Index { object, index } => self.index(object, index),
             Expr::Assign { target, value } => self.assign(target, value),
@@ -203,14 +218,7 @@ impl<'p> Checker<'p> {
                 let elems = self.arena.get_expr_list(elems_start, elems_count);
                 Type::Tuple(elems.iter().map(|elem| self.infer(*elem)).collect())
             }
-            Expr::Struct {
-                head,
-                props_start,
-                props_count,
-            } => {
-                self.field_values(props_start, props_count);
-                self.struct_literal(id, head)
-            }
+            Expr::Struct { .. } => self.struct_literal(id, None),
             Expr::Closure {
                 params_start,
                 params_count,
@@ -315,16 +323,28 @@ impl<'p> Checker<'p> {
                 Type::function(vec![Type::F64; count], Type::F64, EffectRow::pure())
             }
             Some(other) => unreachable!("no builtin is a {}", other.kind()),
-            None => {
-                let path = format!("{}::{}", self.text(scope), self.text(name));
-                let unknown = format!("unknown name `{path}`");
-                self.report(Diagnostic::new(
-                    Code::UnknownName,
-                    unknown.clone(),
-                    self.span(id),
-                    unknown,
-                ));
+            None if is_map_new(self.text(scope), self.text(name)) => {
+                self.report(
+                    Diagnostic::new(
+                        Code::VariantForm,
+                        "`Map::new` is not a value",
+                        self.span(id),
+                        "`Map::new` is not a value",
+                    )
+                    .with_help("write `Map::new()`, or `|| Map::new()` for a function"),
+                );
                 Type::Error
+            }
+            None => {
+                let span = self.span(id);
+                let name = Name {
+                    id: name,
+                    span: self.name_span(id),
+                };
+                match self.find_variant(scope, name, span) {
+                    Some(variant) => self.unit_variant(variant, span),
+                    None => Type::Error,
+                }
             }
         }
     }
@@ -356,22 +376,6 @@ impl<'p> Checker<'p> {
         Type::vec(item)
     }
 
-    fn field_values(&mut self, start: u32, count: u16) {
-        for entry in self.arena.get_prop_list(start, count) {
-            self.infer_misplaced(entry.value);
-        }
-    }
-
-    fn struct_literal(&mut self, id: ExprId, head: ExprId) -> Type {
-        let (Expr::Identifier(name) | Expr::Path { scope: name, .. }) = self.expr(head) else {
-            unreachable!("the parser takes only a name or a path as a head");
-        };
-        if !self.reported_types.contains(&name) {
-            self.unsupported(self.span(id), "struct literals are");
-        }
-        Type::Error
-    }
-
     fn index(&mut self, object: ExprId, index: ExprId) -> Type {
         let ty = self.infer(object);
         let item = match self.solver.resolve(&ty) {
@@ -393,10 +397,14 @@ impl<'p> Checker<'p> {
                     self.span(object),
                     format!("`{shown}` has no index"),
                 );
-                if let Type::Tuple(_) = other {
-                    diagnostic = diagnostic
-                        .with_help("a pattern reads a tuple, as in `match pair { (a, b) => a }`");
-                }
+                let help = match other {
+                    Type::Tuple(_) => {
+                        Some("a pattern reads a tuple, as in `match pair { (a, b) => a }`")
+                    }
+                    Type::Map(..) => Some("write `.get(key)`, which answers an `Option`"),
+                    _ => None,
+                };
+                diagnostic.help.extend(help.map(String::from));
                 self.report(diagnostic);
                 self.infer_misplaced(index);
                 return Type::Error;
@@ -407,16 +415,18 @@ impl<'p> Checker<'p> {
     }
 
     /// `object.field` without a call.
-    fn field(&mut self, id: ExprId, ty: &Type, field: StrId) -> Type {
+    pub(super) fn field(&mut self, id: ExprId, object: ExprId, ty: &Type, field: StrId) -> Type {
         let ty = self.solver.resolve(ty);
+        if let Some((_, field)) = self.struct_field(&ty, field) {
+            return field.ty;
+        }
         let name = self.text(field);
         let span = self.name_span(id);
         match &ty {
             Type::Error | Type::Never => ty,
-            // No type that can be written today has fields.
             Type::Var(_) => {
-                self.poison(&ty);
-                self.unsupported(span, "field access is")
+                self.report_unknown_receiver(object, &ty);
+                Type::Error
             }
             _ if method(&ty, name).is_some() => {
                 self.report(
@@ -444,6 +454,7 @@ impl<'p> Checker<'p> {
         let methods = match ty {
             Type::Vec(_) => Some("`push` and `len`"),
             Type::Str => Some("`len`"),
+            Type::Map(..) => Some("`insert`, `get`, `remove`, `contains_key`, `len` and `keys`"),
             _ => None,
         };
         if let Some(methods) = methods {
@@ -454,6 +465,7 @@ impl<'p> Checker<'p> {
             };
             diagnostic = diagnostic.with_help(help);
         }
+        diagnostic.help.extend(self.member_help(ty));
         self.report(diagnostic);
     }
 
@@ -464,7 +476,8 @@ impl<'p> Checker<'p> {
                 self.record(target, expected.ty.clone());
                 expected
             }
-            Expr::Index { .. } | Expr::Member { .. } => Expected::plain(self.infer(target)),
+            Expr::Index { .. } => Expected::plain(self.infer(target)),
+            Expr::Member { object, field } => self.assigned_field(target, object, field),
             other => unreachable!("the parser takes no {other:?} as a target"),
         };
         self.check(value, &expected);
@@ -781,11 +794,25 @@ impl<'p> Checker<'p> {
     }
 
     fn call(&mut self, id: ExprId, callee: ExprId, args: &[ExprId]) -> Type {
-        if let Expr::Member { object, field } = self.expr(callee) {
-            return self.method_call(id, callee, object, field, args);
+        match self.expr(callee) {
+            Expr::Member { object, field } => {
+                return self.method_call(id, callee, object, field, args);
+            }
+            Expr::Path { scope, name } if is_map_new(self.text(scope), self.text(name)) => {
+                return self.new_map(id, callee, args);
+            }
+            Expr::Path { .. } if self.built_type(id).is_some() => {
+                return self.variant_call(id, callee, args, None);
+            }
+            _ => {}
         }
         let ty = self.infer(callee);
-        let function = match self.solver.resolve(&ty) {
+        self.call_value(id, callee, &ty, args)
+    }
+
+    /// Calls the value of `callee`, which has the type `ty`.
+    fn call_value(&mut self, id: ExprId, callee: ExprId, ty: &Type, args: &[ExprId]) -> Type {
+        let function = match self.solver.resolve(ty) {
             Type::Fn(function) => function,
             var @ Type::Var(_) => {
                 let function = FnType {
@@ -813,7 +840,15 @@ impl<'p> Checker<'p> {
             }
         };
         let (name, places) = self.describe_callee(callee);
-        self.arguments(id, &name, &function.params, &places, args);
+        let params = function.params.into_iter().enumerate();
+        let params = params.map(|(index, ty)| Expected {
+            ty,
+            reason: places.get(index).map(|span| Reason {
+                span: *span,
+                kind: ReasonKind::Parameter,
+            }),
+        });
+        self.arguments(id, &name, params.collect(), args);
         self.perform_row(function.effects, self.span(id));
         *function.ret
     }
@@ -832,20 +867,20 @@ impl<'p> Checker<'p> {
                 format!("`{}::{}`", self.text(scope), self.text(name)),
                 vec![],
             ),
+            Expr::Member { field, .. } => (format!("`{}`", self.text(field)), vec![]),
             _ => ("this function".to_string(), vec![]),
         }
     }
 
-    /// Checks the arguments of the call or perform `id`. `places` is where the
-    /// parameter types are written, or empty.
-    fn arguments(
+    /// Checks the arguments of the call or perform `id`. Returns whether there
+    /// are as many as `params`.
+    pub(super) fn arguments(
         &mut self,
         id: ExprId,
         callee: &str,
-        params: &[Type],
-        places: &[Span],
+        params: Vec<Expected>,
         args: &[ExprId],
-    ) {
+    ) -> bool {
         if params.len() != args.len() {
             self.report(Diagnostic::new(
                 Code::ArgumentCount,
@@ -858,22 +893,20 @@ impl<'p> Checker<'p> {
                 ),
             ));
             self.infer_all_misplaced(args);
-            return;
+            return false;
         }
-        let expected = |index: usize| Expected {
-            ty: params[index].clone(),
-            reason: places.get(index).map(|span| Reason {
-                span: *span,
-                kind: ReasonKind::Parameter,
-            }),
-        };
-        // The other arguments first, because they can tell what a closure takes.
-        let (closures, others): (Vec<_>, Vec<_>) = args
-            .iter()
-            .enumerate()
-            .partition(|(_, arg)| matches!(self.expr(**arg), Expr::Closure { .. }));
-        for (index, arg) in others.into_iter().chain(closures) {
-            self.check(*arg, &expected(index));
+        self.check_all(args.iter().copied().zip(params).collect());
+        true
+    }
+
+    /// Checks the arguments of a call or the fields of a literal, closures last,
+    /// because the others can tell what a closure takes.
+    pub(super) fn check_all(&mut self, values: Vec<(ExprId, Expected)>) {
+        let (closures, others): (Vec<_>, Vec<_>) = values
+            .into_iter()
+            .partition(|(id, _)| matches!(self.expr(*id), Expr::Closure { .. }));
+        for (id, expected) in others.into_iter().chain(closures) {
+            self.check(id, &expected);
         }
     }
 
@@ -895,13 +928,22 @@ impl<'p> Checker<'p> {
                 Type::Error
             }
             _ => {
+                if let Some((_, field)) = self.struct_field(&receiver, field) {
+                    self.record(callee, field.ty.clone());
+                    return self.call_value(id, callee, &field.ty, args);
+                }
                 if let Some(method) = method(&receiver, name) {
-                    self.arguments(id, &format!("`{name}`"), &method.params, &[], args);
+                    let params = method.params.iter().cloned().map(Expected::plain);
+                    self.arguments(id, &format!("`{name}`"), params.collect(), args);
                     let ret = (*method.ret).clone();
                     self.record(callee, Type::Fn(method));
                     return ret;
                 }
-                self.report_member(&receiver, "method", name, self.name_span(callee));
+                let what = match &receiver {
+                    Type::Nominal(..) => "field",
+                    _ => "method",
+                };
+                self.report_member(&receiver, what, name, self.name_span(callee));
                 Type::Error
             }
         };
@@ -934,7 +976,8 @@ impl<'p> Checker<'p> {
             EffectOrigin::User(signature)
             | EffectOrigin::Host(signature)
             | EffectOrigin::BuiltIn(BuiltInSignature::Monomorphic(signature)) => {
-                self.arguments(id, &format!("`{text}!`"), &signature.params, &[], args);
+                let params = signature.params.into_iter().map(Expected::plain);
+                self.arguments(id, &format!("`{text}!`"), params.collect(), args);
                 signature.ret
             }
             EffectOrigin::BuiltIn(BuiltInSignature::Variadic { ret }) => {
@@ -952,7 +995,7 @@ impl<'p> Checker<'p> {
     }
 
     /// The place of the name that is part of an expression.
-    fn name_span(&self, id: ExprId) -> Span {
+    pub(super) fn name_span(&self, id: ExprId) -> Span {
         match self.surface.expr(id).detail {
             ExprDetail::Name(span) => span,
             _ => unreachable!("the parser notes the name in a {:?}", self.expr(id)),
@@ -962,11 +1005,23 @@ impl<'p> Checker<'p> {
 
 /// The type of a method, if values of type `receiver` have it.
 fn method(receiver: &Type, name: &str) -> Option<FnType> {
-    let (params, ret) = match (receiver, name) {
-        (Type::Vec(item), "push") => (vec![(**item).clone()], Type::Unit),
-        (Type::Vec(_) | Type::Str, "len") => (vec![], Type::I64),
+    let option = |ty: &Type| Type::Nominal(prelude::OPTION, vec![ty.clone()]);
+    let (kind, key, value) = match receiver {
+        Type::Vec(item) => (Kind::Array, &Type::I64, &**item),
+        Type::Str => (Kind::String, &Type::I64, &Type::Str),
+        Type::Map(key, value) => (Kind::Map, &**key, &**value),
         _ => return None,
     };
+    let method = Method::lookup(kind, name)?;
+    let (params, ret) = match method {
+        Method::Push => (vec![value.clone()], Type::Unit),
+        Method::Len => (vec![], Type::I64),
+        Method::Insert => (vec![key.clone(), value.clone()], option(value)),
+        Method::Get | Method::Remove => (vec![key.clone()], option(value)),
+        Method::ContainsKey => (vec![key.clone()], Type::Bool),
+        Method::Keys => (vec![], Type::vec(key.clone())),
+    };
+    debug_assert_eq!(method.arity(), Arity::Exactly(params.len()));
     Some(FnType {
         params,
         ret: Box::new(ret),

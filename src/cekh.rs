@@ -17,7 +17,7 @@ use crate::arity::Arity;
 use crate::ast::{
     AstArena, BinaryOp, Block, Expr, ExprId, Pattern, PatternId, Stmt, StmtId, UnaryOp,
 };
-use crate::builtins::{Method, call_native, lookup_path};
+use crate::builtins::{Method, call_native, is_map_new, lookup_path};
 use crate::cont::{Callee, ContArena, ContId, Kont, SequenceKind};
 use crate::env::{EnvArena, EnvId};
 use crate::error::{FaultKind, JSError, Result};
@@ -1719,7 +1719,7 @@ impl CEKH {
     }
 
     fn is_map_new(&self, scope: StrId, name: StrId) -> bool {
-        (self.name_text(scope), self.name_text(name)) == ("Map", "new")
+        is_map_new(self.name_text(scope), self.name_text(name))
     }
 
     /// What a call to the path `scope::name` makes, or `None` if the path is no
