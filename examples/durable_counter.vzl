@@ -2,11 +2,18 @@
 //
 //   cargo run --bin vuzol examples/durable_counter.vzl
 //   cargo run --bin vuzol -- --resume counter.snap
-let state = { i: 0 };
+struct Counter {
+    mut i: i64,
+}
+
+let state = Counter { i: 0 };
 
 while state.i < 5 {
     state.i = state.i + 1;
-    let outcome = perform Snapshot!("counter.snap");
+    let outcome = match perform Snapshot!("counter.snap") {
+        SnapshotState::Saved => "saved",
+        SnapshotState::Restored => "restored",
+    };
     perform Print!(outcome, "i =", state.i);
 }
 state.i

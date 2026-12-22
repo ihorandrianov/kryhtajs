@@ -256,7 +256,7 @@ fn leaving_a_handled_block_takes_its_handler_away() {
 #[test]
 fn return_ends_a_forked_function() {
     let join = |function: &str| {
-        format!("match perform Join!(perform Fork!({function})) {{ {{ok}} => ok, {{err}} => -1 }}")
+        format!("match perform Join!(perform Fork!({function})) {{ Result::Ok(v) => v, Result::Err(_) => -1 }}")
     };
     for function in [
         "|| { if true { return 7; } 8 }",

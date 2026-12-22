@@ -30,7 +30,6 @@ fn fates(body: &str) -> [String; 2] {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn join_answers_what_the_fiber_returned() {
     assert_eq!(fates("40 + 2"), ["Result::Ok(42)", "Result::Ok(42)"]);
     assert_eq!(
@@ -42,7 +41,6 @@ fn join_answers_what_the_fiber_returned() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn join_answers_the_fault_that_ended_the_fiber() {
     for (body, expected) in [
         ("1 / 0", "Fault::DivisionByZero"),
@@ -58,7 +56,6 @@ fn join_answers_the_fault_that_ended_the_fiber() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn every_fiber_that_waits_gets_the_fate() {
     assert_eq!(
         printed(
@@ -73,7 +70,6 @@ fn every_fiber_that_waits_gets_the_fate() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn fork_with_limits_the_fuel_of_a_fiber() {
     let fate = |options: &str| {
         printed(&format!(
@@ -96,7 +92,6 @@ fn fork_with_limits_the_fuel_of_a_fiber() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_wrong_fork_is_a_fault() {
     for (source, expected) in [
         ("perform Fork!()", "`Fork!` takes 1 argument, got 0"),
@@ -132,7 +127,6 @@ fn a_wrong_fork_is_a_fault() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_fork_with_that_waits_for_its_fuel_survives_a_snapshot() {
     let mut runtime = Runtime::new();
     runtime.grant("Ask").unwrap();
@@ -160,7 +154,6 @@ fn a_fork_with_that_waits_for_its_fuel_survives_a_snapshot() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_snapshot_says_on_which_side_of_it_the_run_is() {
     let path = std::env::temp_dir().join(format!("vuzol-state-{}.snap", std::process::id()));
     let mut runtime = Runtime::new();

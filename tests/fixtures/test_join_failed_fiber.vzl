@@ -1,4 +1,4 @@
-// Joining a failed fiber yields {err: reason} — a value to match on,
+// Joining a failed fiber yields `Result::Err(fault)` — a value to match on,
 // not an exception.
 let f = perform Fork!(|| {
     boom();
@@ -12,6 +12,6 @@ perform Join!(g);
 
 let r = perform Join!(f);
 match r {
-    {ok} => false,
-    {err} => true
+    Result::Ok(_) => false,
+    Result::Err(_) => true
 }

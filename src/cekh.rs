@@ -1739,7 +1739,7 @@ impl CEKH {
         )))
     }
 
-    fn struct_data(&self, id: ObjId) -> Result<&StructData> {
+    pub(crate) fn struct_data(&self, id: ObjId) -> Result<&StructData> {
         match self.objects.get(id.into_arena_id()).map(|obj| &obj.kind) {
             Some(ObjectKind::Struct(data)) => Ok(data),
             _ => Err(JSError::InternalError("struct value without struct data")),

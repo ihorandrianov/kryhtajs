@@ -225,10 +225,14 @@ fn runtime_effects_fault_on_the_wrong_argument_count() {
             "let f = perform Fork!(|| 1); perform Join!(f, f)",
             "`Join!` takes 1 argument, got 2",
         ),
-        ("perform Fork!()", "`Fork!` takes 1 to 2 arguments, got 0"),
+        ("perform Fork!()", "`Fork!` takes 1 argument, got 0"),
         (
-            "perform Fork!(|| 1, 2, 3)",
-            "`Fork!` takes 1 to 2 arguments, got 3",
+            "perform Fork!(|| 1, 2)",
+            "`Fork!` takes 1 argument, got 2",
+        ),
+        (
+            "perform ForkWith!(|| 1)",
+            "`ForkWith!` takes 2 arguments, got 1",
         ),
         ("perform Snapshot!()", "`Snapshot!` takes 1 argument, got 0"),
         (
@@ -672,7 +676,8 @@ fn test_snapshot_saved_and_restored() {
     let source = format!(
         r#"
         let log = [];
-        let state = {{ count: 41 }};
+        struct State {{ mut count: i64 }}
+        let state = State {{ count: 41 }};
         let outcome = perform Snapshot!("{path_str}");
         state.count = state.count + 1;
         outcome
@@ -681,7 +686,10 @@ fn test_snapshot_saved_and_restored() {
 
     let mut runtime = Runtime::new();
     let first = eval(&mut runtime, &source).unwrap();
-    assert_eq!(runtime.interpreter.to_string(first), "saved");
+    assert_eq!(
+        runtime.interpreter.to_string(first),
+        "SnapshotState::Saved"
+    );
     assert!(
         !std::path::Path::new(&format!("{path_str}.tmp")).exists(),
         "temp snapshot file must not linger"
@@ -692,7 +700,10 @@ fn test_snapshot_saved_and_restored() {
     let RunOutcome::Done(second) = restored.run_resumed().unwrap() else {
         panic!("this program never pends on a host effect");
     };
-    assert_eq!(restored.interpreter.to_string(second), "restored");
+    assert_eq!(
+        restored.interpreter.to_string(second),
+        "SnapshotState::Restored"
+    );
     // the increment after the snapshot ran again in the restored world
     assert_eq!(
         restored.eval("state.count").unwrap(),
@@ -825,11 +836,14 @@ fn test_budgeted_subtasks_survive_recording_crash_and_recovery() {
     // The agent-workflow story end to end: an orchestrator gives one
     // runaway subtask a small budget and one useful subtask a bigger one.
     // The runaway dies alone; the useful one suspends to the host.
-    let source = "let bad = perform Fork!(|| { while true { let x = 1; } }, { fuel: 3000 });\n\
-                  let good = perform Fork!(|| perform Llm!(\"q\"), { fuel: 20000 });\n\
+    let source = "let bad = perform ForkWith!(|| { while true { let x = 1; } }, ForkOptions { fuel: Option::Some(3000) });\n\
+                  let good = perform ForkWith!(|| perform Llm!(\"q\"), ForkOptions { fuel: Option::Some(20000) });\n\
                   let rb = perform Join!(bad);\n\
                   let rg = perform Join!(good);\n\
-                  match rb { {err} => rg.ok, _ => \"runaway was not contained\" }";
+                  match (rb, rg) {\n\
+                      (Result::Err(Fault::OutOfFuel), Result::Ok(answer)) => answer,\n\
+                      _ => \"runaway was not contained\",\n\
+                  }";
 
     // "Process 1": record, run to the pending tool call, answer it
     // (write-ahead), then die before continuing.

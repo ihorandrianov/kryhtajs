@@ -189,9 +189,8 @@ fn a_fiber_id_past_u32_names_no_fiber() {
 fn fuel_past_u32_is_carved_whole() {
     let fuel = 1_i64 << 40;
     let source = "let fuel = perform Ask!();\n\
-                  let f = perform Fork!(|| 7, { fuel: fuel });\n\
-                  let r = perform Join!(f);\n\
-                  r.ok";
+                  let f = perform ForkWith!(|| 7, ForkOptions { fuel: Option::Some(fuel) });\n\
+                  match perform Join!(f) { Result::Ok(v) => v, Result::Err(_) => -1 }";
     let run = |budget: u64| {
         let mut runtime = granted("Ask");
         runtime.set_fuel(Some(budget)).unwrap();
@@ -567,12 +566,12 @@ fn an_array_index_is_an_i64_in_range() {
 fn fuel_and_fiber_ids_are_i64() {
     assert_faults(&[
         (
-            "perform Fork!(|| 1, { fuel: 5000.0 })",
-            "fuel must be a non-negative i64",
+            "perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(5000.0) })",
+            "`fuel` must be an `Option` of an i64 that is not negative",
         ),
         (
-            "perform Fork!(|| 1, { fuel: -1 })",
-            "fuel must be a non-negative i64",
+            "perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(-1) })",
+            "`fuel` must be an `Option` of an i64 that is not negative",
         ),
         ("perform Join!(1.0)", "expected fiber id"),
     ]);

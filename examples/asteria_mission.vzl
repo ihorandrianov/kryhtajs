@@ -18,22 +18,35 @@ perform Print!("║       ASTERIA // DEEP-SPACE CONTROL         ║");
 perform Print!("╚══════════════════════════════════════════════╝");
 perform Print!("");
 
-let mission = {
+struct Mission {
+    name: str,
+    mut phase: str,
+    mut route: str,
+    mut confidence: i64,
+}
+
+struct Survey {
+    probe: str,
+    score: i64,
+    status: str,
+}
+
+let mission = Mission {
     name: "ASTERIA-7",
     phase: "SURVEY",
     route: "UNDECIDED",
-    confidence: 0
+    confidence: 0,
 };
 
 // The probe algorithm knows only that it can perform sensor effects.
 // Its hardware is supplied by the handler below it.
-fn surveyProbe(name: str, distance: i64, radiation: i64, calibration: i64) {
+fn surveyProbe(name: str, distance: i64, radiation: i64, calibration: i64) -> Survey / {Print} {
     handle {
         perform Telemetry!(name, "link established");
         let raw = perform ReadField!(distance, radiation);
         let score = perform Calibrate!(raw, calibration);
         perform Telemetry!(name, "survey complete");
-        { probe: name, score: score, status: "NOMINAL" }
+        Survey { probe: name, score, status: "NOMINAL" }
     } with {
         ReadField!(d, r, resume) -> resume(120 - d * 2 - r * 3),
         Calibrate!(raw, offset, resume) -> resume(raw + offset),
@@ -61,17 +74,18 @@ let auroraFate = perform Join!(auroraFiber);
 let borealisFate = perform Join!(borealisFiber);
 let chimeraFate = perform Join!(chimeraFiber);
 
-let aurora = match auroraFate {
-    {ok} => ok,
-    {err} => { probe: "AURORA", score: 0, status: "LOST" }
-};
-let borealis = match borealisFate {
-    {ok} => ok,
-    {err} => { probe: "BOREALIS", score: 0, status: "LOST" }
-};
+fn surveyOrLost(probe: str, fate: Result<Survey, Fault>) -> Survey {
+    match fate {
+        Result::Ok(survey) => survey,
+        Result::Err(_) => Survey { probe, score: 0, status: "LOST" },
+    }
+}
+
+let aurora = surveyOrLost("AURORA", auroraFate);
+let borealis = surveyOrLost("BOREALIS", borealisFate);
 let chimeraStatus = match chimeraFate {
-    {ok} => "NOMINAL",
-    {err} => "CONTAINED FAILURE"
+    Result::Ok(_) => "NOMINAL",
+    Result::Err(_) => "CONTAINED FAILURE",
 };
 
 perform Print!("");
@@ -93,16 +107,20 @@ perform Print!("");
 perform Print!("Flight plan:", mission.route);
 perform Print!("Confidence:", mission.confidence);
 
-// The snapshot contains the mission object, the chosen route, all fibers,
+// The snapshot contains the mission, the chosen route, all fibers,
 // the AST, environments, continuations, and this exact instruction pointer.
 let timeline = perform Snapshot!("asteria-mission.snap");
 
 perform Print!("");
-perform Print!("Checkpoint timeline:", timeline);
-if timeline == "restored" {
-    perform Print!("Recovery control has assumed command.");
-} else {
-    perform Print!("Primary control has committed the checkpoint.");
+match timeline {
+    SnapshotState::Restored => {
+        perform Print!("Checkpoint timeline: restored");
+        perform Print!("Recovery control has assumed command.");
+    }
+    SnapshotState::Saved => {
+        perform Print!("Checkpoint timeline: saved");
+        perform Print!("Primary control has committed the checkpoint.");
+    }
 }
 
 mission.phase = "LAUNCH";

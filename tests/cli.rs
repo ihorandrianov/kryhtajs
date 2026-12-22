@@ -12,7 +12,8 @@ fn resume_continues_a_snapshotted_run() {
         &script,
         format!(
             r#"
-            let state = {{ count: 41 }};
+            struct State {{ mut count: i64 }}
+            let state = State {{ count: 41 }};
             let outcome = perform Snapshot!("{}");
             state.count = state.count + 1;
             perform Print!(outcome, state.count);
@@ -27,7 +28,7 @@ fn resume_continues_a_snapshotted_run() {
 
     let run1 = Command::new(bin).arg(&script).output().unwrap();
     assert!(run1.status.success());
-    assert!(String::from_utf8_lossy(&run1.stdout).contains("saved 42"));
+    assert!(String::from_utf8_lossy(&run1.stdout).contains("SnapshotState::Saved 42"));
 
     let run2 = Command::new(bin)
         .arg("--resume")
@@ -35,7 +36,7 @@ fn resume_continues_a_snapshotted_run() {
         .output()
         .unwrap();
     assert!(run2.status.success());
-    assert!(String::from_utf8_lossy(&run2.stdout).contains("restored 42"));
+    assert!(String::from_utf8_lossy(&run2.stdout).contains("SnapshotState::Restored 42"));
 }
 
 #[test]

@@ -18,10 +18,13 @@ fn main() -> Result<()> {
     let outcome = rt.eval_hosted(
         "let a = perform Fork!(|| perform AskHuman!(\"deploy?\"));\n\
          let b = perform Fork!(|| perform AskHuman!(\"notify?\"));\n\
-         let ra = perform Join!(a);\n\
-         let rb = perform Join!(b);\n\
-         perform Print!(ra.ok, rb.ok);\n\
-         [ra.ok, rb.ok]",
+         match (perform Join!(a), perform Join!(b)) {\n\
+             (Result::Ok(deploy), Result::Ok(notify)) => {\n\
+                 perform Print!(deploy, notify);\n\
+                 [deploy, notify]\n\
+             }\n\
+             _ => [],\n\
+         }",
     )?;
     let RunOutcome::Pending(calls) = outcome else {
         panic!("expected pending host calls");

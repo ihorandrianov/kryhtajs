@@ -10,6 +10,6 @@ let f = perform Fork!(|| {
 let r = perform Join!(f);
 
 match r {
-    {ok} => ok == 99 && x == 1,
-    {err} => false
+    Result::Ok(value) => value == 99 && x == 1,
+    Result::Err(_) => false
 }

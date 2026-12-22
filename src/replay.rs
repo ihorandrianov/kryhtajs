@@ -715,9 +715,10 @@ mod tests {
         use crate::host::{HostValue, RunOutcome, to_host_value};
         let source = "let a = perform Fork!(|| perform Ask!(\"first\"));\n\
                       let b = perform Fork!(|| perform Ask!(\"second\"));\n\
-                      let ra = perform Join!(a);\n\
-                      let rb = perform Join!(b);\n\
-                      [ra.ok, rb.ok]";
+                      match (perform Join!(a), perform Join!(b)) {\n\
+                          (Result::Ok(x), Result::Ok(y)) => [x, y],\n\
+                          _ => [],\n\
+                      }";
         let expected = HostValue::Array(vec![HostValue::Int(1), HostValue::Int(2)]);
 
         for (label, reversed) in [("in_order", false), ("reversed", true)] {
@@ -775,9 +776,10 @@ mod tests {
                       let mut w = 0; while w < 5000 { let s = \"x\" + decimal(w); w = w + 1; }\n\
                       let a = perform Fork!(|| perform Ask!(\"first\"));\n\
                       let b = perform Fork!(|| perform Ask!(\"second\"));\n\
-                      let ra = perform Join!(a);\n\
-                      let rb = perform Join!(b);\n\
-                      [ra.ok, rb.ok]";
+                      match (perform Join!(a), perform Join!(b)) {\n\
+                          (Result::Ok(x), Result::Ok(y)) => [x, y],\n\
+                          _ => [],\n\
+                      }";
         let expected = HostValue::Array(vec![HostValue::Int(1), HostValue::Int(2)]);
 
         for (label, reversed) in [("in_order", false), ("reversed", true)] {
@@ -888,9 +890,10 @@ mod tests {
             .eval_hosted(
                 "let a = perform Fork!(|| perform Ask!(\"first\"));\n\
                  let b = perform Fork!(|| perform Ask!(\"second\"));\n\
-                 let ra = perform Join!(a);\n\
-                 let rb = perform Join!(b);\n\
-                 [ra.ok, rb.ok]",
+                 match (perform Join!(a), perform Join!(b)) {\n\
+                     (Result::Ok(x), Result::Ok(y)) => [x, y],\n\
+                     _ => [],\n\
+                 }",
             )
             .unwrap()
         else {
@@ -970,9 +973,10 @@ mod tests {
         let path = temp_path("flagship.klog");
         let script = "let a = perform Fork!(|| perform Ask!(\"one\"));\n\
                       let b = perform Fork!(|| perform Ask!(\"two\"));\n\
-                      let ra = perform Join!(a);\n\
-                      let rb = perform Join!(b);\n\
-                      [ra.ok, rb.ok]";
+                      match (perform Join!(a), perform Join!(b)) {\n\
+                          (Result::Ok(x), Result::Ok(y)) => [x, y],\n\
+                          _ => [],\n\
+                      }";
 
         // original run: answer only "one", then the process "dies"
         let mut rt = Runtime::new();
@@ -1308,10 +1312,10 @@ mod tests {
             !snap.exists(),
             "replay is read-only reconstruction: no snapshot files"
         );
-        let RunOutcome::Done(crate::value::JSValue::String(id)) = outcome else {
-            panic!("expected the Snapshot! outcome string");
+        let RunOutcome::Done(state) = outcome else {
+            panic!("expected the state that Snapshot! answered");
         };
-        assert_eq!(rt2.interpreter.strings.get(id), Some("saved"));
+        assert_eq!(rt2.interpreter.to_string(state), "SnapshotState::Saved");
     }
 
     #[test]

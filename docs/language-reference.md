@@ -100,7 +100,7 @@ another kind.
 `i64` and `f64` are separate kinds, and a number never changes kind by
 itself. `1 + 1.0` faults with `cannot add i64 and f64`, and `1 == 1.0` faults
 with `cannot compare i64 with f64`. A cast converts explicitly, as in
-`1 as f64 + 1.0`. An array index, a range bound, `Fork!` fuel, and a `Join!`
+`1 as f64 + 1.0`. An array index, a range bound, fuel, and a `Join!`
 fiber id must be an `i64`, so `scores[2.0]` faults.
 
 `()` is the only unit value. A block without a last expression, `return`
@@ -577,8 +577,8 @@ first-class handler value to it.
 
 A failure is a value, an effect, or a fault. There are no exceptions:
 
-- Expected failures are ordinary values, typically `{ok: value}` or
-  `{err: reason}`, inspected with `match`.
+- Expected failures are ordinary values, typically a `Result`, inspected with
+  `match`.
 - Recoverable failures are effects. A handler may resume with a fallback or
   abort the handled block by returning without calling `resume`.
 - Faults include calling a non-function, failing to match, applying an
@@ -587,7 +587,20 @@ A failure is a value, an effect, or a fault. There are no exceptions:
   fiber.
 
 A root-fiber fault ends the run. A child-fiber fault is contained and appears
-as `{err: reason}` when joined.
+as `Result::Err(fault)` when joined. The variant of `Fault` says what went
+wrong:
+
+| Variant | The fiber |
+|---|---|
+| `Fault::OutOfFuel` | used up its own fuel |
+| `Fault::OutOfMemory` | needed more memory than it may have |
+| `Fault::IndexOutOfBounds` | used an index outside of an array |
+| `Fault::DivisionByZero` | divided an `i64` by zero |
+| `Fault::Overflow` | computed an `i64` that is out of range |
+| `Fault::InvalidCast` | cast an `f64` that does not fit `i64` |
+| `Fault::NoMatch` | found no arm for a value |
+| `Fault::HostError(text)` | asked the host for something that failed |
+| `Fault::Internal(text)` | failed in another way, which `text` describes |
 
 ## Fibers
 
@@ -601,14 +614,14 @@ let a = perform Join!(left);
 let b = perform Join!(right);
 
 match (a, b) {
-    ({ok: x}, {ok: y}) => x + y,
+    (Result::Ok(x), Result::Ok(y)) => x + y,
     _ => 0,
 }
 ```
 
 `Fork!` returns an `i64` fiber id immediately. `Join!` waits if necessary,
-then returns `{ok: result}` or `{err: reason}` and reaps that fiber. Fibers may
-share mutable objects through captured lexical environments.
+then answers `Result::Ok(value)` or `Result::Err(fault)` and reaps that fiber.
+Fibers may share mutable values through captured lexical environments.
 
 The scheduler preempts a fiber after a deterministic quantum, currently
 10,000 interpreter steps by default. This prevents an effect-free loop from
@@ -617,20 +630,21 @@ starving sibling fibers and garbage collection.
 A child can receive an isolated fuel carve:
 
 ```vuzol
-let bounded = perform Fork!(|| {
+let bounded = perform ForkWith!(|| {
     let mut total = 0;
     for i in 0..10 {
         total = total + i;
     }
     total
-}, { fuel: 5000 });
+}, ForkOptions { fuel: Option::Some(5000) });
 
 perform Join!(bounded)
 ```
 
 The carve is deducted from its parent immediately. Unspent fuel is refunded
 when the child is joined. Exhaustion faults only the carved child and is
-reported through `Join!`.
+reported through `Join!` as `Fault::OutOfFuel`. With `fuel: Option::None` the
+child shares the fuel of its parent, as it does with `Fork!`.
 
 ## Runtime effects
 
@@ -640,18 +654,19 @@ them:
 | Effect | Result | Meaning |
 |---|---|---|
 | `Print!(...values)` | `()` | Convert and print values separated by spaces. |
-| `Fork!(function[, options])` | `i64` | Start a child fiber. `options.fuel` creates a fuel carve. |
-| `Join!(fiberId)` | object | Wait for and reap a child, returning `{ok}` or `{err}`. |
+| `Fork!(function)` | `i64` | Start a child fiber. |
+| `ForkWith!(function, options)` | `i64` | Start a child fiber with `ForkOptions`. `fuel` creates a fuel carve. |
+| `Join!(fiberId)` | `Result` | Wait for and reap a child, returning its value or its `Fault`. |
 | `Gc!()` | `()` | Request a full garbage collection. |
-| `Snapshot!(key)` | string | Store the whole runtime and return `"saved"`; restoration sees `"restored"`. |
+| `Snapshot!(key)` | `SnapshotState` | Store the whole runtime and return `SnapshotState::Saved`; restoration sees `SnapshotState::Restored`. |
 
 A printed `f64` always has a point or an exponent, so `2.0` prints as `2.0` and
 `10000000000000000.0` as `1e16`. The special values print as `NaN`, `Infinity`, and
 `-Infinity`. The CLI prints a program result with the same rules.
 
 Each runtime effect takes the arguments that its row shows. A different count
-faults the fiber at the `perform`. The function passed to `Fork!` must declare
-no parameters.
+faults the fiber at the `perform`. The function passed to `Fork!` or
+`ForkWith!` must declare no parameters.
 
 A language handler with the same effect name takes precedence over the
 runtime implementation.
@@ -663,10 +678,9 @@ objects, continuations, handlers, fibers, scheduler queues, resource meters,
 and pending host calls.
 
 ```vuzol,no_run
-let timeline = perform Snapshot!("runs/job-42/checkpoint");
-
-if timeline == "restored" {
-    perform Print!("recovered at the checkpoint");
+match perform Snapshot!("runs/job-42/checkpoint") {
+    SnapshotState::Saved => {}
+    SnapshotState::Restored => perform Print!("recovered at the checkpoint"),
 }
 ```
 

@@ -45,29 +45,18 @@ fn snapshot_effect_and_restore_use_configured_storage() {
     let result = runtime
         .eval(
             r#"
-            let state = { count: 41 };
+            struct State { mut count: i64 }
+            let state = State { count: 41 };
             let outcome = perform Snapshot!("runs/7/checkpoint");
             state.count = state.count + 1;
-            [outcome, state.count]
+            (outcome, state.count)
             "#,
         )
         .unwrap();
-    let vuzol::JSValue::Array(result_id) = result else {
-        panic!("expected the original run to return an array");
-    };
-    let result_obj = runtime
-        .interpreter
-        .objects
-        .get(result_id.into_arena_id())
-        .unwrap();
-    let vuzol::object::ObjectKind::Array(result_data) = &result_obj.kind else {
-        panic!("expected array object");
-    };
-    let vuzol::JSValue::String(saved_id) = result_data.elements[0] else {
-        panic!("expected snapshot outcome string");
-    };
-    assert_eq!(runtime.interpreter.strings.get(saved_id), Some("saved"));
-    assert_eq!(result_data.elements[1], vuzol::JSValue::Int(42));
+    assert_eq!(
+        runtime.interpreter.to_string(result),
+        "(SnapshotState::Saved, 42)"
+    );
 
     assert!(backend
         .blobs
@@ -76,26 +65,13 @@ fn snapshot_effect_and_restore_use_configured_storage() {
         .contains_key("runs/7/checkpoint"));
 
     let mut restored = Runtime::load_snapshot(storage, "runs/7/checkpoint").unwrap();
-    let RunOutcome::Done(vuzol::JSValue::Array(restored_id)) = restored.run_resumed().unwrap()
-    else {
-        panic!("expected restored run to finish with an array");
-    };
-    let restored_obj = restored
-        .interpreter
-        .objects
-        .get(restored_id.into_arena_id())
-        .unwrap();
-    let vuzol::object::ObjectKind::Array(restored_data) = &restored_obj.kind else {
-        panic!("expected restored array object");
-    };
-    let vuzol::JSValue::String(restored_outcome_id) = restored_data.elements[0] else {
-        panic!("expected restored snapshot outcome string");
+    let RunOutcome::Done(result) = restored.run_resumed().unwrap() else {
+        panic!("expected the restored run to finish");
     };
     assert_eq!(
-        restored.interpreter.strings.get(restored_outcome_id),
-        Some("restored")
+        restored.interpreter.to_string(result),
+        "(SnapshotState::Restored, 42)"
     );
-    assert_eq!(restored_data.elements[1], vuzol::JSValue::Int(42));
 }
 
 #[test]

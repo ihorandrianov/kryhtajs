@@ -10,13 +10,14 @@ use crate::error::{FaultKind, JSError, Result};
 use crate::fuel::{MeterId, Meters};
 use crate::gc::GC;
 use crate::host::{CallId, HostValue, PendingCall, RunOutcome};
-use crate::object::{Object, ObjectKind};
+use crate::object::{FunctionData, ObjectKind};
 use crate::parser::Parser;
 use crate::replay::{LogEvent, LogHeader, LogMode, LogWriter};
 use crate::span::LineCol;
 use crate::storage::StorageRef;
 use crate::string_pool::{StrId, StringPool};
-use crate::value::{JSValue, ObjId};
+use crate::type_table::prelude;
+use crate::value::JSValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FiberId(pub u32);
@@ -37,6 +38,7 @@ pub enum FiberStatus {
 pub enum BuiltinEffect {
     Print,
     Fork,
+    ForkWith,
     Join,
     Gc,
     Snapshot,
@@ -46,8 +48,10 @@ impl BuiltinEffect {
     pub(crate) fn arity(self) -> Arity {
         match self {
             BuiltinEffect::Print => Arity::Variadic,
-            BuiltinEffect::Fork => Arity::Between(1, 2),
-            BuiltinEffect::Join | BuiltinEffect::Snapshot => Arity::Exactly(1),
+            BuiltinEffect::ForkWith => Arity::Exactly(2),
+            BuiltinEffect::Fork | BuiltinEffect::Join | BuiltinEffect::Snapshot => {
+                Arity::Exactly(1)
+            }
             BuiltinEffect::Gc => Arity::Exactly(0),
         }
     }
@@ -125,6 +129,7 @@ impl Runtime {
         [
             ("Print", Print),
             ("Fork", Fork),
+            ("ForkWith", ForkWith),
             ("Join", Join),
             ("Gc", Gc),
             ("Snapshot", Snapshot),
@@ -674,7 +679,7 @@ impl Runtime {
                         });
                     }
                     // Carved meter ran dry: the fiber fails, contained
-                    // like any child failure; parents see {err} at Join.
+                    // like any child failure; parents see it at Join.
                     self.fail_current_fiber(JSError::fault(FaultKind::OutOfFuel, "out_of_fuel"));
                     self.current = None;
                     continue;
@@ -812,7 +817,7 @@ impl Runtime {
 
         if let Some(waiters) = self.join_waiters.remove(&fiber_id) {
             for waiter_id in waiters {
-                let result = self.join_result("ok", value);
+                let result = self.interpreter.new_variant(prelude::OK, vec![value]);
                 self.unblock_fiber(waiter_id, result);
             }
             // Result delivered to every joiner — the fiber is consumed.
@@ -885,7 +890,11 @@ impl Runtime {
                 })?;
                 match b {
                     BuiltinEffect::Print => self.handle_print(args),
-                    BuiltinEffect::Fork => self.handle_fork(args, ast),
+                    BuiltinEffect::Fork => {
+                        let meter = self.current_fiber_meter();
+                        self.fork("Fork", args[0], meter)
+                    }
+                    BuiltinEffect::ForkWith => self.handle_fork_with(args),
                     BuiltinEffect::Join => self.handle_join(args),
                     BuiltinEffect::Gc => self.handle_gc(),
                     BuiltinEffect::Snapshot => self.handle_snapshot(args, ast),
@@ -932,56 +941,71 @@ impl Runtime {
         Ok(EffectResult::Block)
     }
 
-    fn handle_fork(&mut self, args: Vec<JSValue>, _ast: &AstArena) -> Result<EffectResult> {
-        let JSValue::Function(k) = args[0] else {
-            return Err(JSError::type_error("Fork: expected function"));
-        };
+    /// Start a fiber that calls `function` and pays from `meter`.
+    fn fork(&mut self, effect: &str, function: JSValue, meter: MeterId) -> Result<EffectResult> {
+        let func_data = self.forked_function(effect, function)?;
+        let cont = self.interpreter.conts.alloc(Kont::Halt);
+        let id = self.spawn_fiber(cont, func_data.env, Control::Expr(func_data.body), meter);
+        Ok(EffectResult::Spawned(id))
+    }
 
-        let fn_obj = self
+    fn forked_function(&self, effect: &str, function: JSValue) -> Result<FunctionData> {
+        let JSValue::Function(id) = function else {
+            return Err(JSError::Message(format!("{effect}: expected function")));
+        };
+        let object = self
             .interpreter
             .objects
-            .get(k.into_arena_id())
+            .get(id.into_arena_id())
             .ok_or(JSError::InternalError("Invalid function object"))?;
-
-        let ObjectKind::Function(func_data) = &fn_obj.kind else {
-            return Err(JSError::type_error("Fork: not a function"));
+        let ObjectKind::Function(func_data) = &object.kind else {
+            return Err(JSError::Message(format!("{effect}: not a function")));
         };
+        self.interpreter.check_function_arity(func_data, 0)?;
+        Ok(func_data.clone())
+    }
 
-        let func_data = func_data.clone();
-        self.interpreter.check_function_arity(&func_data, 0)?;
-
-        let env = func_data.env;
-        let control = Control::Expr(func_data.body);
-        let cont = self.interpreter.conts.alloc(Kont::Halt);
-
-        let parent_meter = self.current_fiber_meter();
-        let child_meter = match args.get(1).copied() {
-            None => parent_meter,
-            Some(JSValue::Object(oid)) => {
-                let fuel_key = self.interpreter.strings.intern("fuel");
-                let obj = self
-                    .interpreter
-                    .objects
-                    .get(oid.into_arena_id())
-                    .ok_or(JSError::InternalError("Invalid options object"))?;
-                match obj.get(fuel_key) {
-                    None => parent_meter,
-                    Some(fuel) => {
-                        let amount = fuel
-                            .as_int()
-                            .and_then(|n| u64::try_from(n).ok())
-                            .ok_or(JSError::type_error("Fork: fuel must be a non-negative i64"))?;
-                        self.meters.carve(parent_meter, amount)?
-                    }
-                }
-            }
-            Some(_) => {
-                return Err(JSError::type_error("Fork: options must be an object"));
-            }
+    fn handle_fork_with(&mut self, args: Vec<JSValue>) -> Result<EffectResult> {
+        // First, so that a wrong function leaves the fuel where it was.
+        self.forked_function("ForkWith", args[0])?;
+        let parent = self.current_fiber_meter();
+        let meter = match self.fork_fuel(args[1])? {
+            Some(amount) => self.meters.carve(parent, amount)?,
+            None => parent,
         };
+        self.fork("ForkWith", args[0], meter)
+    }
 
-        let id = self.spawn_fiber(cont, env, control, child_meter);
-        Ok(EffectResult::Spawned(id))
+    /// The `fuel` in the `ForkOptions` value `options`.
+    fn fork_fuel(&self, options: JSValue) -> Result<Option<u64>> {
+        let wrong_options = |got: &dyn std::fmt::Display| {
+            Err(JSError::Message(format!(
+                "ForkWith: the options must be a `ForkOptions`, got {got}"
+            )))
+        };
+        let JSValue::Struct(id) = options else {
+            return wrong_options(&options.kind());
+        };
+        let data = self.interpreter.struct_data(id)?;
+        if data.def != prelude::FORK_OPTIONS {
+            return wrong_options(&self.interpreter.type_name(data.def));
+        }
+        let fuel = data.fields[0];
+        if let JSValue::Enum(id) = fuel {
+            let data = self.interpreter.enum_data(id)?;
+            if data.variant == prelude::NONE {
+                return Ok(None);
+            }
+            if data.variant == prelude::SOME
+                && let Some(amount) = data.payload[0].as_int()
+                && let Ok(amount) = u64::try_from(amount)
+            {
+                return Ok(Some(amount));
+            }
+        }
+        Err(JSError::Message(
+            "ForkWith: `fuel` must be an `Option` of an i64 that is not negative".to_string(),
+        ))
     }
 
     fn handle_join(&mut self, args: Vec<JSValue>) -> Result<EffectResult> {
@@ -1001,15 +1025,14 @@ impl Runtime {
         match &target.status {
             FiberStatus::Completed(value) => {
                 let value = *value;
-                let result = self.join_result("ok", value);
+                let result = self.interpreter.new_variant(prelude::OK, vec![value]);
                 self.interpreter.control = Control::Value(result);
                 self.remove_fiber(target_id);
                 Ok(EffectResult::Resume)
             }
             FiberStatus::Failed(err) => {
                 let err = err.clone();
-                let err_val = self.error_value(&err);
-                let result = self.join_result("err", err_val);
+                let result = self.failure_value(&err);
                 self.interpreter.control = Control::Value(result);
                 self.remove_fiber(target_id);
                 Ok(EffectResult::Resume)
@@ -1066,12 +1089,11 @@ impl Runtime {
             .unwrap_or("")
             .to_string();
 
-        let restored = self.interpreter.strings.intern("restored");
-        let saved = self.interpreter.strings.intern("saved");
+        let restored = self.interpreter.new_variant(prelude::RESTORED, Vec::new());
         let fiber_id = self.current.expect("No current fiber for Snapshot");
 
-        // The file must contain a machine that wakes up seeing "restored".
-        self.interpreter.control = Control::Value(JSValue::String(restored));
+        // The file must contain a machine that wakes up seeing `Restored`.
+        self.interpreter.control = Control::Value(restored);
         self.save_current_fiber_state();
 
         let mut ready = self.ready_queue.clone();
@@ -1079,7 +1101,7 @@ impl Runtime {
 
         // Replay is read-only reconstruction: the original run already
         // wrote this snapshot, and on a from-start run Snapshot! always
-        // returned "saved" — deterministic, so nothing needs the log.
+        // returned `Saved` — deterministic, so nothing needs the log.
         if !matches!(self.log, LogMode::Replaying) {
             let prev_ast = std::mem::replace(&mut self.ast, ast.clone());
             let bytes = crate::snapshot::write_runtime(self, &ready);
@@ -1092,8 +1114,9 @@ impl Runtime {
             })?;
         }
 
-        // The live run continues, seeing "saved".
-        self.interpreter.control = Control::Value(JSValue::String(saved));
+        // The live run continues, seeing `Saved`.
+        let saved = self.interpreter.new_variant(prelude::SAVED, Vec::new());
+        self.interpreter.control = Control::Value(saved);
         Ok(EffectResult::Resume)
     }
 
@@ -1117,7 +1140,12 @@ impl Runtime {
     fn fail_current_fiber(&mut self, error: JSError) {
         let fiber_id = self.current.expect("No current fiber to fail");
 
-        let err_val = self.error_value(&error);
+        let waiters = self.join_waiters.remove(&fiber_id);
+        let results: Vec<JSValue> = waiters
+            .iter()
+            .flatten()
+            .map(|_| self.failure_value(&error))
+            .collect();
         let fiber = self
             .fibers
             .iter_mut()
@@ -1126,9 +1154,8 @@ impl Runtime {
 
         fiber.status = FiberStatus::Failed(error);
 
-        if let Some(waiters) = self.join_waiters.remove(&fiber_id) {
-            for waiter_id in waiters {
-                let result = self.join_result("err", err_val);
+        if let Some(waiters) = waiters {
+            for (waiter_id, result) in waiters.into_iter().zip(results) {
                 self.unblock_fiber(waiter_id, result);
             }
             // Error delivered to every joiner — the fiber is consumed.
@@ -1136,19 +1163,24 @@ impl Runtime {
         }
     }
 
-    /// A fiber's error, surfaced as a plain value in another fiber.
-    fn error_value(&mut self, error: &JSError) -> JSValue {
-        JSValue::String(self.interpreter.strings.intern(&error.to_string()))
-    }
-
-    /// A fiber's fate as a value: {ok: result} or {err: reason}.
-    /// Allocated per receiver so joiners don't alias one wrapper object.
-    fn join_result(&mut self, key: &str, value: JSValue) -> JSValue {
-        let key = self.interpreter.strings.intern(key);
-        let mut obj = Object::new();
-        obj.set(key, value);
-        let id = self.interpreter.objects.alloc(obj);
-        JSValue::Object(ObjId(id.index() as u32))
+    /// What `Join!` answers for a fiber that `error` ended.
+    fn failure_value(&mut self, error: &JSError) -> JSValue {
+        let kind = error.fault_kind();
+        let payload = match kind {
+            FaultKind::HostError | FaultKind::Internal => {
+                let text = self.interpreter.strings.intern(&error.to_string());
+                vec![JSValue::String(text)]
+            }
+            FaultKind::OutOfFuel
+            | FaultKind::OutOfMemory
+            | FaultKind::IndexOutOfBounds
+            | FaultKind::DivisionByZero
+            | FaultKind::Overflow
+            | FaultKind::InvalidCast
+            | FaultKind::NoMatch => Vec::new(),
+        };
+        let fault = self.interpreter.new_variant(prelude::fault(kind), payload);
+        self.interpreter.new_variant(prelude::ERR, vec![fault])
     }
 
     fn unblock_fiber(&mut self, fiber_id: FiberId, value: JSValue) {
@@ -1269,9 +1301,10 @@ mod host_effect_tests {
             .eval_hosted(
                 "let a = perform Fork!(|| perform Ask!(\"first\"));\n\
                  let b = perform Fork!(|| perform Ask!(\"second\"));\n\
-                 let ra = perform Join!(a);\n\
-                 let rb = perform Join!(b);\n\
-                 [ra.ok, rb.ok]",
+                 match (perform Join!(a), perform Join!(b)) {\n\
+                     (Result::Ok(x), Result::Ok(y)) => [x, y],\n\
+                     _ => [],\n\
+                 }",
             )
             .unwrap();
         let RunOutcome::Pending(calls) = outcome else {
@@ -1552,7 +1585,6 @@ mod fuel_scheduler_tests {
 #[cfg(test)]
 mod fuel_fork_tests {
     use super::*;
-    use crate::value::JSValue;
 
     #[test]
     fn carved_child_that_spins_fails_with_out_of_fuel_at_join() {
@@ -1560,15 +1592,14 @@ mod fuel_fork_tests {
         rt.set_fuel(Some(1_000_000)).unwrap();
         let v = rt
             .eval(
-                "let f = perform Fork!(|| { while true { let x = 1; } }, { fuel: 2000 });\n\
-                 let r = perform Join!(f);\n\
-                 r.err",
+                "let f = perform ForkWith!(|| { while true { let x = 1; } }, ForkOptions { fuel: Option::Some(2000) });\n\
+                 perform Join!(f)",
             )
             .unwrap();
-        let JSValue::String(s) = v else {
-            panic!("expected err string, got {v:?}");
-        };
-        assert!(rt.interpreter.strings.get(s).unwrap().contains("out_of_fuel"));
+        assert_eq!(
+            rt.interpreter.to_string(v),
+            "Result::Err(Fault::OutOfFuel)"
+        );
     }
 
     #[test]
@@ -1586,7 +1617,7 @@ mod fuel_fork_tests {
         // (proving the eventual refund is a distinct, later event).
         let outcome = rt
             .eval_hosted(
-                "let f = perform Fork!(|| 42, { fuel: 50000 });\n\
+                "let f = perform ForkWith!(|| 42, ForkOptions { fuel: Option::Some(50000) });\n\
                  perform Probe!();\n\
                  perform Join!(f)",
             )
@@ -1615,7 +1646,7 @@ mod fuel_fork_tests {
     }
 
     #[test]
-    fn fork_without_options_shares_the_parent_meter() {
+    fn a_plain_fork_shares_the_parent_meter() {
         let mut rt = Runtime::new();
         rt.set_fuel(Some(5_000)).unwrap();
         // Shared meter: the forked spinner drains the ROOT budget, so the
@@ -1637,7 +1668,7 @@ mod fuel_fork_tests {
         let mut rt = Runtime::new();
         rt.set_fuel(Some(100)).unwrap();
         let err = rt
-            .eval("let f = perform Fork!(|| 1, { fuel: 5000 }); 1")
+            .eval("let f = perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(5000) }); 1")
             .unwrap_err();
         assert!(err.to_string().contains("insufficient fuel"), "{err}");
     }
@@ -1646,48 +1677,43 @@ mod fuel_fork_tests {
     fn fork_with_non_integer_fuel_is_a_type_error() {
         let mut rt = Runtime::new();
         let err = rt
-            .eval("perform Fork!(|| 1, { fuel: \"lots\" })")
+            .eval("perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(\"lots\") })")
             .unwrap_err();
         assert!(err.to_string().contains("fuel"), "{err}");
     }
 
     #[test]
     fn carved_child_forking_beyond_its_fuel_is_contained_at_join() {
-        use crate::host::{to_host_value, HostValue};
         let mut rt = Runtime::new();
         rt.set_fuel(Some(1_000_000)).unwrap();
         // The child holds a 2,000-step carve. Inside it, a fork asking for
         // 100,000 exceeds the child's own meter, so the carve fails inside
         // an effect handler. That failure must be CONTAINED (not kill the
-        // run): the root joins the child, sees {err} with "insufficient
+        // run): the root joins the child, sees `Err` with "insufficient
         // fuel", then runs past the join to return a value that proves it
         // survived. Before the fix, this handle_effect error propagated out
         // of the scheduler and killed the whole run.
         let v = rt
             .eval(
-                "let child = perform Fork!(|| {\n\
-                     perform Fork!(|| 1, { fuel: 100000 });\n\
+                "let child = perform ForkWith!(|| {\n\
+                     perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(100000) });\n\
                      1;\n\
-                 }, { fuel: 2000 });\n\
+                 }, ForkOptions { fuel: Option::Some(2000) });\n\
                  let r = perform Join!(child);\n\
                  let survived = 40 + 2;\n\
-                 let out = { reason: r.err, survived: survived };\n\
-                 out",
+                 (r, survived)",
             )
             .unwrap();
-        let HostValue::Object(fields) = to_host_value(&rt.interpreter, v).unwrap() else {
-            panic!("expected object result");
-        };
-        let reason = fields.iter().find(|(k, _)| k == "reason").map(|(_, x)| x);
-        let survived = fields.iter().find(|(k, _)| k == "survived").map(|(_, x)| x);
+        let shown = rt.interpreter.to_string(v);
         assert!(
-            matches!(reason, Some(HostValue::Str(s)) if s.contains("insufficient fuel")),
-            "join did not surface the child's insufficient-fuel failure: {reason:?}"
+            shown.starts_with(
+                "(Result::Err(Fault::Internal(\"ForkWith: insufficient fuel (requested 100000,"
+            ),
+            "join did not surface the child's insufficient-fuel failure: {shown}"
         );
-        assert_eq!(
-            survived,
-            Some(&HostValue::Int(42)),
-            "root did not run past the join"
+        assert!(
+            shown.ends_with("42)"),
+            "root did not run past the join: {shown}"
         );
     }
 
@@ -1698,17 +1724,16 @@ mod fuel_fork_tests {
         // Zero-budget carve corner: the carve succeeds (0 <= remaining) and
         // the child gets a meter with remaining 0, so at its very first
         // selection the scheduler fails it with out_of_fuel. The parent's
-        // join sees {err}; the run is unaffected.
+        // join sees the fault; the run is unaffected.
         let v = rt
             .eval(
-                "let f = perform Fork!(|| 1, { fuel: 0 });\n\
-                 let r = perform Join!(f);\n\
-                 r.err",
+                "let f = perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(0) });\n\
+                 perform Join!(f)",
             )
             .unwrap();
-        let JSValue::String(s) = v else {
-            panic!("expected err string, got {v:?}");
-        };
-        assert!(rt.interpreter.strings.get(s).unwrap().contains("out_of_fuel"));
+        assert_eq!(
+            rt.interpreter.to_string(v),
+            "Result::Err(Fault::OutOfFuel)"
+        );
     }
 }

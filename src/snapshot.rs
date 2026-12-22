@@ -2529,6 +2529,7 @@ pub fn write_runtime(rt: &Runtime, ready_override: &VecDeque<FiberId>) -> Vec<u8
             EffectKind::Builtin(BuiltinEffect::Gc) => 3,
             EffectKind::Builtin(BuiltinEffect::Snapshot) => 4,
             EffectKind::Host => 5,
+            EffectKind::Builtin(BuiltinEffect::ForkWith) => 6,
         });
     }
 
@@ -2644,6 +2645,7 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
             3 => EffectKind::Builtin(BuiltinEffect::Gc),
             4 => EffectKind::Builtin(BuiltinEffect::Snapshot),
             5 => EffectKind::Host,
+            6 => EffectKind::Builtin(BuiltinEffect::ForkWith),
             tag => {
                 return Err(JSError::Message(format!(
                     "snapshot: bad effect kind tag {tag}"

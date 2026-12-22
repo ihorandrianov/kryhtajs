@@ -1,9 +1,9 @@
 // A completed fiber's result may live only in its FiberStatus until joined.
 // It must survive a collection that happens in that window.
+struct Reply { answer: i64 }
+struct Junk { value: i64 }
 
-let a = perform Fork!(|| {
-    { answer: 42 }
-});
+let a = perform Fork!(|| Reply { answer: 42 });
 let b = perform Fork!(|| {
     0
 });
@@ -17,12 +17,12 @@ perform Gc!();
 // Churn allocations so any wrongly-freed slot gets reused/overwritten.
 let mut i = 0;
 while i < 100 {
-    let o = { junk: i };
+    let o = Junk { value: i };
     i = i + 1;
 }
 
 let r = perform Join!(a);
 match r {
-    {ok} => ok.answer == 42,
-    {err} => false
+    Result::Ok(reply) => reply.answer == 42,
+    Result::Err(_) => false
 }

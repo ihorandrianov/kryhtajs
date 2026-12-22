@@ -82,7 +82,7 @@ Vuzol has no exceptions. A failure is a value, an effect, or a fault:
   arguments, reading an unknown name, testing a condition that is not a
   boolean, adding a string to a number, or performing an unknown effect, kill
   the fiber. A fault in the root fiber ends the program. A fault in a child
-  fiber comes back as `{err}` to the fiber that joins it.
+  fiber comes back as `Result::Err(fault)` to the fiber that joins it.
 
 ```vuzol
 // Recoverable: handler aborts (never resumes)
@@ -96,8 +96,9 @@ let r = handle {
 // Fibers: Join returns the fiber's result or its error as a value
 let f = perform Fork!(|| 42);
 match perform Join!(f) {
-    {ok} => ok,      // fiber returned: ok == 42
-    {err} => 0,      // fiber crashed: err is the reason
+    Result::Ok(value) => value,          // fiber returned: value == 42
+    Result::Err(Fault::OutOfFuel) => 0,  // fiber crashed: the fault says why
+    Result::Err(_) => 1,
 }
 ```
 
@@ -109,14 +110,14 @@ after the first process has exited:
 
 ```vuzol
 match perform Snapshot!("job.snap") {
-    "saved" => perform Print!("checkpoint written"),
-    "restored" => perform Print!("welcome back"),
+    SnapshotState::Saved => perform Print!("checkpoint written"),
+    SnapshotState::Restored => perform Print!("welcome back"),
 }
 ```
 
 ```bash
 vuzol job.vzl             # runs, writes job.snap at the Snapshot! call
-vuzol --resume job.snap   # resumes inside that call, which returns "restored"
+vuzol --resume job.snap   # resumes inside that call, which returns SnapshotState::Restored
 ```
 
 The snapshot holds the whole machine state: fibers, heap, continuations, and
@@ -259,8 +260,9 @@ part of the run's identity. It applies to plain runs and recorded runs.
 header.
 
 A fork can move part of the parent's fuel into its own budget with
-`perform Fork!(f, { fuel: n })`. When that child runs out, the parent's
-budget is unaffected, and joining the child returns `{err: "out_of_fuel"}`.
+`perform ForkWith!(f, ForkOptions { fuel: Option::Some(n) })`. When that child
+runs out, the parent's budget is unaffected, and joining the child returns
+`Result::Err(Fault::OutOfFuel)`.
 
 When the root budget runs out, the host gets
 `RunOutcome::OutOfFuel { spent }`. It can call `rt.add_fuel(amount)` and

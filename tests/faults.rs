@@ -46,7 +46,7 @@ fn a_fault_carries_its_kind() {
 fn a_fiber_that_runs_dry_is_out_of_fuel() {
     let mut runtime = Runtime::new();
     runtime
-        .eval("perform Fork!(|| { while true {} }, { fuel: 50 }); 0")
+        .eval("perform ForkWith!(|| { while true {} }, ForkOptions { fuel: Option::Some(50) }); 0")
         .unwrap();
     assert_eq!(
         failure(&runtime),
