@@ -322,6 +322,11 @@ impl EffectRow {
         Self::closed([])
     }
 
+    /// The row that `var` stands for.
+    pub fn of_var(var: RowVarId) -> Self {
+        Self::new([], RowTail::Var(var))
+    }
+
     pub fn effects(&self) -> &[EffectDefId] {
         &self.effects
     }
@@ -456,6 +461,14 @@ impl Declarations {
         let id = TypeParamId(next_index(&self.type_params));
         self.type_params.push(name);
         id
+    }
+
+    pub fn type_param_name(&self, id: TypeParamId) -> StrId {
+        self.type_params[id.0 as usize]
+    }
+
+    pub fn row_param_name(&self, id: RowParamId) -> StrId {
+        self.row_params[id.0 as usize]
     }
 
     pub fn declare_row_param(&mut self, name: StrId) -> RowParamId {

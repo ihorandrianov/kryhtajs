@@ -1,0 +1,344 @@
+//! How the checker words what it reports.
+
+use super::context::{BodyKind, Reason, ReasonKind};
+use super::diagnostics::{Code, Diagnostic, Label};
+use super::scope::Lookup;
+use super::unify::{Cause, RowError, UnifyError};
+use super::{Checker, Unknown, UnknownOrigin};
+use crate::ast::{Block, Expr, ExprId, Stmt, StmtId};
+use crate::span::Span;
+use crate::string_pool::StrId;
+use crate::types::{EffectDefId, Names, RowParamId, Type};
+
+impl Checker<'_> {
+    pub(super) fn report(&mut self, diagnostic: Diagnostic) {
+        self.diagnostics.push(diagnostic);
+    }
+
+    pub(super) fn names(&self) -> Names<'_> {
+        Names {
+            declarations: &self.session.declarations,
+            strings: self.strings,
+        }
+    }
+
+    pub(super) fn show(&self, ty: &Type) -> String {
+        self.names().of(&self.solver.zonk(ty)).to_string()
+    }
+
+    /// `what` is a plural or singular with its verb, as in "object literals are".
+    pub(super) fn unsupported(&mut self, span: Span, what: &str) -> Type {
+        self.report(Diagnostic::new(
+            Code::NotSupported,
+            format!("{what} not supported by the checker yet"),
+            span,
+            "",
+        ));
+        Type::Error
+    }
+
+    /// The expression that gives `id` its value: the last one of a block.
+    pub(super) fn value_of(&self, id: ExprId) -> ExprId {
+        let mut id = id;
+        while let Expr::Block(Block {
+            value: Some(value), ..
+        }) = self.expr(id)
+        {
+            id = value;
+        }
+        id
+    }
+
+    pub(super) fn report_mismatch(
+        &mut self,
+        id: ExprId,
+        error: &UnifyError,
+        reason: Option<Reason>,
+    ) {
+        let value = self.value_of(id);
+        let help = match (self.expr(value), &error.expected, &error.found) {
+            (Expr::Int(number), Type::F64, Type::I64) => Some(format!("write `{number}.0`")),
+            (_, Type::F64, Type::I64) => Some("convert it with `as f64`".to_string()),
+            (_, Type::I64, Type::F64) => Some("convert it with `as i64`".to_string()),
+            _ => None,
+        };
+        self.report_mismatch_at(self.span(value), error, reason, help);
+    }
+
+    pub(super) fn report_mismatch_at(
+        &mut self,
+        span: Span,
+        error: &UnifyError,
+        reason: Option<Reason>,
+        help: Option<String>,
+    ) {
+        let names = self.names();
+        let expected = names.of(&error.expected).to_string();
+        let found = names.of(&error.found).to_string();
+        let mut diagnostic = match &error.cause {
+            Cause::Infinite { .. } => Diagnostic::new(
+                Code::InfiniteType,
+                "a type cannot contain itself",
+                span,
+                "this needs a type that contains itself",
+            ),
+            // Two parameters can have one name.
+            _ if expected == found => Diagnostic::new(
+                Code::TypeMismatch,
+                "mismatched types",
+                span,
+                format!("expected `{expected}`, found another `{found}`"),
+            ),
+            _ => Diagnostic::new(
+                Code::TypeMismatch,
+                "mismatched types",
+                span,
+                format!("expected `{expected}`, found `{found}`"),
+            ),
+        };
+        if let Some(Reason { span, kind }) = reason
+            && let Some(text) = explain(kind)
+        {
+            diagnostic = diagnostic.with_label(span, text);
+        }
+        if let Some(help) = help.or_else(|| self.mismatch_help(error, reason)) {
+            diagnostic = diagnostic.with_help(help);
+        }
+        self.report(diagnostic);
+        // What the wrong value left open is part of this mistake.
+        if let Cause::Infinite { var, .. } = &error.cause {
+            self.poison(&Type::Var(*var));
+        }
+        self.poison(&error.found);
+    }
+
+    fn mismatch_help(&self, error: &UnifyError, reason: Option<Reason>) -> Option<String> {
+        let kind = reason.map(|reason| reason.kind);
+        let found = self.names().of(&error.found).to_string();
+        if let Cause::Row(RowError::NotIncluded { missing, .. }) = &error.cause
+            && matches!(
+                kind,
+                Some(ReasonKind::Annotation | ReasonKind::Return | ReasonKind::Parameter)
+            )
+        {
+            let missing = list(&self.effect_names(&missing.effects, missing.param));
+            return Some(format!(
+                "the function performs {missing}, so the expected type must be `{found}`"
+            ));
+        }
+        match kind? {
+            ReasonKind::NoReturn => Some(format!("declare the return type with `-> {found}`")),
+            ReasonKind::Statement => {
+                Some("write a `;` after the block to drop its value".to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// The help for a block without a value whose last statement had the value
+    /// that is missing.
+    pub(super) fn dropped_value(&self, last: Option<&StmtId>, wanted: &Type) -> Option<String> {
+        let Stmt::Expr(expr) = self.stmt(*last?) else {
+            return None;
+        };
+        let dropped = self.solver.zonk(self.types.of(expr)?);
+        (dropped == self.solver.zonk(wanted))
+            .then(|| "remove the last `;` to give the block that value".to_string())
+    }
+
+    pub(super) fn missing_name(&self, name: StrId, span: Span, lookup: &Lookup) -> Diagnostic {
+        let text = self.text(name);
+        let unknown = format!("unknown name `{text}`");
+        match lookup {
+            Lookup::ReplacedLater { later } => Diagnostic::new(
+                Code::CapturedBeforeDeclaration,
+                format!("a function reads `{text}` before the block declares it"),
+                span,
+                format!("this block declares `{text}` later"),
+            )
+            .with_label(*later, "the function would read this one when it runs")
+            .with_help("give one of them another name"),
+            Lookup::Unknown { later: Some(later) } if later.start > span.start => Diagnostic::new(
+                Code::UnknownName,
+                unknown,
+                span,
+                format!("`{text}` is declared later"),
+            )
+            .with_label(*later, "declared here")
+            .with_help("move the declaration up"),
+            // The name can be the one that the `let` around `span` declares.
+            Lookup::Unknown { .. } => {
+                Diagnostic::new(Code::UnknownName, unknown.clone(), span, unknown)
+            }
+            Lookup::Found(_) => unreachable!("the name is known"),
+        }
+    }
+
+    pub(super) fn report_unknown_effect(&mut self, name: StrId, span: Span) {
+        let unknown = format!("unknown effect `{}`", self.text(name));
+        self.report(Diagnostic::new(
+            Code::UnknownEffect,
+            unknown.clone(),
+            span,
+            unknown,
+        ));
+    }
+
+    pub(super) fn report_unknown(&mut self, unknown: &Unknown) {
+        let (label, help) = match unknown.origin {
+            UnknownOrigin::Elements => (
+                "cannot tell the type of the elements".to_string(),
+                "write the type, as in `let xs: Vec<i64> = [];`".to_string(),
+            ),
+            UnknownOrigin::Parameter(name) => {
+                let name = self.text(name);
+                (
+                    format!("cannot tell the type of `{name}`"),
+                    format!("write the type, as in `|{name}: i64|`"),
+                )
+            }
+            UnknownOrigin::Generic(name) if name == self.session.unnamed => (
+                "cannot tell the full type of this".to_string(),
+                "bind it with `let` and write its type".to_string(),
+            ),
+            UnknownOrigin::Generic(name) => (
+                format!("cannot tell what `{}` is", self.text(name)),
+                "bind the result with `let` and write its type".to_string(),
+            ),
+        };
+        self.report(
+            Diagnostic::new(
+                Code::AnnotationNeeded,
+                "a type annotation is needed",
+                unknown.span,
+                label,
+            )
+            .with_help(help),
+        );
+    }
+
+    pub(super) fn report_unknown_operand(&mut self, span: Span) {
+        self.report(
+            Diagnostic::new(
+                Code::AnnotationNeeded,
+                "a type annotation is needed",
+                span,
+                "cannot tell the type of this operand",
+            )
+            .with_help("write its type where it is declared, as in `|a: i64, b: i64|`"),
+        );
+    }
+
+    /// For a method, a field or an index on a value whose type is not known.
+    pub(super) fn report_unknown_receiver(&mut self, receiver: ExprId, ty: &Type) {
+        self.report(
+            Diagnostic::new(
+                Code::AnnotationNeeded,
+                "a type annotation is needed",
+                self.span(receiver),
+                "the type must be known here",
+            )
+            .with_help("write its type where it is declared"),
+        );
+        self.poison(ty);
+    }
+
+    fn effect_names(&self, effects: &[EffectDefId], param: Option<RowParamId>) -> Vec<String> {
+        let names = self.names();
+        effects
+            .iter()
+            .map(|effect| format!("`{}`", names.of(effect)))
+            .chain(param.map(|param| {
+                let name = self.session.declarations.row_param_name(param);
+                format!("`..{}`", self.text(name))
+            }))
+            .collect()
+    }
+
+    /// Reports the effects that the body around `span` performs there and may
+    /// not. Each is reported once for each body.
+    pub(super) fn report_missing_effects(&mut self, error: &RowError, span: Span) {
+        let RowError::NotIncluded { missing, .. } = error else {
+            unreachable!("a call checks inclusion");
+        };
+        let refused = &self.body().refused;
+        let mut effects = missing.effects.clone();
+        effects.dedup();
+        effects.retain(|effect| !refused.effects.contains(effect));
+        let param = missing.param.filter(|param| refused.param != Some(*param));
+        if effects.is_empty() && param.is_none() {
+            return;
+        }
+
+        let shown = self.effect_names(&effects, param);
+        let plural = if shown.len() == 1 { "" } else { "s" };
+        let shown = list(&shown);
+        let message = format!("missing effect{plural} {shown}");
+        let diagnostic = match self.body().kind {
+            BodyKind::Fn(name) => {
+                let function = self.text(name.id);
+                Diagnostic::new(
+                    Code::MissingEffect,
+                    message,
+                    span,
+                    format!("`{function}` does not declare {shown}"),
+                )
+                .with_label(name.span, "declared here")
+            }
+            BodyKind::Closure(reason) => {
+                let mut diagnostic = Diagnostic::new(
+                    Code::MissingEffect,
+                    message,
+                    span,
+                    format!("this closure must not perform {shown}"),
+                );
+                if let Some(Reason { span, kind }) = reason
+                    && let Some(text) = explain(kind)
+                {
+                    diagnostic.secondary.push(Label {
+                        span,
+                        text: text.to_string(),
+                    });
+                }
+                diagnostic
+            }
+            BodyKind::Program => unreachable!("a program may perform any effect"),
+        };
+        let report = self.diagnostics.len();
+        self.report(diagnostic);
+        let refused = &mut self.body_mut().refused;
+        refused.effects.extend(effects);
+        refused.param = refused.param.or(param);
+        refused.reports.push(report);
+    }
+}
+
+/// What a label at the reason of an expected type says.
+fn explain(kind: ReasonKind) -> Option<&'static str> {
+    Some(match kind {
+        ReasonKind::Annotation => "expected because of this type",
+        ReasonKind::Return => "expected because of this return type",
+        ReasonKind::NoReturn => "expected because this function declares no return type",
+        ReasonKind::Parameter => "expected because of this parameter",
+        ReasonKind::Variable => "expected because of this variable",
+        ReasonKind::SameAs => "expected because of this value",
+        ReasonKind::NoElse => "expected because this `if` has no `else`",
+        ReasonKind::LoopBody => "expected because the body of a loop has no value",
+        ReasonKind::Statement => return None,
+    })
+}
+
+/// "1 argument", "2 arguments"
+pub(super) fn count(number: usize, noun: &str) -> String {
+    let plural = if number == 1 { "" } else { "s" };
+    format!("{number} {noun}{plural}")
+}
+
+/// "a", "a and b", "a, b and c"
+pub(super) fn list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}

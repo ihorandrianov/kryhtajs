@@ -25,12 +25,14 @@ pub enum Code {
     MissingEffect,
     DuplicateGeneric,
     WrongTypeArguments,
+    UnknownEffect,
     UnknownType,
     DuplicateInPattern,
     UnknownName,
     Redeclaration,
     ReturnOutsideFunction,
     UnknownMember,
+    NotIndexable,
     NotCallable,
     InfiniteType,
     NotSupported,
@@ -70,12 +72,14 @@ impl Code {
             | Code::MissingEffect
             | Code::DuplicateGeneric
             | Code::WrongTypeArguments
+            | Code::UnknownEffect
             | Code::UnknownType
             | Code::DuplicateInPattern
             | Code::UnknownName
             | Code::Redeclaration
             | Code::ReturnOutsideFunction
             | Code::UnknownMember
+            | Code::NotIndexable
             | Code::NotCallable
             | Code::InfiniteType
             | Code::NotSupported
@@ -97,12 +101,14 @@ impl fmt::Display for Code {
             Code::MissingEffect => "E0401",
             Code::CapturedBeforeDeclaration => "E0402",
             Code::DuplicateGeneric => "E0403",
+            Code::UnknownEffect => "E0405",
             Code::UnknownType => "E0412",
             Code::DuplicateInPattern => "E0416",
             Code::UnknownName => "E0425",
             Code::Redeclaration => "E0428",
             Code::ReturnOutsideFunction => "E0572",
             Code::UnknownMember => "E0599",
+            Code::NotIndexable => "E0608",
             Code::NotCallable => "E0618",
             Code::InfiniteType => "E0644",
             Code::NotSupported => "E0658",

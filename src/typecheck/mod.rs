@@ -1,19 +1,62 @@
 //! Static checking of types, effects, and patterns.
+//!
+//! A [`Session`] checks one program after another, because a runtime evaluates
+//! them that way and later programs use the names of earlier ones.
+//!
+//! The rules follow the machine, which looks a name up when the code that reads
+//! it runs. See [`scope`] for what that forbids.
 
 pub mod diagnostics;
 pub mod exhaustiveness;
 pub mod unify;
 
-use crate::ast::ExprId;
+mod context;
+mod expr;
+mod item;
+mod lower;
+mod operator;
+mod pattern;
+mod report;
+mod scope;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use crate::ast::{AstArena, Expr, ExprId, Stmt, StmtId};
 use crate::parser::ParsedProgram;
-use crate::string_pool::StringPool;
-use crate::types::{Declarations, EffectRow, Scheme, Type};
-use diagnostics::Diagnostic;
+use crate::span::Span;
+use crate::string_pool::{StrId, StringPool};
+use crate::surface::Surface;
+use crate::types::{
+    BuiltInSignature, Declarations, EffectDef, EffectDefId, EffectOrigin, EffectRow, Scheme,
+    Signature, Type,
+};
+use context::Body;
+use diagnostics::{Diagnostic, Severity};
+use operator::PendingOperator;
+use scope::{Binding, GenericName, Scopes};
+use unify::Solver;
 
 /// What the programs so far declared, for checking the next one.
+///
+/// Names are ids of one string pool. Every program must be parsed with the pool
+/// that [`Session::new`] got, as it grew since.
 #[derive(Debug, Clone)]
 pub struct Session {
     declarations: Declarations,
+    effects: HashMap<StrId, Effect>,
+    globals: HashMap<StrId, Binding>,
+    /// `_`, the name of a generic parameter that the checker made up.
+    unnamed: StrId,
+}
+
+/// What an effect name stands for.
+#[derive(Debug, Clone, Copy)]
+enum Effect {
+    Known(EffectDefId),
+    /// Built in, and every use is reported.
+    NotSupported,
+    /// Its declaration was reported, so its uses are not.
+    Reported,
 }
 
 /// The result of checking a program that has no errors.
@@ -24,25 +67,75 @@ pub struct Checked {
     pub types: ExprTypes,
     /// The type of the program's value.
     pub value: Scheme,
-    /// What the program may perform when it runs.
+    /// What the program may perform when it runs, each effect once.
     pub effects: EffectRow,
     pub warnings: Vec<Diagnostic>,
 }
 
 /// The type of each expression that one parse made.
 #[derive(Debug, Clone)]
-pub struct ExprTypes {}
+pub struct ExprTypes {
+    first: usize,
+    types: Vec<Option<Type>>,
+}
 
 impl ExprTypes {
-    pub fn of(&self, _id: ExprId) -> Option<&Type> {
-        todo!()
+    fn new(surface: &Surface) -> Self {
+        let mut ids = surface.expr_ids().peekable();
+        Self {
+            first: ids.peek().map_or(0, |id| id.index()),
+            types: vec![None; ids.count()],
+        }
+    }
+
+    /// `None` for an expression of another parse.
+    pub fn of(&self, id: ExprId) -> Option<&Type> {
+        self.types
+            .get(id.index().checked_sub(self.first)?)?
+            .as_ref()
+    }
+
+    fn set(&mut self, id: ExprId, ty: Type) {
+        self.types[id.index() - self.first] = Some(ty);
     }
 }
 
 impl Session {
-    pub fn new(_strings: &mut StringPool) -> Self {
+    pub fn new(strings: &mut StringPool) -> Self {
+        let mut declarations = Declarations::default();
+        let mut effects = HashMap::new();
+        for (name, signature) in [
+            ("Print", BuiltInSignature::Variadic { ret: Type::Unit }),
+            (
+                "Gc",
+                BuiltInSignature::Monomorphic(Signature {
+                    params: vec![],
+                    ret: Type::Unit,
+                }),
+            ),
+            (
+                "Snapshot",
+                BuiltInSignature::Monomorphic(Signature {
+                    params: vec![Type::Str],
+                    ret: Type::Str,
+                }),
+            ),
+        ] {
+            let name = strings.intern(name);
+            let id = declarations.declare_effect(EffectDef {
+                name,
+                origin: EffectOrigin::BuiltIn(signature),
+            });
+            effects.insert(name, Effect::Known(id));
+        }
+        for name in ["Fork", "ForkWith", "Join"] {
+            effects.insert(strings.intern(name), Effect::NotSupported);
+        }
         Self {
-            declarations: Declarations::default(),
+            declarations,
+            effects,
+            globals: HashMap::new(),
+            unnamed: strings.intern("_"),
         }
     }
 
@@ -50,8 +143,217 @@ impl Session {
         &self.declarations
     }
 
-    /// Checks a program without changing this session.
-    pub fn check(&self, _program: &ParsedProgram) -> Result<Checked, Vec<Diagnostic>> {
-        todo!()
+    /// Checks a program without changing this session. The diagnostics are in
+    /// source order, and at least one of them is an error.
+    pub fn check(&self, program: &ParsedProgram) -> Result<Checked, Vec<Diagnostic>> {
+        Checker::new(self.clone(), program).run()
     }
+}
+
+/// Checks one program.
+struct Checker<'p> {
+    arena: &'p AstArena,
+    surface: &'p Surface,
+    strings: &'p StringPool,
+    session: Session,
+    solver: Solver,
+    scopes: Scopes,
+    /// The generic parameters of each `fn` around the current place.
+    generics: Vec<HashMap<StrId, GenericName>>,
+    /// Types whose declaration was reported, so their uses are not.
+    reported_types: HashSet<StrId>,
+    /// The program and then each function around the current place.
+    bodies: Vec<Body>,
+    pending: Vec<PendingOperator>,
+    unknowns: Vec<Unknown>,
+    /// Expected types that met a `!`, which solves nothing.
+    met_never: Vec<Type>,
+    types: ExprTypes,
+    diagnostics: Vec<Diagnostic>,
+}
+
+/// A place that made a type variable. The program must decide what it is.
+#[derive(Debug, Clone)]
+struct Unknown {
+    ty: Type,
+    span: Span,
+    origin: UnknownOrigin,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UnknownOrigin {
+    Elements,
+    Parameter(StrId),
+    /// The generic parameter of an item, at one use of the item.
+    Generic(StrId),
+}
+
+impl<'p> Checker<'p> {
+    fn new(mut session: Session, program: &'p ParsedProgram) -> Self {
+        let mut solver = Solver::default();
+        let ambient = solver.fresh_row();
+        Self {
+            arena: &program.arena,
+            surface: &program.surface,
+            strings: &program.strings,
+            scopes: Scopes::new(std::mem::take(&mut session.globals)),
+            session,
+            solver,
+            generics: vec![],
+            reported_types: HashSet::new(),
+            bodies: vec![Body::program(ambient)],
+            pending: vec![],
+            unknowns: vec![],
+            met_never: vec![],
+            types: ExprTypes::new(&program.surface),
+            diagnostics: vec![],
+        }
+    }
+
+    fn run(mut self) -> Result<Checked, Vec<Diagnostic>> {
+        let root = self.arena.root;
+        self.declarations();
+        self.statements(self.arena.get_stmt_list(root.stmts_start, root.stmts_count));
+        let value = match root.value {
+            Some(value) => {
+                let ty = self.infer(value);
+                self.settle_operators(0);
+                // As generic as in a `let`, so that `|x| x` is a program.
+                self.bound_type(value, ty)
+            }
+            None if self.body().diverges => Scheme::monomorphic(Type::Never),
+            None => Scheme::monomorphic(Type::Unit),
+        };
+        self.decide_unknowns();
+
+        self.diagnostics
+            .sort_by_key(|diagnostic| diagnostic.primary.span.start);
+        if self
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity() == Severity::Error)
+        {
+            return Err(self.diagnostics);
+        }
+        Ok(self.finish(value))
+    }
+
+    /// Reports the type variables that nothing decided.
+    fn decide_unknowns(&mut self) {
+        for ty in std::mem::take(&mut self.met_never) {
+            let ty = self.solver.resolve(&ty);
+            if let Type::Var(_) = ty {
+                self.solve(&ty, &Type::Never);
+            }
+        }
+        for unknown in std::mem::take(&mut self.unknowns) {
+            if !self.solver.free_vars(&unknown.ty).types.is_empty() {
+                self.report_unknown(&unknown);
+                self.poison(&unknown.ty);
+            }
+        }
+        // A variable that no place above made is still a type nobody knows.
+        for id in self.surface.expr_ids() {
+            let Some(ty) = self.types.of(id).cloned() else {
+                continue;
+            };
+            if !self.solver.free_vars(&ty).types.is_empty() {
+                self.report_unknown_operand(self.span(id));
+                self.poison(&ty);
+            }
+        }
+    }
+
+    /// Turns what the solver knows into types without variables.
+    fn finish(mut self, value: Scheme) -> Checked {
+        let ambient = self.body().ambient.clone();
+        self.solver.close_row(&ambient);
+        let mut types = self.types.clone();
+        for ty in types.types.iter_mut().flatten() {
+            *ty = self.finished(ty);
+        }
+        let mut globals = std::mem::take(&mut self.scopes).into_globals();
+        for binding in globals.values_mut() {
+            binding.scheme.ty = self.finished(&binding.scheme.ty);
+            binding.forget_program();
+        }
+        let value = Scheme {
+            ty: self.finished(&value.ty),
+            generics: value.generics,
+        };
+        let effects: BTreeSet<EffectDefId> = self
+            .solver
+            .zonk_row(&ambient)
+            .effects()
+            .iter()
+            .copied()
+            .collect();
+        Checked {
+            session: Session {
+                globals,
+                ..self.session
+            },
+            types,
+            value,
+            effects: EffectRow::closed(effects),
+            warnings: self.diagnostics,
+        }
+    }
+
+    fn finished(&mut self, ty: &Type) -> Type {
+        self.close_rows(ty);
+        let ty = self.solver.zonk(ty);
+        debug_assert!(
+            self.solver.free_vars(&ty).is_empty() && !contains_error(&ty),
+            "an accepted program has a type that nobody knows: {ty:?}"
+        );
+        ty
+    }
+
+    fn close_rows(&mut self, ty: &Type) {
+        for var in self.solver.free_vars(ty).rows {
+            self.solver.close_row(&EffectRow::of_var(var));
+        }
+    }
+
+    /// Solves a variable to a type that cannot contain it.
+    fn solve(&mut self, var: &Type, ty: &Type) {
+        let solved = self.solver.unify(var, ty);
+        debug_assert!(solved.is_ok(), "an unsolved variable takes any type");
+    }
+
+    /// Marks what is unknown in `ty` as reported.
+    fn poison(&mut self, ty: &Type) {
+        for var in self.solver.free_vars(ty).types {
+            self.solve(&Type::Var(var), &Type::Error);
+        }
+    }
+
+    // Lookups in the program
+
+    fn expr(&self, id: ExprId) -> Expr {
+        self.arena
+            .get_expr(id)
+            .expect("the parser allocates every id that it hands out")
+    }
+
+    fn stmt(&self, id: StmtId) -> Stmt {
+        self.arena
+            .get_stmt(id)
+            .expect("the parser allocates every id that it hands out")
+    }
+
+    fn span(&self, id: ExprId) -> Span {
+        self.surface.expr(id).span
+    }
+
+    fn text(&self, name: StrId) -> &'p str {
+        self.strings
+            .get(name)
+            .expect("names of a parsed program are interned")
+    }
+}
+
+fn contains_error(ty: &Type) -> bool {
+    matches!(ty, Type::Error) || ty.children().into_iter().any(contains_error)
 }

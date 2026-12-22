@@ -308,7 +308,13 @@ impl Solver {
         match (&expected, &found) {
             (Type::Var(left), Type::Var(right)) if left == right => Ok(()),
             (Type::Var(var), ty) | (ty, Type::Var(var)) => self.solve_type(*var, ty),
-            (Type::Error, _) | (_, Type::Error) => Ok(()),
+            (Type::Error, other) | (other, Type::Error) => {
+                // What the mistake would have decided is part of the mistake.
+                for var in self.free_vars(other).types {
+                    self.solve_type(var, &Type::Error)?;
+                }
+                Ok(())
+            }
             (Type::Unit, Type::Unit)
             | (Type::Bool, Type::Bool)
             | (Type::I64, Type::I64)
@@ -659,6 +665,18 @@ mod tests {
 
         solver.include_row(&closed([PRINT]), &ambient).unwrap();
         assert_eq!(solver.zonk(&expanded), thunk(row([PRINT], E)));
+    }
+
+    #[test]
+    fn an_error_type_solves_the_variables_it_meets() {
+        let mut solver = Solver::default();
+        let (a, b) = (solver.fresh_type(), solver.fresh_type());
+        let ty = Type::function(vec![a.clone()], Type::vec(b.clone()), closed([]));
+        solver.unify(&Type::Error, &ty).unwrap();
+        assert_eq!(
+            (solver.zonk(&a), solver.zonk(&b)),
+            (Type::Error, Type::Error)
+        );
     }
 
     fn missing(result: Result<(), Box<RowError>>) -> RowPart {

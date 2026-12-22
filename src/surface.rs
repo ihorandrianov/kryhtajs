@@ -291,6 +291,12 @@ impl Surface {
         self.patterns.entries[id.index() - self.patterns.base] = span;
     }
 
+    /// The expressions that this parse added to the arena.
+    pub(crate) fn expr_ids(&self) -> impl Iterator<Item = ExprId> + use<> {
+        let end = self.exprs.base + self.exprs.entries.len();
+        (self.exprs.base as u32..end as u32).map(ExprId)
+    }
+
     pub fn expr(&self, id: ExprId) -> &ExprInfo {
         self.exprs.at(id.index())
     }
