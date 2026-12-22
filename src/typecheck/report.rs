@@ -230,7 +230,7 @@ impl Checker<'_> {
         );
     }
 
-    /// For a method, a field or an index on a value whose type is not known.
+    /// For a method or an index on a value whose type is not known.
     pub(super) fn report_unknown_receiver(&mut self, receiver: ExprId, ty: &Type) {
         self.report(
             Diagnostic::new(

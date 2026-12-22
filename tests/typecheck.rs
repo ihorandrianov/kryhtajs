@@ -1284,7 +1284,7 @@ mod reports {
             &["E0425 ‹missing› unknown name `missing`"],
         );
         rejects(
-            "let f = |x| x.go; f(1); f(\"a\")",
+            "let f = |x| x.go(); f(1); f(\"a\")",
             &["E0282 ‹x› the type must be known here"],
         );
         rejects(

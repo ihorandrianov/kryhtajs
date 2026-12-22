@@ -185,7 +185,7 @@ impl<'p> Checker<'p> {
             }
             Expr::Member { object, property } => {
                 let ty = self.infer(object);
-                self.field(id, object, &ty, property)
+                self.field(id, &ty, property)
             }
             Expr::Index { object, index } => self.index(object, index),
             Expr::Assign { target, value } => self.assign(target, value),
@@ -414,15 +414,16 @@ impl<'p> Checker<'p> {
     }
 
     /// `object.property` without a call.
-    fn field(&mut self, id: ExprId, object: ExprId, ty: &Type, property: StrId) -> Type {
+    fn field(&mut self, id: ExprId, ty: &Type, property: StrId) -> Type {
         let ty = self.solver.resolve(ty);
         let name = self.text(property);
         let span = self.name_span(id);
         match &ty {
             Type::Error | Type::Never => ty,
+            // No type that can be written today has fields.
             Type::Var(_) => {
-                self.report_unknown_receiver(object, &ty);
-                Type::Error
+                self.poison(&ty);
+                self.unsupported(span, "field access is")
             }
             _ if method(&ty, name).is_some() => {
                 self.report(
