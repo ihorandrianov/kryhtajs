@@ -69,7 +69,6 @@ fn done(outcome: RunOutcome) -> JSValue {
     value
 }
 
-/// Answers the one pending call and runs on.
 fn answer(runtime: &mut Runtime, outcome: RunOutcome, value: HostValue) -> RunOutcome {
     runtime.resume_with(pending(outcome).id, value).unwrap();
     runtime.run_hosted_continue().unwrap()
@@ -110,6 +109,20 @@ fn numbers_survive_a_snapshot() {
         let last = answer(&mut restored, second, HostValue::Unit);
         assert_eq!(done_as_host(&restored, last), n);
     }
+}
+
+#[test]
+fn number_literals_survive_a_snapshot() {
+    let source = "let n = perform Ask!();
+                  match (n) { 9007199254740992 => 1, 9007199254740993 => 2.0, _ => 3 }";
+    let mut runtime = granted("Ask");
+    runtime.eval_hosted(source).unwrap();
+
+    let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
+    let mut restored = Runtime::from_snapshot(&bytes).unwrap();
+    let call = restored.run_resumed().unwrap();
+    let last = answer(&mut restored, call, HostValue::Int(PAST_F64));
+    assert_eq!(done(last), JSValue::Float(2.0));
 }
 
 #[test]
@@ -177,7 +190,10 @@ fn fuel_past_u32_is_carved_whole() {
     };
     assert_eq!(done(run(1 << 41).unwrap()), JSValue::Int(7));
     let error = run(1 << 39).unwrap_err().to_string();
-    assert!(error.contains("insufficient fuel (requested 1099511627776"), "{error}");
+    assert!(
+        error.contains("insufficient fuel (requested 1099511627776"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -212,14 +228,20 @@ fn integer_literals_out_of_range_are_syntax_errors() {
 fn a_literal_with_a_point_is_an_f64() {
     assert_eq!(eval("1.0"), JSValue::Float(1.0));
     assert_eq!(eval("0.0"), JSValue::Float(0.0));
-    assert_eq!(eval("9007199254740993.0"), JSValue::Float(9_007_199_254_740_992.0));
+    assert_eq!(
+        eval("9007199254740993.0"),
+        JSValue::Float(9_007_199_254_740_992.0)
+    );
 }
 
 #[test]
 fn float_literals_round_to_the_nearest_f64() {
     assert_eq!(eval("0.3"), JSValue::Float(0.3));
     assert_eq!(eval("1.005"), JSValue::Float(1.005));
-    assert_eq!(eval("123456789.987654321"), JSValue::Float(123_456_789.987_654_321));
+    assert_eq!(
+        eval("123456789.987654321"),
+        JSValue::Float(123_456_789.987_654_321)
+    );
 }
 
 #[test]
@@ -291,7 +313,9 @@ fn casting_nan_and_infinity_to_i64_faults() {
     ] {
         let mut runtime = granted("Ask");
         let call = pending(runtime.eval_hosted("perform Ask!() as i64").unwrap());
-        runtime.resume_with(call.id, HostValue::Float(value)).unwrap();
+        runtime
+            .resume_with(call.id, HostValue::Float(value))
+            .unwrap();
         let error = runtime.run_hosted_continue().unwrap_err().to_string();
         assert!(error.contains(expected), "{value}: {error}");
     }
@@ -337,10 +361,7 @@ fn i64_arithmetic_is_exact() {
     assert_eq!(eval("9007199254740992 + 1"), JSValue::Int(PAST_F64));
     assert_eq!(eval("9007199254740994 - 1"), JSValue::Int(PAST_F64));
     assert_eq!(eval("3002399751580331 * 3"), JSValue::Int(PAST_F64));
-    assert_eq!(
-        eval("9007199254740993 % 9007199254740992"),
-        JSValue::Int(1)
-    );
+    assert_eq!(eval("9007199254740993 % 9007199254740992"), JSValue::Int(1));
     assert_eq!(eval("-(9007199254740993)"), JSValue::Int(-PAST_F64));
     assert_eq!(
         eval("9007199254740993 > 9007199254740992"),
@@ -435,10 +456,7 @@ fn f64_arithmetic_follows_ieee_754() {
 
 #[test]
 fn i64_and_f64_operands_do_not_mix() {
-    let both_orders = [
-        ("1", "2.0", "i64", "f64"),
-        ("1.0", "2", "f64", "i64"),
-    ];
+    let both_orders = [("1", "2.0", "i64", "f64"), ("1.0", "2", "f64", "i64")];
     for (left, right, left_kind, right_kind) in both_orders {
         assert_faults(&[(
             &format!("{left} + {right}"),
@@ -500,7 +518,10 @@ fn math_functions_take_and_return_f64() {
     }
     assert_faults(&[
         ("Math.floor(5)", "`Math.floor` takes f64 arguments, got i64"),
-        ("Math.max(1.0, 2)", "`Math.max` takes f64 arguments, got i64"),
+        (
+            "Math.max(1.0, 2)",
+            "`Math.max` takes f64 arguments, got i64",
+        ),
     ]);
 }
 

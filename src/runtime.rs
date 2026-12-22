@@ -683,7 +683,8 @@ impl Runtime {
                             self.current = None;
                         }
                         Ok(EffectResult::Spawned(id)) => {
-                            self.interpreter.control = Control::Value(JSValue::Int(i64::from(id.0)));
+                            self.interpreter.control =
+                                Control::Value(JSValue::Int(i64::from(id.0)));
                         }
                         Err(err) => {
                             // Contain like the interpreter-error arm below:
@@ -955,9 +956,10 @@ impl Runtime {
                 match obj.get(fuel_key) {
                     None => parent_meter,
                     Some(fuel) => {
-                        let amount = fuel.as_int().and_then(|n| u64::try_from(n).ok()).ok_or(
-                            JSError::type_error("Fork: fuel must be a non-negative i64"),
-                        )?;
+                        let amount = fuel
+                            .as_int()
+                            .and_then(|n| u64::try_from(n).ok())
+                            .ok_or(JSError::type_error("Fork: fuel must be a non-negative i64"))?;
                         self.meters.carve(parent_meter, amount)?
                     }
                 }

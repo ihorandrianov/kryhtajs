@@ -627,7 +627,6 @@ impl<'a> Parser<'a> {
         self.parse_call_suffix(callee)
     }
 
-    /// Calls, member reads, and indexing that follow `expr`.
     fn parse_call_suffix(&mut self, mut expr: ExprId) -> Result<ExprId> {
         loop {
             match &self.current {

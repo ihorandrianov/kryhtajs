@@ -2693,12 +2693,7 @@ mod tests {
         for op in bin_ops {
             write_binary_op(&mut w, op);
         }
-        let unary_ops = [
-            UnaryOp::Neg,
-            UnaryOp::Not,
-            UnaryOp::ToI64,
-            UnaryOp::ToF64,
-        ];
+        let unary_ops = [UnaryOp::Neg, UnaryOp::Not, UnaryOp::ToI64, UnaryOp::ToF64];
         for op in unary_ops {
             write_unary_op(&mut w, op);
         }

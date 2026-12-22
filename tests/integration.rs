@@ -302,9 +302,18 @@ fn plus_faults_on_a_string_and_a_number() {
 #[test]
 fn arithmetic_takes_numbers() {
     assert_faults_with(&[
-        ("\"6\" - 1", "`-` takes two i64 or two f64, got string and i64"),
-        ("2 * \"3\"", "`*` takes two i64 or two f64, got i64 and string"),
-        ("true / 1", "`/` takes two i64 or two f64, got boolean and i64"),
+        (
+            "\"6\" - 1",
+            "`-` takes two i64 or two f64, got string and i64",
+        ),
+        (
+            "2 * \"3\"",
+            "`*` takes two i64 or two f64, got i64 and string",
+        ),
+        (
+            "true / 1",
+            "`/` takes two i64 or two f64, got boolean and i64",
+        ),
         ("-\"1\"", "`-` takes a number, got string"),
     ]);
 }
@@ -1046,7 +1055,10 @@ fn object_index_takes_a_string_key() {
         JSValue::Int(2)
     );
     assert_faults_with(&[
-        ("let o = { a: 1 }; o[0]", "object key must be a string, got i64"),
+        (
+            "let o = { a: 1 }; o[0]",
+            "object key must be a string, got i64",
+        ),
         (
             "let o = { a: 1 }; o[true] = 2",
             "object key must be a string, got boolean",

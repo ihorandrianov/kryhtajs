@@ -2454,17 +2454,15 @@ fn arithmetic(
     on_f64: fn(f64, f64) -> f64,
 ) -> Result<JSValue> {
     match (left, right) {
-        (JSValue::Int(l), JSValue::Int(r)) => {
-            on_i64(l, r).map(JSValue::Int).ok_or_else(|| {
-                let divides = matches!(op, BinaryOp::Div | BinaryOp::Mod);
-                let fault = if divides && r == 0 {
-                    "division by zero"
-                } else {
-                    "i64 overflow"
-                };
-                JSError::Message(format!("{fault} in {l} {} {r}", op.symbol()))
-            })
-        }
+        (JSValue::Int(l), JSValue::Int(r)) => on_i64(l, r).map(JSValue::Int).ok_or_else(|| {
+            let divides = matches!(op, BinaryOp::Div | BinaryOp::Mod);
+            let fault = if divides && r == 0 {
+                "division by zero"
+            } else {
+                "i64 overflow"
+            };
+            JSError::Message(format!("{fault} in {l} {} {r}", op.symbol()))
+        }),
         (JSValue::Float(l), JSValue::Float(r)) => Ok(JSValue::Float(on_f64(l, r))),
         _ if op == BinaryOp::Add => Err(JSError::Message(format!(
             "cannot add {} and {}",

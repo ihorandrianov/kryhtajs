@@ -157,8 +157,16 @@ fn printing_shows_the_kind_of_a_number() {
         ] {
             std::fs::write(&script, format!("let x = {number}; {tail}")).unwrap();
             let out = Command::new(bin).arg(&script).output().unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            assert_eq!(String::from_utf8_lossy(&out.stdout), shown, "{number}; {tail}");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                shown,
+                "{number}; {tail}"
+            );
         }
     }
 }

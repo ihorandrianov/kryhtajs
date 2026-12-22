@@ -151,9 +151,7 @@ impl BinaryOp {
 pub enum UnaryOp {
     Neg,
     Not,
-    /// The cast `x as i64`.
     ToI64,
-    /// The cast `x as f64`.
     ToF64,
 }
 

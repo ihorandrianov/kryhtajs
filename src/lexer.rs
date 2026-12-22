@@ -182,7 +182,6 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Byte offset of the current character.
     fn offset(&self) -> usize {
         self.source.len()
             - self.chars.as_str().len()
