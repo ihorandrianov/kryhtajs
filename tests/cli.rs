@@ -188,3 +188,96 @@ fn printing_shows_the_kind_of_a_number() {
         }
     }
 }
+
+fn vuzol(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_vuzol"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// Writes `source` to its own file and gives the path.
+fn script(name: &str, source: &str) -> String {
+    let dir = std::env::temp_dir().join("vuzol_cli_check");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, source).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+#[test]
+fn check_is_silent_for_a_program_without_mistakes() {
+    let path = script("fine.vzl", "perform Print!(\"ran\"); 40 + 2");
+    for args in [["--check", &path], [&path, "--check"]] {
+        let out = vuzol(&args);
+        assert!(out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "the program must not run");
+        assert!(out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn check_prints_every_mistake_and_runs_nothing() {
+    let path = script(
+        "mistakes.vzl",
+        "perform Print!(\"ran\");\nlet x: i64 = \"a\";\n!1\n",
+    );
+    let out = vuzol(&["--check", &path]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let shown = String::from_utf8(out.stderr).unwrap();
+    let first = shown.find(&format!("{path}:2:14")).expect(&shown);
+    let second = shown.find(&format!("{path}:3:2")).expect(&shown);
+    assert!(first < second);
+    assert!(shown.contains("expected `i64`, found `str`"), "{shown}");
+}
+
+#[test]
+fn check_shows_a_warning_and_succeeds() {
+    let path = script("warning.vzl", "match 1 { _ => 1, 2 => 2 }");
+    let out = vuzol(&["--check", &path]);
+    assert!(out.status.success());
+    let shown = String::from_utf8(out.stderr).unwrap();
+    assert!(shown.starts_with("warning[W0001]"), "{shown}");
+}
+
+#[test]
+fn check_reports_a_syntax_error() {
+    let path = script("syntax.vzl", "let = 1;");
+    let out = vuzol(&["--check", &path]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let shown = String::from_utf8(out.stderr).unwrap();
+    assert!(shown.contains("SyntaxError"), "{shown}");
+}
+
+#[test]
+fn check_takes_one_file_and_no_limits() {
+    let path = script("limits.vzl", "1");
+    let usage = "Usage: vuzol --check <file.vzl>";
+    for (args, message) in [
+        (&["--check"][..], usage),
+        (&["--check", &path, &path], usage),
+        (&["--check", "--resume", &path], usage),
+        (&["--check", &path, "--check"], "--check given more than once"),
+        (
+            &["--check", &path, "--fuel", "10"],
+            "--fuel cannot be combined with --check",
+        ),
+        (
+            &["--check", &path, "--memory", "10"],
+            "--memory cannot be combined with --check",
+        ),
+        (
+            &["--check", "/nowhere/missing.vzl"],
+            "cannot read /nowhere/missing.vzl",
+        ),
+    ] {
+        let out = vuzol(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let shown = String::from_utf8(out.stderr).unwrap();
+        assert!(shown.starts_with("Error: "), "{args:?} {shown}");
+        assert!(shown.contains(message), "{args:?} {shown}");
+    }
+}
