@@ -1,10 +1,28 @@
 //! `i64` and `f64` as programs and embedders observe them.
 
-use vuzol::{HostValue, JSValue, PendingCall, RunOutcome, Runtime};
+use vuzol::{HostValue, JSError, JSValue, PendingCall, Result, RunOutcome, Runtime};
 
 /// 2^53 + 1, the first integer an `f64` cannot hold.
 const PAST_F64: i64 = 9_007_199_254_740_993;
 const WIDE: [i64; 3] = [PAST_F64, i64::MAX, i64::MIN];
+
+fn run(source: &str) -> Result<JSValue> {
+    Runtime::new().eval(source)
+}
+
+fn eval(source: &str) -> JSValue {
+    run(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
+fn assert_syntax_errors(sources: &[&str]) {
+    for source in sources {
+        let result = run(source);
+        assert!(
+            matches!(result, Err(JSError::SyntaxError(_))),
+            "{source}: expected a syntax error, got {result:?}"
+        );
+    }
+}
 
 fn granted(effect: &str) -> Runtime {
     let mut runtime = Runtime::new();
@@ -136,4 +154,69 @@ fn fuel_past_u32_is_carved_whole() {
     assert_eq!(done(run(1 << 41).unwrap()), JSValue::Int(7));
     let error = run(1 << 39).unwrap_err().to_string();
     assert!(error.contains("insufficient fuel (requested 1099511627776"), "{error}");
+}
+
+#[test]
+fn integer_literals_are_exact_i64() {
+    assert_eq!(eval("0"), JSValue::Int(0));
+    assert_eq!(eval("9007199254740993"), JSValue::Int(PAST_F64));
+    assert_eq!(eval("9223372036854775807"), JSValue::Int(i64::MAX));
+}
+
+#[test]
+fn i64_min_is_written_with_its_minus_sign() {
+    assert_eq!(eval("-9223372036854775808"), JSValue::Int(i64::MIN));
+    assert_eq!(eval("- 9223372036854775808"), JSValue::Int(i64::MIN));
+    let error = run("-9223372036854775808[0]").unwrap_err().to_string();
+    assert!(error.contains("cannot index"), "{error}");
+}
+
+#[test]
+fn integer_literals_out_of_range_are_syntax_errors() {
+    assert_syntax_errors(&[
+        "9223372036854775808",
+        "1 - 9223372036854775808",
+        "-(9223372036854775808)",
+        "-9223372036854775809",
+        "99999999999999999999999999",
+        "match (1) { 9223372036854775808 => 1, _ => 0 }",
+        "match (1) { 99999999999999999999999999 => 1, _ => 0 }",
+    ]);
+}
+
+#[test]
+fn a_literal_with_a_point_is_an_f64() {
+    assert_eq!(eval("1.0"), JSValue::Float(1.0));
+    assert_eq!(eval("0.0"), JSValue::Float(0.0));
+    assert_eq!(eval("9007199254740993.0"), JSValue::Float(9_007_199_254_740_992.0));
+}
+
+#[test]
+fn float_literals_round_to_the_nearest_f64() {
+    assert_eq!(eval("0.3"), JSValue::Float(0.3));
+    assert_eq!(eval("1.005"), JSValue::Float(1.005));
+    assert_eq!(eval("123456789.987654321"), JSValue::Float(123_456_789.987_654_321));
+}
+
+#[test]
+fn a_float_literal_too_large_for_f64_is_a_syntax_error() {
+    assert_syntax_errors(&[&format!("{}.0", "9".repeat(400))]);
+}
+
+#[test]
+fn a_float_literal_needs_a_digit_on_both_sides_of_the_point() {
+    assert_syntax_errors(&["1.", "1.;", "let x = 1. + 2.0;", ".5", "1..2"]);
+}
+
+#[test]
+fn a_wide_literal_survives_a_snapshot() {
+    let mut runtime = granted("Ask");
+    runtime
+        .eval_hosted("perform Ask!(); 9007199254740993")
+        .unwrap();
+    let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
+    let mut restored = Runtime::from_snapshot(&bytes).unwrap();
+    let call = restored.run_resumed().unwrap();
+    let last = answer(&mut restored, call, HostValue::Unit);
+    assert_eq!(done(last), JSValue::Int(PAST_F64));
 }
