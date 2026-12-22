@@ -3,6 +3,9 @@
 //! Uses Runtime with CEKH machine for direct AST interpretation.
 
 use vuzol::object::ObjectKind;
+use vuzol::parser::Parser;
+use vuzol::string_pool::StringPool;
+use vuzol::typecheck::Session;
 use vuzol::{JSError, JSValue, Result, RunOutcome, Runtime};
 
 use std::io::{self, BufRead, Write};
@@ -64,6 +67,27 @@ fn main() -> Result<()> {
             eprintln!("Error: --memory given more than once");
             std::process::exit(1);
         }
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--check") {
+        args.remove(pos);
+        if args.iter().any(|a| a == "--check") {
+            eprintln!("Error: --check given more than once");
+            std::process::exit(1);
+        }
+        for (flag, given) in [("--fuel", fuel.is_some()), ("--memory", memory.is_some())] {
+            if given {
+                eprintln!("Error: {flag} cannot be combined with --check; nothing runs");
+                std::process::exit(1);
+            }
+        }
+        return match args.as_slice() {
+            [path] => check(path),
+            _ => {
+                eprintln!("Error: Usage: vuzol --check <file.vzl>");
+                std::process::exit(1);
+            }
+        };
     }
 
     match args.first().map(String::as_str) {
@@ -133,6 +157,36 @@ fn main() -> Result<()> {
             repl()
         }
     }
+}
+
+fn check(path: &str) -> Result<()> {
+    let mut strings = StringPool::new();
+    let session = Session::new(&mut strings);
+    let parsed = std::fs::read_to_string(path)
+        .map_err(|e| JSError::Message(format!("cannot read {path}: {e}")))
+        .and_then(|source| {
+            let program = Parser::with_strings(&source, strings)?.parse_program()?;
+            Ok((source, program))
+        });
+    let (source, program) = match parsed {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let (diagnostics, accepted) = match session.check(&program) {
+        Ok(checked) => (checked.warnings, true),
+        Err(diagnostics) => (diagnostics, false),
+    };
+    for diagnostic in diagnostics {
+        eprintln!("{}", diagnostic.render(path, &source));
+    }
+    if !accepted {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn resume(path: &str) -> Result<()> {
