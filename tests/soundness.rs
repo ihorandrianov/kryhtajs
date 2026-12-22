@@ -7,9 +7,10 @@
 //! The generator aims at a type for each expression, so that most programs
 //! make sense. In some programs it now and then writes an expression of
 //! another type. It takes few names, so that blocks and closures shadow and
-//! capture each other all the time.
+//! capture each other all the time. Every session declares structs and enums
+//! of its own.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::slice;
 
@@ -18,8 +19,8 @@ use vuzol::parser::Parser;
 use vuzol::string_pool::StringPool;
 use vuzol::typecheck::diagnostics::Severity;
 use vuzol::typecheck::{Checked, Session};
-use vuzol::types::{EffectRow, Type};
-use vuzol::{JSValue, RunOutcome, Runtime};
+use vuzol::types::{Declarations, EffectRow, Type, TypeBody, TypeDefId, VariantIndex};
+use vuzol::{JSValue, ObjId, RunOutcome, Runtime};
 
 const SEED: u64 = 0x05ee_d0fa_5afe;
 const PROGRAMS: usize = 6_000;
@@ -70,7 +71,55 @@ enum Ty {
     Str,
     Tuple(Vec<Ty>),
     Vec(Box<Ty>),
+    Map(Box<Ty>, Box<Ty>),
+    Named(TypeNumber, Vec<Ty>),
+    /// A type parameter inside the declaration of a type.
+    Param(usize),
     Fn(Vec<Ty>, Box<Ty>, Row),
+}
+
+/// Place of a struct or enum in `Generator::types`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TypeNumber(usize);
+
+const OPTION: TypeNumber = TypeNumber(0);
+const RESULT: TypeNumber = TypeNumber(1);
+/// `struct Cell<P0> { mut v: Option<P0> }`, which every session declares.
+const CELL: TypeNumber = TypeNumber(2);
+/// `struct Kept<P0> { v: Vec<P0> }`, which every session declares.
+const KEPT: TypeNumber = TypeNumber(3);
+
+#[derive(Debug, Clone)]
+struct TypeDecl {
+    params: usize,
+    body: Body,
+}
+
+#[derive(Debug, Clone)]
+enum Body {
+    Struct(Vec<Field>),
+    /// The first variant does not contain the type itself.
+    Enum(Vec<Variant>),
+}
+
+#[derive(Debug, Clone)]
+struct Field {
+    name: &'static str,
+    ty: Ty,
+    mutable: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Variant {
+    name: &'static str,
+    payload: Payload,
+}
+
+#[derive(Debug, Clone)]
+enum Payload {
+    Unit,
+    Tuple(Vec<Ty>),
+    Named(Vec<Field>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -98,7 +147,15 @@ enum Entry {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Loose {
     /// `let xs = [];`
+    List,
+    /// `let c = Cell { v: Option::None };`
     Cell,
+    /// `let m = Map::new();`, used with one key
+    Table,
+    /// `let o = Option::Some([]);`
+    Held,
+    /// `let k = Kept { v: [] };`
+    Kept,
     /// A closure from any type to that type that is not generic, because it can
     /// be assigned or because it uses a variable around it.
     Function { mutable: bool },
@@ -115,6 +172,15 @@ enum Shape {
     Swap,
     /// `(fn(T) -> U / E, T) -> U / E`
     Apply,
+    /// `T -> Option<T>`
+    Hold,
+    /// `(Option<T>, T) -> T`
+    Open,
+    /// `T -> Cell<T>`
+    Fill,
+    /// `Option<T>`, the value `Option::None`. No function, so it is always
+    /// declared with `let`.
+    Nothing,
     /// `(Vec<T>, fn(T) -> U / E) -> Vec<U> / E`. Never a closure, because a
     /// closure cannot say that its parameter is a `Vec` of any type.
     Map,
@@ -145,6 +211,10 @@ impl Ty {
             Ty::Str => "str".into(),
             Ty::Tuple(items) => format!("({},)", list(items)),
             Ty::Vec(item) => format!("Vec<{}>", item.text()),
+            Ty::Map(key, value) => format!("Map<{}, {}>", key.text(), value.text()),
+            Ty::Named(number, args) if args.is_empty() => number.name(),
+            Ty::Named(number, args) => format!("{}<{}>", number.name(), list(args)),
+            Ty::Param(index) => format!("P{index}"),
             Ty::Fn(params, ret, row) => {
                 let ret = match **ret {
                     Ty::Fn(..) => format!("({})", ret.text()),
@@ -156,12 +226,132 @@ impl Ty {
     }
 }
 
+impl Ty {
+    /// Whether every value shows the whole type.
+    fn is_plain(&self) -> bool {
+        match self {
+            Ty::Unit | Ty::Bool | Ty::I64 | Ty::F64 | Ty::Str => true,
+            Ty::Tuple(items) => items.iter().all(Ty::is_plain),
+            Ty::Named(_, args) => args.is_empty(),
+            Ty::Vec(_) | Ty::Map(..) | Ty::Param(_) | Ty::Fn(..) => false,
+        }
+    }
+
+    fn option(self) -> Ty {
+        Ty::Named(OPTION, vec![self])
+    }
+
+    /// A part of a declared type, where the type has the arguments `args`.
+    fn at(&self, args: &[Ty]) -> Ty {
+        let all = |items: &[Ty]| items.iter().map(|item| item.at(args)).collect();
+        match self {
+            Ty::Param(index) => args[*index].clone(),
+            Ty::Tuple(items) => Ty::Tuple(all(items)),
+            Ty::Vec(item) => Ty::Vec(Box::new(item.at(args))),
+            Ty::Map(key, value) => Ty::Map(Box::new(key.at(args)), Box::new(value.at(args))),
+            Ty::Named(number, items) => Ty::Named(*number, all(items)),
+            Ty::Fn(params, ret, row) => Ty::Fn(all(params), Box::new(ret.at(args)), *row),
+            Ty::Unit | Ty::Bool | Ty::I64 | Ty::F64 | Ty::Str => self.clone(),
+        }
+    }
+}
+
+impl TypeNumber {
+    fn name(self) -> String {
+        match self {
+            OPTION => "Option".into(),
+            RESULT => "Result".into(),
+            CELL => "Cell".into(),
+            KEPT => "Kept".into(),
+            TypeNumber(number) => format!("N{number}"),
+        }
+    }
+}
+
+impl Field {
+    fn text(&self) -> String {
+        let keyword = if self.mutable { "mut " } else { "" };
+        format!("{keyword}{}: {}", self.name, self.ty.text())
+    }
+}
+
+impl TypeDecl {
+    fn text(&self, number: TypeNumber) -> String {
+        let fields = |fields: &[Field]| -> String {
+            let fields: Vec<_> = fields.iter().map(Field::text).collect();
+            fields.join(", ")
+        };
+        let params: Vec<_> = (0..self.params).map(|index| format!("P{index}")).collect();
+        let head = match params.as_slice() {
+            [] => number.name(),
+            params => format!("{}<{}>", number.name(), params.join(", ")),
+        };
+        match &self.body {
+            Body::Struct(parts) => format!("struct {head} {{ {} }}\n", fields(parts)),
+            Body::Enum(variants) => {
+                let variants: Vec<_> = variants
+                    .iter()
+                    .map(|Variant { name, payload }| match payload {
+                        Payload::Unit => name.to_string(),
+                        Payload::Tuple(types) => {
+                            let types: Vec<_> = types.iter().map(Ty::text).collect();
+                            format!("{name}({})", types.join(", "))
+                        }
+                        Payload::Named(parts) => format!("{name} {{ {} }}", fields(parts)),
+                    })
+                    .collect();
+                format!("enum {head} {{ {} }}\n", variants.join(", "))
+            }
+        }
+    }
+}
+
 impl Loose {
+    const CONTAINERS: [Loose; 5] = [
+        Loose::List,
+        Loose::Cell,
+        Loose::Table,
+        Loose::Held,
+        Loose::Kept,
+    ];
+
+    fn is_container(self) -> bool {
+        Self::CONTAINERS.contains(&self)
+    }
+
+    /// How a container starts. Nothing in it tells what it will hold.
+    fn empty(self) -> &'static str {
+        match self {
+            Loose::List => "[]",
+            Loose::Cell => "Cell { v: Option::None }",
+            Loose::Table => "Map::new()",
+            Loose::Held => "Option::Some([])",
+            Loose::Kept => "Kept { v: [] }",
+            Loose::Function { .. } => unreachable!("a function holds nothing"),
+        }
+    }
+
     /// An expression that gives `value` to the name and gets a value of the same
-    /// type back.
+    /// type back. A container gives back the oldest value that it has, because
+    /// that one shows whether two uses agree.
     fn apply(self, name: &str, value: &str) -> String {
         match self {
-            Loose::Cell => format!("({{ {name}.push({value}); {name}[0] }})"),
+            Loose::List => format!("({{ {name}.push({value}); {name}[0] }})"),
+            Loose::Kept => format!("({{ {name}.v.push({value}); {name}.v[0] }})"),
+            Loose::Cell => format!(
+                "({{ let y = {value};
+                    let z = match {name}.v {{ Option::Some(z) => z, Option::None => y }};
+                    {name}.v = Option::Some(z); z }})"
+            ),
+            Loose::Table => format!(
+                "({{ let y = {value};
+                    let z = match {name}.get(0) {{ Option::Some(z) => z, Option::None => y }};
+                    {name}.insert(0, z); z }})"
+            ),
+            Loose::Held => format!(
+                "({{ let y = {value};
+                    match {name} {{ Option::Some(z) => {{ z.push(y); z[0] }} Option::None => y }} }})"
+            ),
             Loose::Function { .. } => format!("{name}({value})"),
         }
     }
@@ -176,8 +366,9 @@ impl Row {
     }
 }
 
-/// Names that programs give to variables, functions, and parameters.
+/// Names that programs give to variables, functions, parameters, and fields.
 const NAMES: [&str; 7] = ["a", "b", "c", "d", "e", "f", "g"];
+const VARIANTS: [&str; 3] = ["A", "B", "C"];
 
 struct Scope {
     names: Vec<(String, Entry)>,
@@ -190,8 +381,61 @@ struct Function {
     in_loop: bool,
 }
 
+/// How a `match` makes sure that some arm takes the value.
+#[derive(Clone, Copy, PartialEq)]
+enum Ending {
+    /// An arm for each case.
+    Cover,
+    /// A last arm `_`.
+    Default,
+    /// Not at all, unless the arms before happen to do it.
+    Nothing,
+}
+
+/// A pattern and the names that it declares.
+#[derive(Default)]
+struct Pattern {
+    text: String,
+    names: Vec<(String, Ty)>,
+}
+
+/// One program of a session.
+struct Source {
+    types: String,
+    body: String,
+}
+
+impl Source {
+    fn text(&self) -> String {
+        format!("{}{}", self.types, self.body)
+    }
+}
+
+/// A type with its own parameters as arguments.
+fn own_type(number: usize, params: usize) -> Ty {
+    Ty::Named(TypeNumber(number), (0..params).map(Ty::Param).collect())
+}
+
+fn field_types(fields: &[Field]) -> Vec<Ty> {
+    fields.iter().map(|field| field.ty.clone()).collect()
+}
+
+impl Payload {
+    fn types(&self) -> Vec<Ty> {
+        match self {
+            Payload::Unit => vec![],
+            Payload::Tuple(types) => types.clone(),
+            Payload::Named(fields) => field_types(fields),
+        }
+    }
+}
+
 struct Generator {
     random: Random,
+    /// The types of the session so far, and the ones that every program has.
+    types: Vec<TypeDecl>,
+    /// How many of them are declared in the text.
+    declared_types: usize,
     scopes: Vec<Scope>,
     functions: Vec<Function>,
     /// Chance in 1000 for an expression of a wrong type.
@@ -209,8 +453,41 @@ impl Generator {
         } else {
             1 + random.below(20)
         };
+        let variant = |name, payload| Variant { name, payload };
+        let holds = |index| Payload::Tuple(vec![Ty::Param(index)]);
+        let types = vec![
+            TypeDecl {
+                params: 1,
+                body: Body::Enum(vec![
+                    variant("None", Payload::Unit),
+                    variant("Some", holds(0)),
+                ]),
+            },
+            TypeDecl {
+                params: 2,
+                body: Body::Enum(vec![variant("Ok", holds(0)), variant("Err", holds(1))]),
+            },
+            TypeDecl {
+                params: 1,
+                body: Body::Struct(vec![Field {
+                    name: "v",
+                    ty: Ty::Param(0).option(),
+                    mutable: true,
+                }]),
+            },
+            TypeDecl {
+                params: 1,
+                body: Body::Struct(vec![Field {
+                    name: "v",
+                    ty: Ty::Vec(Box::new(Ty::Param(0))),
+                    mutable: false,
+                }]),
+            },
+        ];
         Self {
             random,
+            types,
+            declared_types: CELL.0,
             scopes: vec![Scope { names: vec![] }],
             functions: vec![Function {
                 ret: None,
@@ -231,10 +508,11 @@ impl Generator {
 
     /// A name that the innermost scope does not have yet, nearly always.
     fn new_name(&mut self) -> String {
+        let twice = self.random.percent(2);
         for _ in 0..20 {
             let name = *self.random.pick(&NAMES);
             let scope = self.scopes.last().expect("the global scope");
-            if self.random.percent(4) || scope.names.iter().all(|(taken, _)| taken != name) {
+            if twice || scope.names.iter().all(|(taken, _)| taken != name) {
                 return name.to_string();
             }
         }
@@ -310,16 +588,21 @@ impl Generator {
         } else {
             Row::Pure
         };
-        match self.random.below(if depth == 0 { 9 } else { 14 }) {
+        match self.random.below(if depth == 0 { 10 } else { 20 }) {
             0..=3 => Ty::I64,
             4 => Ty::F64,
             5 | 6 => Ty::Str,
             7 => Ty::Bool,
             8 => Ty::Unit,
-            9 | 10 => Ty::Vec(Box::new(self.ty(depth - 1))),
-            11 => {
+            9 | 14..=16 => self.named_ty(depth.saturating_sub(1)),
+            10 | 11 => Ty::Vec(Box::new(self.ty(depth - 1))),
+            12 => {
                 let count = 1 + self.random.below(3);
                 Ty::Tuple((0..count).map(|_| self.ty(depth - 1)).collect())
+            }
+            13 => {
+                let key = self.key_ty();
+                Ty::Map(Box::new(key), Box::new(self.ty(depth - 1)))
             }
             _ => {
                 let count = self.random.below(3);
@@ -329,10 +612,299 @@ impl Generator {
         }
     }
 
+    fn named_ty(&mut self, depth: usize) -> Ty {
+        let number = self.random.below(self.types.len());
+        let args = (0..self.types[number].params)
+            .map(|_| self.ty(depth))
+            .collect();
+        Ty::Named(TypeNumber(number), args)
+    }
+
+    /// `ty` with another type somewhere inside.
+    fn near_ty(&mut self, ty: &Ty) -> Ty {
+        let mut near = ty.clone();
+        let parts: Vec<&mut Ty> = match &mut near {
+            Ty::Tuple(items) | Ty::Named(_, items) => items.iter_mut().collect(),
+            Ty::Vec(item) => vec![item],
+            Ty::Map(key, value) if self.random.percent(50) => vec![key, value],
+            Ty::Map(_, value) => vec![value],
+            _ => vec![],
+        };
+        let count = parts.len();
+        if count == 0 {
+            return self.ty(1);
+        }
+        let other = self.key_ty();
+        *parts
+            .into_iter()
+            .nth(self.random.below(count))
+            .expect("one of them") = other;
+        near
+    }
+
+    fn key_ty(&mut self) -> Ty {
+        if self.mistakes > 0 && self.random.percent(3) {
+            return Ty::F64;
+        }
+        self.random.pick(&[Ty::I64, Ty::Str, Ty::Bool]).clone()
+    }
+
+    /// Declares one or two types, which can contain themselves and each other.
+    fn declare_types(&mut self) {
+        let first = self.types.len();
+        let count = 1 + self.random.below(2);
+        let params = *self.random.pick(&[0, 0, 1, 1, 2]);
+        let mut declared = vec![];
+        for number in first..first + count {
+            let group = (first, count);
+            let body = if self.random.percent(50) {
+                Body::Struct(self.fields(params, group, 40))
+            } else {
+                let count = 1 + self.random.below(3);
+                let variants = VARIANTS[..count].iter().enumerate();
+                let variants = variants.map(|(index, name)| {
+                    let payload = match self.random.below(3) {
+                        0 => Payload::Unit,
+                        1 => {
+                            let mistake = usize::from(self.mistakes > 0);
+                            Payload::Named(self.fields(params, group, mistake))
+                        }
+                        _ => {
+                            let count = 1 + self.random.below(2);
+                            let types = (0..count).map(|_| {
+                                if index > 0 && self.random.percent(15) {
+                                    own_type(number, params)
+                                } else {
+                                    self.part_ty(params, group)
+                                }
+                            });
+                            Payload::Tuple(types.collect())
+                        }
+                    };
+                    Variant { name, payload }
+                });
+                Body::Enum(variants.collect())
+            };
+            declared.push(TypeDecl { params, body });
+        }
+        self.types.extend(declared);
+    }
+
+    /// Fields of which about `mutable` in 100 are `mut`.
+    fn fields(&mut self, params: usize, group: (usize, usize), mutable: usize) -> Vec<Field> {
+        let mut names = NAMES.to_vec();
+        (0..1 + self.random.below(3))
+            .map(|_| Field {
+                name: names.remove(self.random.below(names.len())),
+                ty: self.part_ty(params, group),
+                mutable: self.random.percent(mutable),
+            })
+            .collect()
+    }
+
+    /// The type of a field or a part of a payload. `group` is the number of the
+    /// first type that is declared with this one, and how many there are. Only an
+    /// `Option` of them can stand here, so that small values exist.
+    fn part_ty(&mut self, params: usize, (first, count): (usize, usize)) -> Ty {
+        if params > 0 && self.mistakes > 0 && self.random.percent(1) {
+            // Irregular: the arguments grow with every level.
+            let args = (0..params).map(|index| Ty::Param(index).option()).collect();
+            return Ty::Named(TypeNumber(first), args).option();
+        }
+        match self.random.below(10) {
+            0..=3 if params > 0 => Ty::Param(self.random.below(params)),
+            4 | 5 => own_type(first + self.random.below(count), params).option(),
+            6 if params > 0 => Ty::Vec(Box::new(Ty::Param(self.random.below(params)))),
+            _ => self.ty(1),
+        }
+    }
+
+    /// The text of the types that no program has declared yet.
+    fn type_text(&mut self) -> String {
+        let new = self.declared_types..self.types.len();
+        self.declared_types = self.types.len();
+        let mut text: String = new
+            .map(|number| self.types[number].text(TypeNumber(number)))
+            .collect();
+        if self.mistakes > 0 && self.random.percent(3) {
+            let number = self.random.below(self.types.len());
+            text += &self.types[number].text(TypeNumber(number));
+        }
+        text
+    }
+
+    /// Whether `==` takes values of type `ty`.
+    fn comparable(&self, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
+        match ty {
+            Ty::Unit | Ty::Bool | Ty::I64 | Ty::F64 | Ty::Str => true,
+            Ty::Vec(_) | Ty::Map(..) | Ty::Fn(..) | Ty::Param(_) => false,
+            Ty::Tuple(items) => items.iter().all(|item| self.comparable(item, seen)),
+            Ty::Named(number, args) => {
+                if seen.contains(ty) {
+                    return true;
+                }
+                // Only a type that the checker refuses has so many parts.
+                if seen.len() > 100 {
+                    return false;
+                }
+                seen.push(ty.clone());
+                let parts = match &self.types[number.0].body {
+                    Body::Struct(fields) => field_types(fields),
+                    Body::Enum(variants) => {
+                        let payloads = variants.iter().map(|variant| variant.payload.types());
+                        payloads.flatten().collect()
+                    }
+                };
+                parts
+                    .iter()
+                    .all(|part| self.comparable(&part.at(args), seen))
+            }
+        }
+    }
+
+    // Structs, enums, and maps
+
+    /// A value of a declared type. Without a `depth` it is a small one.
+    fn construct(&mut self, number: TypeNumber, args: &[Ty], depth: Option<usize>) -> String {
+        let name = number.name();
+        match self.types[number.0].body.clone() {
+            Body::Struct(fields) => {
+                self.written.insert("struct literal");
+                format!("{name} {}", self.given_fields(&fields, args, depth))
+            }
+            Body::Enum(variants) => {
+                self.written.insert("enum value");
+                let count = match depth {
+                    None if number != OPTION => 1,
+                    // Small values of a type that contains itself must end.
+                    None if matches!(args, [Ty::Named(..)]) && self.random.percent(80) => 1,
+                    _ => variants.len(),
+                };
+                let Variant {
+                    name: variant,
+                    payload,
+                } = &variants[self.random.below(count)];
+                if self.mistakes > 0 && self.random.percent(1) {
+                    return format!("{name}::{variant}");
+                }
+                let mut types = match payload {
+                    Payload::Unit => return format!("{name}::{variant}"),
+                    Payload::Named(fields) => {
+                        let fields = self.given_fields(fields, args, depth);
+                        return format!("{name}::{variant} {fields}");
+                    }
+                    Payload::Tuple(types) => types.clone(),
+                };
+                if self.mistakes > 0 && self.random.percent(1) {
+                    types.push(Ty::I64);
+                }
+                let parts = types.iter().map(|ty| self.part(&ty.at(args), depth));
+                let parts: Vec<_> = parts.collect();
+                format!("{name}::{variant}({})", parts.join(", "))
+            }
+        }
+    }
+
+    fn part(&mut self, ty: &Ty, depth: Option<usize>) -> String {
+        match depth {
+            Some(depth) => self.expr(ty, depth),
+            None => self.small_expr(ty),
+        }
+    }
+
+    /// The fields of a literal in any order.
+    fn given_fields(&mut self, fields: &[Field], args: &[Ty], depth: Option<usize>) -> String {
+        let mut left = fields.to_vec();
+        let mut given = vec![];
+        if self.mistakes > 0 && self.random.percent(2) {
+            if self.random.percent(50) {
+                left.pop();
+            } else {
+                // Unknown, or given twice.
+                given.push(format!("{}: 1", self.random.pick(&NAMES)));
+            }
+        }
+        while !left.is_empty() {
+            let field = left.remove(self.random.below(left.len()));
+            let ty = field.ty.at(args);
+            let short = self.variables(|found, _| *found == ty);
+            given.push(if short.iter().any(|(name, _)| name == field.name) {
+                field.name.to_string()
+            } else {
+                format!("{}: {}", field.name, self.part(&ty, depth))
+            });
+        }
+        format!("{{ {} }}", given.join(", "))
+    }
+
+    /// The variables and the fields of the ones that are structs, with whether
+    /// they can be assigned.
+    fn places(&self, fits: impl Fn(&Ty, bool) -> bool) -> Vec<(String, Ty)> {
+        let mut places = self.variables(&fits);
+        for (path, ty) in self.variables(|ty, _| matches!(ty, Ty::Named(..))) {
+            for (field, ty, mutable) in self.fields_of(&ty) {
+                if fits(&ty, mutable) {
+                    places.push((format!("{path}.{field}"), ty));
+                }
+            }
+        }
+        places
+    }
+
+    fn fields_of(&self, ty: &Ty) -> Vec<(&'static str, Ty, bool)> {
+        let Ty::Named(number, args) = ty else {
+            return vec![];
+        };
+        let Body::Struct(fields) = &self.types[number.0].body else {
+            return vec![];
+        };
+        let fields = fields.iter();
+        fields
+            .map(|field| (field.name, field.ty.at(args), field.mutable))
+            .collect()
+    }
+
+    /// A call of a method of a map that gives a `ty`.
+    fn map_call(&mut self, ty: &Ty, depth: usize) -> Option<String> {
+        let fits = |key: &Ty, value: &Ty| match ty {
+            Ty::Bool | Ty::I64 => true,
+            Ty::Vec(item) => **item == *key,
+            Ty::Named(OPTION, args) => args[0] == *value,
+            _ => false,
+        };
+        let maps = self.variables(|found, _| match found {
+            Ty::Map(key, value) => fits(key, value),
+            _ => false,
+        });
+        if maps.is_empty() {
+            return None;
+        }
+        self.written.insert("map");
+        let (name, Ty::Map(key, value)) = self.random.pick(&maps).clone() else {
+            unreachable!("picked maps");
+        };
+        Some(match ty {
+            Ty::Bool => format!("{name}.contains_key({})", self.expr(&key, depth)),
+            Ty::I64 => format!("{name}.len()"),
+            Ty::Vec(_) => format!("{name}.keys()"),
+            _ => match self.random.below(4) {
+                0 => {
+                    let key = self.expr(&key, depth);
+                    format!("{name}.insert({key}, {})", self.expr(&value, depth))
+                }
+                1 => format!("{name}.remove({})", self.expr(&key, depth)),
+                _ => format!("{name}.get({})", self.small_expr(&key)),
+            },
+        })
+    }
+
     // Expressions
 
     fn expr(&mut self, ty: &Ty, depth: usize) -> String {
         if self.mistakes > 0 && self.random.below(1000) < self.mistakes {
+            if self.random.percent(40) {
+                return self.near_expr(ty, depth);
+            }
             let other = self.ty(1);
             // An operator after a closure would belong to the body of the closure.
             return format!("({})", self.right_expr(&other, depth));
@@ -340,12 +912,45 @@ impl Generator {
         self.right_expr(ty, depth)
     }
 
+    /// An expression of a type that is nearly `ty`.
+    fn near_expr(&mut self, ty: &Ty, depth: usize) -> String {
+        let near = self.near_ty(ty);
+        let value = self.right_expr(&near, depth);
+        format!("({{ let z: {} = {value}; z }})", near.text())
+    }
+
+    /// An expression in a place that does not tell its type. `Result::Ok(1)`
+    /// alone leaves open what an error is.
+    fn free_expr(&mut self, ty: &Ty, depth: usize) -> String {
+        let value = self.expr(ty, depth);
+        if ty.is_plain() || self.random.percent(8) {
+            return value;
+        }
+        format!("({{ let z: {} = {value}; z }})", ty.text())
+    }
+
     fn right_expr(&mut self, ty: &Ty, depth: usize) -> String {
         if depth == 0 || self.random.percent(35) {
             return self.small_expr(ty);
         }
-        match self.random.below(17) {
+        match self.random.below(21) {
             16 => self.loose_use(ty, depth - 1),
+            17..=19 => {
+                let fields = self.places(|found, _| found == ty);
+                let fields: Vec<_> = fields
+                    .iter()
+                    .filter(|(path, _)| path.contains('.'))
+                    .collect();
+                if fields.is_empty() {
+                    return self.own_expr(ty, depth - 1);
+                }
+                self.written.insert("field read");
+                self.random.pick(&fields).0.clone()
+            }
+            20 => match self.map_call(ty, depth - 1) {
+                Some(call) => call,
+                None => self.own_expr(ty, depth - 1),
+            },
             0 => self.if_else(ty, depth - 1),
             1 | 2 => self.match_on(ty, depth - 1),
             3 => self.block(ty, depth - 1),
@@ -373,6 +978,13 @@ impl Generator {
         if !variables.is_empty() && self.random.percent(75) {
             return self.random.pick(&variables).0.clone();
         }
+        if matches!(ty, Ty::Named(OPTION, _)) && self.random.percent(50) {
+            let generics = self.generics();
+            if let Some(nothing) = generics.iter().find(|it| it.shape == Shape::Nothing) {
+                self.written.insert("use of a generic value");
+                return nothing.name.clone();
+            }
+        }
         match ty {
             Ty::Unit => "()".into(),
             Ty::Bool => self.random.pick(&["true", "false"]).to_string(),
@@ -391,6 +1003,9 @@ impl Generator {
                 let items: Vec<_> = (0..count).map(|_| self.small_expr(item)).collect();
                 format!("[{}]", items.join(", "))
             }
+            Ty::Map(..) => "Map::new()".into(),
+            Ty::Named(number, args) => self.construct(*number, args, None),
+            Ty::Param(_) => unreachable!("only declarations have parameters"),
             Ty::Fn(params, ret, row) => self.closure(params, ret, *row, 0),
         }
     }
@@ -415,7 +1030,16 @@ impl Generator {
                     _ => {
                         let pair = Ty::Tuple(vec![Ty::I64, Ty::Str]);
                         let kinds = [Ty::I64, Ty::Str, Ty::Bool, Ty::Unit, pair];
-                        let operand = self.random.pick(&kinds).clone();
+                        let mut operand = self.random.pick(&kinds).clone();
+                        let any = self.mistakes > 0 && self.random.percent(30);
+                        for _ in 0..3 {
+                            let named = self.named_ty(0);
+                            if any || self.comparable(&named, &mut vec![]) {
+                                self.written.insert("equality of declared types");
+                                operand = named;
+                                break;
+                            }
+                        }
                         let op = *self.random.pick(&["==", "!="]);
                         self.binary(&operand, op, depth)
                     }
@@ -457,6 +1081,18 @@ impl Generator {
                 let items: Vec<_> = (0..count).map(|_| self.expr(item, depth)).collect();
                 format!("[{}]", items.join(", "))
             }
+            Ty::Map(key, value) => {
+                self.written.insert("map");
+                let mut text = format!("({{ let z: {} = Map::new(); ", ty.text());
+                for _ in 0..1 + self.random.below(2) {
+                    let key = self.expr(key, 0);
+                    let value = self.expr(value, depth);
+                    write!(text, "z.insert({key}, {value}); ").unwrap();
+                }
+                text + "z })"
+            }
+            Ty::Named(number, args) => self.construct(*number, args, Some(depth)),
+            Ty::Param(_) => unreachable!("only declarations have parameters"),
             Ty::Fn(params, ret, row) => self.closure(params, ret, *row, depth),
         }
     }
@@ -464,7 +1100,7 @@ impl Generator {
     fn binary(&mut self, operand: &Ty, op: &str, depth: usize) -> String {
         format!(
             "({} {op} {})",
-            self.expr(operand, depth),
+            self.free_expr(operand, depth),
             self.expr(operand, depth)
         )
     }
@@ -478,7 +1114,7 @@ impl Generator {
             _ => false,
         });
         if variables.is_empty() {
-            return format!("({})", self.expr(ty, depth));
+            return format!("({})", self.free_expr(ty, depth));
         }
         self.random.pick(&variables).0.clone()
     }
@@ -493,35 +1129,163 @@ impl Generator {
     }
 
     fn match_on(&mut self, ty: &Ty, depth: usize) -> String {
-        let subject = match self.random.below(4) {
+        let subject = match self.random.below(8) {
             0 => Ty::Bool,
             1 => Ty::Tuple(vec![self.ty(1), self.ty(0)]),
             2 => Ty::Vec(Box::new(self.ty(1))),
+            3..=5 => self.named_ty(1),
             _ => self.ty(1),
         };
-        let mut text = format!("(match {} {{ ", self.expr(&subject, depth));
+        // In parentheses, because a struct literal cannot stand before a `{`.
+        let mut text = format!("(match ({}) {{ ", self.free_expr(&subject, depth));
+        let ending = match subject {
+            Ty::Bool if self.random.percent(70) => Ending::Cover,
+            Ty::Named(..) | Ty::Tuple(_) if self.random.percent(70) => Ending::Cover,
+            _ if self.random.percent(98) => Ending::Default,
+            _ => Ending::Nothing,
+        };
+        let mut cover = match ending {
+            Ending::Cover if self.mistakes > 0 && self.random.percent(4) => {
+                let other = self.named_ty(0);
+                self.cover(&other, 2)
+            }
+            Ending::Cover => self.cover(&subject, 2),
+            Ending::Default | Ending::Nothing => vec![],
+        };
+        let leaves_out = cover.len() > 1 && self.mistakes > 0 && self.random.percent(20);
+        if leaves_out {
+            cover.remove(self.random.below(cover.len()));
+        }
+        // A guard can change what the match looks at, so that no arm takes it
+        // although one arm would take each value. The checker allows that.
+        let guards = ending != Ending::Nothing && !leaves_out;
         let arms = self.random.below(3);
         for _ in 0..arms {
-            self.arm(&subject, ty, depth, &mut text);
+            self.arm(&subject, ty, guards, depth, &mut text);
         }
-        match subject {
-            Ty::Bool if self.random.percent(70) => {
-                let (yes, no) = (self.expr(ty, depth), self.expr(ty, depth));
-                write!(text, "true => {yes}, false => {no}").unwrap();
+        if cover.len() > 1 {
+            self.written.insert("arm for each variant");
+        }
+        for pattern in cover {
+            self.scopes.push(Scope { names: vec![] });
+            for (name, ty) in &pattern.names {
+                self.declare_value(name, ty, false);
             }
-            _ if self.random.percent(98) => {
-                write!(text, "_ => {}", self.expr(ty, depth)).unwrap();
-            }
-            _ => {}
+            write!(text, "{} => {}, ", pattern.text, self.expr(ty, depth)).unwrap();
+            self.scopes.pop();
+        }
+        if ending == Ending::Default {
+            write!(text, "_ => {}", self.expr(ty, depth)).unwrap();
         }
         text + " })"
     }
 
-    fn arm(&mut self, subject: &Ty, ty: &Ty, depth: usize, text: &mut String) {
+    /// Patterns that take every value of `subject` together. Up to `depth`
+    /// patterns inside each other can fail.
+    fn cover(&mut self, subject: &Ty, depth: usize) -> Vec<Pattern> {
+        let any = vec![(String::new(), vec![])];
+        let shapes: Vec<(String, Vec<(Option<&'static str>, Ty)>)> = match subject {
+            _ if depth == 0 => any,
+            Ty::Bool => vec![("true".into(), vec![]), ("false".into(), vec![])],
+            Ty::Tuple(items) => {
+                let items = items.iter().map(|item| (None, item.clone()));
+                vec![(String::new(), items.collect())]
+            }
+            Ty::Named(number, args) => {
+                let named = |fields: &[Field]| -> Vec<_> {
+                    let fields = fields.iter();
+                    fields
+                        .map(|field| (Some(field.name), field.ty.at(args)))
+                        .collect()
+                };
+                let name = number.name();
+                match &self.types[number.0].body {
+                    Body::Struct(fields) => vec![(name, named(fields))],
+                    Body::Enum(variants) => {
+                        let variants = variants.iter().map(|variant| {
+                            let parts = match &variant.payload {
+                                Payload::Unit => vec![],
+                                Payload::Tuple(types) => {
+                                    types.iter().map(|ty| (None, ty.at(args))).collect()
+                                }
+                                Payload::Named(fields) => named(fields),
+                            };
+                            (format!("{name}::{}", variant.name), parts)
+                        });
+                        variants.collect()
+                    }
+                }
+            }
+            _ => any,
+        };
+        let mut cover = vec![];
+        for (head, parts) in shapes {
+            if parts.is_empty() {
+                let mut pattern = Pattern::default();
+                pattern.text = if head.is_empty() {
+                    self.binding(subject, &mut pattern.names)
+                } else {
+                    head
+                };
+                cover.push(pattern);
+                continue;
+            }
+            // One part is split further, and the others take anything.
+            let split = self.random.below(parts.len());
+            if depth > 1 && matches!(parts[split].1, Ty::Named(..)) {
+                self.written.insert("nested pattern");
+            }
+            for inner in self.cover(&parts[split].1, depth - 1) {
+                let mut names = inner.names;
+                let mut texts = vec![];
+                for (index, (field, ty)) in parts.iter().enumerate() {
+                    let text = if index == split {
+                        inner.text.clone()
+                    } else {
+                        self.binding(ty, &mut names)
+                    };
+                    texts.push(match field {
+                        Some(field) => format!("{field}: {text}"),
+                        None => text,
+                    });
+                }
+                let named = parts[0].0.is_some();
+                let text = match (texts.join(", "), named) {
+                    (texts, true) => format!("{head} {{ {texts} }}"),
+                    (texts, false) if head.is_empty() => format!("({texts},)"),
+                    (texts, false) => format!("{head}({texts})"),
+                };
+                cover.push(Pattern { text, names });
+            }
+        }
+        cover
+    }
+
+    /// A name or a `_`.
+    fn binding(&mut self, ty: &Ty, names: &mut Vec<(String, Ty)>) -> String {
+        let name = *self.random.pick(&NAMES);
+        if self.random.percent(30) || names.iter().any(|(taken, _)| taken == name) {
+            return "_".into();
+        }
+        let believed = if self.mistakes > 0 && self.random.percent(4) {
+            self.ty(0)
+        } else {
+            ty.clone()
+        };
+        names.push((name.to_string(), believed));
+        name.to_string()
+    }
+
+    fn arm(&mut self, subject: &Ty, ty: &Ty, guards: bool, depth: usize, text: &mut String) {
         self.scopes.push(Scope { names: vec![] });
-        let pattern = self.pattern(subject);
+        let pattern = if self.mistakes > 0 && self.random.percent(2) {
+            let other = self.ty(1);
+            self.pattern(&other)
+        } else {
+            self.pattern(subject)
+        };
         write!(text, "{pattern} ").unwrap();
-        if self.random.percent(25) {
+        if guards && self.random.percent(25) {
             write!(text, "if {} ", self.expr(&Ty::Bool, depth)).unwrap();
         }
         write!(text, "=> {}, ", self.expr(ty, depth)).unwrap();
@@ -532,7 +1296,12 @@ impl Generator {
         match (subject, self.random.below(10)) {
             (_, 0..=2) => {
                 let name = self.new_name();
-                self.declare_value(&name, subject, false);
+                if self.mistakes > 0 && self.random.percent(4) {
+                    let believed = self.ty(0);
+                    self.declare_value(&name, &believed, false);
+                } else {
+                    self.declare_value(&name, subject, false);
+                }
                 name
             }
             (_, 3) => "_".into(),
@@ -550,8 +1319,58 @@ impl Generator {
             (Ty::I64, _) => self.random.pick(&["0", "1", "-1", "2"]).to_string(),
             (Ty::F64, _) => self.random.pick(&["0.0", "1.5"]).to_string(),
             (Ty::Str, _) => self.random.pick(&["\"\"", "\"a\""]).to_string(),
-            (Ty::Fn(..), _) => "_".into(),
+            (Ty::Named(number, args), _) => self.record_pattern(*number, args),
+            (Ty::Map(..) | Ty::Fn(..) | Ty::Param(_), _) => "_".into(),
         }
+    }
+
+    /// A pattern for one variant, or for a struct.
+    fn record_pattern(&mut self, number: TypeNumber, args: &[Ty]) -> String {
+        let name = number.name();
+        let (head, fields) = match self.types[number.0].body.clone() {
+            Body::Struct(fields) => (name, fields),
+            Body::Enum(variants) => {
+                let variant = self.random.pick(&variants);
+                let head = format!("{name}::{}", variant.name);
+                if self.mistakes > 0 && self.random.percent(5) {
+                    return head;
+                }
+                match &variant.payload {
+                    Payload::Unit => return head,
+                    Payload::Tuple(types) => {
+                        let parts = types.iter().map(|ty| self.pattern(&ty.at(args)));
+                        let mut parts: Vec<_> = parts.collect();
+                        if self.mistakes > 0 && self.random.percent(5) {
+                            parts.push("_".into());
+                        }
+                        return format!("{head}({})", parts.join(", "));
+                    }
+                    Payload::Named(fields) => (head, fields.clone()),
+                }
+            }
+        };
+        let mut parts = vec![];
+        let mut open = false;
+        for field in fields {
+            let ty = field.ty.at(args);
+            let scope = self.scopes.last().expect("the scope of the arm");
+            let free = scope.names.iter().all(|(taken, _)| taken != field.name);
+            match self.random.below(10) {
+                0..=2 => open = true,
+                3..=5 if free => {
+                    self.declare_value(field.name, &ty, false);
+                    parts.push(field.name.to_string());
+                }
+                _ => parts.push(format!("{}: {}", field.name, self.pattern(&ty))),
+            }
+        }
+        if self.mistakes > 0 && self.random.percent(8) {
+            open = !open;
+        }
+        if open {
+            parts.push("..".into());
+        }
+        format!("{head} {{ {} }}", parts.join(", "))
     }
 
     fn call(&mut self, ty: &Ty, depth: usize) -> String {
@@ -573,7 +1392,7 @@ impl Generator {
     fn immediate_call(&mut self, ty: &Ty, depth: usize) -> String {
         let param = self.ty(1);
         let row = self.function().row;
-        let arg = self.expr(&param, depth);
+        let arg = self.free_expr(&param, depth);
         format!("({})({arg})", self.closure(&[param], ty, row, depth))
     }
 
@@ -594,20 +1413,34 @@ impl Generator {
         let row = self.function().row;
         let name = &generic.name;
         let args = match (generic.shape, ty) {
-            (Shape::Same, _) => self.expr(ty, depth),
-            (Shape::Wrap, Ty::Vec(item)) => self.expr(item, depth),
+            (Shape::Same, _) => self.free_expr(ty, depth),
+            (Shape::Wrap, Ty::Vec(item)) => self.free_expr(item, depth),
             (Shape::Swap, Ty::Tuple(items)) if items.len() == 2 => {
-                let (first, second) = (self.expr(&items[1], depth), self.expr(&items[0], depth));
+                let (first, second) = (
+                    self.free_expr(&items[1], depth),
+                    self.free_expr(&items[0], depth),
+                );
                 format!("{first}, {second}")
             }
             (Shape::Apply, _) => {
                 let param = self.ty(0);
-                let arg = self.expr(&param, depth);
+                let arg = self.free_expr(&param, depth);
                 format!("{}, {arg}", self.closure(&[param], ty, row, depth))
+            }
+            (Shape::Hold, Ty::Named(OPTION, items)) | (Shape::Fill, Ty::Named(CELL, items)) => {
+                self.free_expr(&items[0], depth)
+            }
+            (Shape::Open, _) => {
+                let option = self.free_expr(&ty.clone().option(), depth);
+                format!("{option}, {}", self.expr(ty, depth))
+            }
+            (Shape::Nothing, Ty::Named(OPTION, _)) => {
+                self.written.insert("use of a generic value");
+                return Some(name.clone());
             }
             (Shape::Map, Ty::Vec(item)) => {
                 let param = self.ty(0);
-                let xs = self.expr(&Ty::Vec(Box::new(param.clone())), depth);
+                let xs = self.free_expr(&Ty::Vec(Box::new(param.clone())), depth);
                 format!("{xs}, {}", self.closure(&[param], item, row, depth))
             }
             _ => return None,
@@ -744,23 +1577,110 @@ impl Generator {
             match ty {
                 Ty::Fn(params, ret, Row::Pure) => {
                     let args: Vec<_> = params.iter().map(|ty| self.small_expr(ty)).collect();
-                    probe(&format!("{name}({})", args.join(", ")), &ret, text);
+                    self.probe(&format!("{name}({})", args.join(", ")), &ret, text);
                 }
-                ty => probe(&name, &ty, text),
+                ty => self.probe(&name, &ty, text),
             }
         }
     }
 
+    /// A statement that faults if `value` is not a `ty`.
+    fn probe(&self, value: &str, ty: &Ty, text: &mut String) {
+        self.probe_parts(value, ty, 2, text);
+    }
+
+    /// Looks at the parts of declared types too, up to `depth` levels down.
+    fn probe_parts(&self, value: &str, ty: &Ty, depth: usize, text: &mut String) {
+        let inner = |ty: Option<&Ty>| {
+            let mut text = String::new();
+            if let Some(ty) = ty
+                && depth > 0
+            {
+                self.probe_parts("z", ty, depth - 1, &mut text);
+            }
+            text
+        };
+        let probe = match ty {
+            Ty::Unit => format!("{value} == ()"),
+            Ty::Bool => format!("!{value}"),
+            Ty::I64 => format!("{value} % 7"),
+            Ty::F64 => format!("{value} + 0.5"),
+            Ty::Str => format!("{value} + \"\""),
+            Ty::Vec(_) | Ty::Map(..) => format!("{value}.len()"),
+            Ty::Tuple(items) => {
+                format!("match {value} {{ ({}) => 0 }}", "_, ".repeat(items.len()))
+            }
+            Ty::Named(number, args) => {
+                let name = number.name();
+                let arms: Vec<_> = match &self.types[number.0].body {
+                    Body::Struct(fields) => {
+                        let probes = fields.iter().map(|field| {
+                            let probe = inner(Some(&field.ty.at(args)));
+                            format!("{{ let z = y.{}; {probe} }}", field.name)
+                        });
+                        let probes: Vec<_> = probes.collect();
+                        vec![format!("{name} {{ .. }} => {{ {} }}", probes.join(" "))]
+                    }
+                    Body::Enum(variants) => {
+                        let arms = variants.iter().map(|variant| {
+                            let types = variant.payload.types();
+                            let probe = inner(types.first().map(|ty| ty.at(args)).as_ref());
+                            let parts = match &variant.payload {
+                                Payload::Unit => String::new(),
+                                Payload::Tuple(types) => {
+                                    format!("(z, {})", "_, ".repeat(types.len() - 1))
+                                }
+                                Payload::Named(fields) => {
+                                    format!(" {{ {}: z, .. }}", fields[0].name)
+                                }
+                            };
+                            format!("{name}::{}{parts} => {{ {probe} }}", variant.name)
+                        });
+                        arms.collect()
+                    }
+                };
+                format!(
+                    "{{ let y: {} = {value}; match y {{ {} }}; }}",
+                    ty.text(),
+                    arms.join(", ")
+                )
+            }
+            Ty::Param(_) => unreachable!("only declarations have parameters"),
+            // It still says what the type of a loose name is.
+            Ty::Fn(..) => value.to_string(),
+        };
+        write!(text, "{probe}; ").unwrap();
+    }
+
     /// An expression of type `()` that changes something.
     fn action(&mut self, depth: usize) -> String {
-        match self.random.below(8) {
+        match self.random.below(10) {
             0..=2 => {
-                let targets = self.variables(|_, mutable| mutable);
+                let any = self.mistakes > 0 && self.random.percent(3);
+                let mut targets = self.variables(|_, mutable| mutable || any);
+                if targets.is_empty() || self.random.percent(40) {
+                    targets = self.places(|_, mutable| mutable || any);
+                }
                 if targets.is_empty() {
                     return "()".into();
                 }
                 let (name, ty) = self.random.pick(&targets).clone();
+                if name.contains('.') {
+                    self.written.insert("field assignment");
+                }
                 format!("({name} = {})", self.expr(&ty, depth))
+            }
+            8 | 9 => {
+                let targets = self.variables(|ty, _| matches!(ty, Ty::Map(..)));
+                if targets.is_empty() {
+                    return "()".into();
+                }
+                self.written.insert("map");
+                let (name, Ty::Map(key, value)) = self.random.pick(&targets).clone() else {
+                    unreachable!("picked maps");
+                };
+                let (key, value) = (self.expr(&key, depth), self.expr(&value, depth));
+                format!("({{ {name}.insert({key}, {value}); }})")
             }
             3 | 4 => {
                 let targets = self.variables(|ty, _| matches!(ty, Ty::Vec(_)));
@@ -788,8 +1708,9 @@ impl Generator {
     }
 
     fn statement(&mut self, depth: usize, text: &mut String) {
-        match self.random.below(22) {
+        match self.random.below(26) {
             20 | 21 => self.loose_statement(depth, text),
+            22..=25 => self.data_statement(depth, text),
             0..=6 => self.let_statement(depth, text),
             7..=9 => {
                 let action = self.action(depth);
@@ -805,12 +1726,12 @@ impl Generator {
                     let (name, ty) = self.random.pick(&variables).clone();
                     let other = self.ty(0);
                     write!(text, "{name} = {}; ", self.expr(&other, depth)).unwrap();
-                    probe(&name, &ty, text);
+                    self.probe(&name, &ty, text);
                 }
             }
             18 => {
                 let ty = self.ty(1);
-                write!(text, "{}; ", self.expr(&ty, depth)).unwrap();
+                write!(text, "{}; ", self.free_expr(&ty, depth)).unwrap();
             }
             _ => {
                 let test = self.expr(&Ty::Bool, depth);
@@ -826,13 +1747,65 @@ impl Generator {
         let mutable = self.random.percent(40);
         let keyword = if mutable { "let mut" } else { "let" };
         // Nothing else may tell the element type of a `[]`.
-        let hard_to_infer = matches!(ty, Ty::Vec(_) | Ty::Fn(..) | Ty::Tuple(_));
-        if self.random.percent(if hard_to_infer { 80 } else { 40 }) {
+        if self.random.percent(if ty.is_plain() { 40 } else { 92 }) {
             write!(text, "{keyword} {name}: {} = {init}; ", ty.text()).unwrap();
         } else {
             write!(text, "{keyword} {name} = {init}; ").unwrap();
         }
         self.declare_value(&name, &ty, mutable);
+    }
+
+    /// Declares a struct or a map, and changes it.
+    fn data_statement(&mut self, depth: usize, text: &mut String) {
+        let structs: Vec<_> = (0..self.types.len())
+            .filter(|number| matches!(self.types[*number].body, Body::Struct(_)))
+            .collect();
+        let ty = if self.random.percent(75) {
+            let number = *self.random.pick(&structs);
+            let args = (0..self.types[number].params).map(|_| self.ty(1)).collect();
+            Ty::Named(TypeNumber(number), args)
+        } else {
+            Ty::Map(Box::new(self.key_ty()), Box::new(self.ty(1)))
+        };
+        let init = if self.mistakes > 0 && self.random.percent(5) {
+            self.near_expr(&ty, depth.min(1))
+        } else {
+            self.own_expr(&ty, depth.min(1))
+        };
+        let name = self.new_name();
+        write!(text, "let {name}: {} = {init}; ", ty.text()).unwrap();
+        self.declare_value(&name, &ty, false);
+        for (field, ty, mutable) in self.fields_of(&ty) {
+            let path = format!("{name}.{field}");
+            let wrong = self.mistakes > 0 && self.random.percent(4);
+            if wrong || mutable && self.random.percent(60) {
+                self.written.insert("field assignment");
+                write!(text, "{path} = {}; ", self.expr(&ty, depth.min(1))).unwrap();
+            }
+            if self.random.percent(40) {
+                self.written.insert("field read");
+                let believed = if self.mistakes > 0 && self.random.percent(4) {
+                    self.ty(0)
+                } else {
+                    ty
+                };
+                self.probe(&path, &believed, text);
+            }
+        }
+        if let Ty::Map(key, value) = &ty
+            && self.random.percent(50)
+        {
+            let methods = [
+                ("get", value.as_ref().clone().option()),
+                ("remove", value.as_ref().clone().option()),
+                ("contains_key", Ty::Bool),
+            ];
+            let (method, answer) = self.random.pick(&methods).clone();
+            let init = format!("{name}.{method}({})", self.small_expr(key));
+            let name = self.new_name();
+            write!(text, "let {name} = {init}; ").unwrap();
+            self.declare_value(&name, &answer, false);
+        }
     }
 
     /// Declares a name that is not generic and has no written type.
@@ -841,20 +1814,28 @@ impl Generator {
         let cells: Vec<_> = self
             .loose_names(&ty)
             .into_iter()
-            .filter(|(_, kind)| *kind == Loose::Cell)
+            .filter(|(_, kind)| kind.is_container())
             .collect();
         let variables = self.variables(|found, mutable| mutable && *found == ty);
         let mut name = self.new_name();
-        let (mut kind, init) = match self.random.below(4) {
-            0 => (Loose::Cell, "[]".to_string()),
+        let is_key = matches!(ty, Ty::Bool | Ty::I64 | Ty::Str);
+        let (mut kind, init) = match self.random.below(8) {
+            0 | 4..=6 => {
+                let kind = *self.random.pick(&Loose::CONTAINERS);
+                (kind, kind.empty().to_string())
+            }
+            7 if is_key || self.mistakes > 0 => {
+                let init = "|x| { let z = Map::new(); z.insert(x, 0); x }".to_string();
+                (Loose::Function { mutable: false }, init)
+            }
             1 if !variables.is_empty() => {
                 let variable = &self.random.pick(&variables).0;
                 let init = format!("|x| {{ {variable} = x; {variable} }}");
                 (Loose::Function { mutable: false }, init)
             }
             2 if !cells.is_empty() => {
-                let cell = &self.random.pick(&cells).0;
-                let init = format!("|x| {{ {cell}.push(x); {cell}[0] }}");
+                let (cell, kind) = self.random.pick(&cells);
+                let init = format!("|x| {}", kind.apply(cell, "x"));
                 (Loose::Function { mutable: false }, init)
             }
             _ => (Loose::Function { mutable: true }, "|x| x".to_string()),
@@ -872,9 +1853,9 @@ impl Generator {
             },
         );
         // Its type is still open when the second name captures it.
-        if kind == Loose::Cell && self.random.percent(50) {
+        if kind.is_container() && self.random.percent(50) {
             let function = self.new_name();
-            let init = format!("|x| {{ {name}.push(x); {name}[0] }}");
+            let init = format!("|x| {}", kind.apply(&name, "x"));
             write!(text, "let {function} = {init}; ").unwrap();
             name = function;
             kind = Loose::Function { mutable: false };
@@ -892,16 +1873,16 @@ impl Generator {
             uses.push(self.ty(0));
         }
         for ty in uses {
-            let value = self.expr(&ty, depth);
-            probe(&kind.apply(&name, &value), &ty, text);
+            let value = self.free_expr(&ty, depth);
+            self.probe(&kind.apply(&name, &value), &ty, text);
         }
         if kind == (Loose::Function { mutable: true }) && self.random.percent(50) {
             let closure = self.closure(slice::from_ref(&ty), &ty, Row::Pure, depth);
             write!(text, "{name} = {closure}; ").unwrap();
             if self.mistakes > 0 && self.random.percent(30) {
                 let other = self.ty(0);
-                let value = self.expr(&other, depth);
-                probe(&kind.apply(&name, &value), &other, text);
+                let value = self.free_expr(&other, depth);
+                self.probe(&kind.apply(&name, &value), &other, text);
             }
         }
     }
@@ -927,7 +1908,10 @@ impl Generator {
             (format!("0..{end}"), Ty::I64)
         } else {
             let item = self.ty(1);
-            (self.expr(&Ty::Vec(Box::new(item.clone())), depth), item)
+            (
+                self.free_expr(&Ty::Vec(Box::new(item.clone())), depth),
+                item,
+            )
         };
         self.scopes.push(Scope { names: vec![] });
         let name = self.new_name();
@@ -1000,10 +1984,19 @@ impl Generator {
             Shape::Wrap,
             Shape::Swap,
             Shape::Apply,
+            Shape::Hold,
+            Shape::Open,
+            Shape::Fill,
+            Shape::Nothing,
+            Shape::Nothing,
             Shape::Map,
         ];
         let shape = *self.random.pick(&shapes);
-        let as_closure = shape != Shape::Map && self.random.percent(50);
+        let as_closure = match shape {
+            Shape::Map => false,
+            Shape::Nothing => true,
+            _ => self.random.percent(50),
+        };
         // The code before the value sees everything around the function.
         self.scopes.push(Scope { names: vec![] });
         self.functions.push(Function {
@@ -1031,6 +2024,21 @@ impl Generator {
                 "|x, y| { @ x(y) }",
                 "<T, U, effect E>(x: fn(T) -> U / E, y: T) -> U / E { @ x(y) }",
             ),
+            Shape::Hold => (
+                "|x| { @ Option::Some(x) }",
+                "<T>(x: T) -> Option<T> { @ Option::Some(x) }",
+            ),
+            Shape::Open => (
+                "|x, y| { @ match x { Option::Some(z) => z, Option::None => y } }",
+                "<T>(x: Option<T>, y: T) -> T {
+                    @ match x { Option::Some(z) => z, Option::None => y }
+                }",
+            ),
+            Shape::Fill => (
+                "|x| { @ Cell { v: Option::Some(x) } }",
+                "<T>(x: T) -> Cell<T> { @ Cell { v: Option::Some(x) } }",
+            ),
+            Shape::Nothing => ("Option::None", ""),
             Shape::Map => (
                 "",
                 "<T, U, effect E>(x: Vec<T>, y: fn(T) -> U / E) -> Vec<U> / E {
@@ -1060,21 +2068,27 @@ impl Generator {
         for _ in 0..2 {
             let (one, other) = (self.ty(0), self.ty(0));
             let ty = match shape {
-                Shape::Same | Shape::Apply => one,
+                Shape::Same | Shape::Apply | Shape::Open => one,
+                Shape::Hold | Shape::Nothing => one.option(),
+                Shape::Fill => Ty::Named(CELL, vec![one]),
                 Shape::Wrap | Shape::Map => Ty::Vec(Box::new(one)),
                 Shape::Swap => Ty::Tuple(vec![one, other]),
             };
             let call = self.call_of(&generic, &ty, depth.min(1));
-            probe(&call.expect("the type fits the shape"), &ty, text);
+            self.probe(&call.expect("the type fits the shape"), &ty, text);
         }
     }
 
     /// A program for the same session as the ones before it. It ends in a tuple
     /// of variables, so that their values can be compared with their types.
-    fn program(&mut self) -> String {
+    fn program(&mut self) -> Source {
         self.written.clear();
+        if self.declared_types < self.types.len() || self.random.percent(40) {
+            self.declare_types();
+        }
+        let types = self.type_text();
         let mut text = String::new();
-        for _ in 0..2 + self.random.below(5) {
+        for _ in 0..3 + self.random.below(5) {
             self.statement(3, &mut text);
             text.push('\n');
         }
@@ -1086,44 +2100,97 @@ impl Generator {
                 _ => name,
             })
             .collect();
-        if names.is_empty() {
-            return text;
+        if !names.is_empty() {
+            write!(text, "({},)", names.join(", ")).unwrap();
         }
-        text + &format!("({},)", names.join(", "))
+        Source { types, body: text }
     }
 }
 
-/// Compares a value with its type down to the last element.
-fn conforms(runtime: &Runtime, value: JSValue, ty: &Type) -> bool {
-    let object = |id: vuzol::ObjId| {
-        let object = runtime.interpreter.objects.get(id.into_arena_id());
-        &object.expect("a live value").kind
-    };
-    match (value, ty) {
-        (JSValue::Unit, Type::Unit)
-        | (JSValue::Bool(_), Type::Bool)
-        | (JSValue::Int(_), Type::I64)
-        | (JSValue::Float(_), Type::F64)
-        | (JSValue::String(_), Type::Str)
-        | (JSValue::Function(_) | JSValue::Native(_), Type::Fn(_)) => true,
-        (JSValue::Array(id), Type::Vec(item)) => match object(id) {
-            ObjectKind::Array(data) => data
+/// Compares a value with its type down to the last part.
+struct Conformance<'a> {
+    runtime: &'a Runtime,
+    declarations: &'a Declarations,
+    /// Objects that are compared already. A field that can be assigned can make
+    /// a value contain itself.
+    seen: HashSet<(ObjId, Type)>,
+}
+
+impl<'a> Conformance<'a> {
+    fn new(runtime: &'a Runtime, declarations: &'a Declarations) -> Self {
+        Self {
+            runtime,
+            declarations,
+            seen: HashSet::new(),
+        }
+    }
+
+    fn holds(&mut self, value: JSValue, ty: &Type) -> bool {
+        let id = match (value, ty) {
+            (JSValue::Unit, Type::Unit)
+            | (JSValue::Bool(_), Type::Bool)
+            | (JSValue::Int(_), Type::I64)
+            | (JSValue::Float(_), Type::F64)
+            | (JSValue::String(_), Type::Str)
+            | (JSValue::Function(_) | JSValue::Native(_), Type::Fn(_)) => return true,
+            (JSValue::Array(id), Type::Vec(_))
+            | (JSValue::Tuple(id), Type::Tuple(_))
+            | (JSValue::Map(id), Type::Map(..))
+            | (JSValue::Struct(id) | JSValue::Enum(id), Type::Nominal(..)) => id,
+            _ => return false,
+        };
+        if !self.seen.insert((id, ty.clone())) {
+            return true;
+        }
+        let object = self.runtime.interpreter.objects.get(id.into_arena_id());
+        match (&object.expect("a live value").kind, ty) {
+            (ObjectKind::Array(data), Type::Vec(item)) => data
                 .elements
                 .iter()
-                .all(|element| conforms(runtime, *element, item)),
-            _ => false,
-        },
-        (JSValue::Tuple(id), Type::Tuple(items)) => match object(id) {
-            ObjectKind::Tuple(elements) => {
-                elements.len() == items.len()
-                    && elements
-                        .iter()
-                        .zip(items)
-                        .all(|(element, item)| conforms(runtime, *element, item))
+                .all(|element| self.holds(*element, item)),
+            (ObjectKind::Tuple(elements), Type::Tuple(items)) => {
+                self.all_hold(elements, &items.iter().collect::<Vec<_>>())
+            }
+            (ObjectKind::Map(data), Type::Map(key, value)) => data
+                .iter()
+                .all(|(k, v)| self.holds(k.value(), key) && self.holds(v, value)),
+            (ObjectKind::Struct(data), Type::Nominal(def, args)) => {
+                *def == data.def && self.parts_hold(&data.fields, *def, args, None)
+            }
+            (ObjectKind::Enum(data), Type::Nominal(def, args)) => {
+                *def == data.variant.def
+                    && self.parts_hold(&data.payload, *def, args, Some(data.variant.index))
             }
             _ => false,
-        },
-        _ => false,
+        }
+    }
+
+    fn parts_hold(
+        &mut self,
+        parts: &[JSValue],
+        def: TypeDefId,
+        args: &[Type],
+        variant: Option<VariantIndex>,
+    ) -> bool {
+        let def = self.declarations.type_def(def);
+        let types = match (def.body(), variant) {
+            (TypeBody::Struct(fields), None) => fields.iter().map(|field| &field.ty).collect(),
+            (TypeBody::Enum(variants), Some(VariantIndex(index))) => {
+                variants[index as usize].payload.types()
+            }
+            _ => return false,
+        };
+        let at = def.substitution(args);
+        let types: Vec<Type> = types.into_iter().map(|ty| ty.substitute(&at)).collect();
+        self.all_hold(parts, &types.iter().collect::<Vec<_>>())
+    }
+
+    fn all_hold(&mut self, values: &[JSValue], types: &[&Type]) -> bool {
+        values.len() == types.len()
+            && values
+                .iter()
+                .zip(types)
+                .all(|(value, ty)| self.holds(*value, ty))
     }
 }
 
@@ -1157,21 +2224,6 @@ const FEATURES: [(&str, &str); 7] = [
     ("effect", "perform "),
 ];
 
-/// A statement that faults if `value` is not a `ty`.
-fn probe(value: &str, ty: &Ty, text: &mut String) {
-    let probe = match ty {
-        Ty::Unit => format!("{value} == ()"),
-        Ty::Bool => format!("!{value}"),
-        Ty::I64 => format!("{value} % 7"),
-        Ty::F64 => format!("{value} + 0.5"),
-        Ty::Str => format!("{value} + \"\""),
-        Ty::Vec(_) => format!("{value}.len()"),
-        Ty::Tuple(items) => format!("match {value} {{ ({}) => 0 }}", "_, ".repeat(items.len())),
-        Ty::Fn(..) => return,
-    };
-    write!(text, "{probe}; ").unwrap();
-}
-
 fn note_features(source: &str, written: &BTreeSet<&'static str>, tally: &mut Tally) {
     for feature in written {
         *tally.features.entry(feature).or_default() += 1;
@@ -1195,11 +2247,11 @@ fn note_features(source: &str, written: &BTreeSet<&'static str>, tally: &mut Tal
 
 /// Whether a run of `source` performs `Gc`. The value of a program here is a
 /// tuple or `()`, so a string can only come from the handler.
-fn performs_gc(source: &str) -> bool {
+fn performs_gc(Source { types, body }: &Source) -> bool {
     let mut runtime = Runtime::new();
     runtime.set_fuel(Some(FUEL)).unwrap();
     runtime.set_memory_limit(Some(MEMORY)).unwrap();
-    let handled = format!("handle {{ {source} }} with {{ Gc!(resume) -> \"performed\" }}");
+    let handled = format!("{types} handle {{ {body} }} with {{ Gc!(resume) -> \"performed\" }}");
     let outcome = runtime.eval_hosted(&handled);
     matches!(outcome, Ok(RunOutcome::Done(JSValue::String(_))))
 }
@@ -1215,12 +2267,13 @@ fn run_session(seed: u64, tally: &mut Tally) {
     let mut history = String::new();
 
     for _ in 0..1 + generator.random.below(3) {
-        let source = generator.program();
+        let program = generator.program();
+        let source = program.text();
         let parser = Parser::with_strings(&source, strings.clone());
-        let program = parser
+        let parsed = parser
             .and_then(Parser::parse_program)
             .unwrap_or_else(|error| panic!("seed {seed}: {error}\n{source}"));
-        strings = program.strings.clone();
+        strings = parsed.strings.clone();
 
         tally.programs += 1;
         let clean = generator.mistakes == 0;
@@ -1230,7 +2283,7 @@ fn run_session(seed: u64, tally: &mut Tally) {
             value,
             effects,
             ..
-        } = match session.check(&program) {
+        } = match session.check(&parsed) {
             Ok(checked) => checked,
             Err(diagnostics) => {
                 let errors = diagnostics
@@ -1249,7 +2302,7 @@ fn run_session(seed: u64, tally: &mut Tally) {
         session = next;
         if history.is_empty() && effects == EffectRow::pure() && source.contains("perform Gc!") {
             tally.pure_with_effects += 1;
-            assert!(!performs_gc(&source), "seed {seed}: is not pure\n{source}");
+            assert!(!performs_gc(&program), "seed {seed}: is not pure\n{source}");
         }
         write!(history, "{source}\n\n").unwrap();
 
@@ -1257,7 +2310,7 @@ fn run_session(seed: u64, tally: &mut Tally) {
             Ok(RunOutcome::Done(result)) => {
                 tally.finished += 1;
                 assert!(
-                    conforms(&runtime, result, &value.ty),
+                    Conformance::new(&runtime, session.declarations()).holds(result, &value.ty),
                     "seed {seed}: {result:?} is no {:?}\n{history}",
                     value.ty
                 );
