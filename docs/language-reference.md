@@ -17,10 +17,9 @@ A source file ends in `.vzl` by convention. The CLI runs a file with any
 name.
 
 `vuzol --check file.vzl` checks types, `mut`, and effects without running the
-program. It prints each mistake to stderr and exits with 1, or prints nothing
-and exits with 0. A match arm that can never match is only a warning. A normal
-run does not check a program first. It finds a mistake when it gets there. See
-[Types](#types).
+program. It prints each mistake to stderr and exits with 1, or exits with 0 if
+there is none. A normal run does not check first and finds a mistake only when
+it gets there. See [Types](#types).
 
 ## First program
 
@@ -730,10 +729,8 @@ deterministic and auditable.
 ## Types
 
 A program can state its types. `vuzol --check` holds the program to them, and
-a run ignores them, so a wrong annotation changes nothing there. The check
-infers the types of variables and closures, and a `fn` has to state its own. It
-reports object literals, field access, `handle`, `handler`, `Fork`, `Join`,
-`struct`, `enum`, and `effect` as not supported yet.
+a run ignores them. The check reports objects, `handle`, `handler`, `Fork`,
+`Join`, `struct`, `enum`, and `effect` as not supported yet.
 
 ```vuzol
 fn twice<T, effect E>(value: T, f: fn(T) -> T / E) -> T / E {

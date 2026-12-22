@@ -9,10 +9,10 @@ later. Blocks, functions, closures, and `match` are written as in Rust. The
 [language reference](docs/language-reference.md) describes the syntax and the
 semantics.
 
-Types and effects can be checked before a program runs. `vuzol --check file.vzl`
-prints every mistake with its source line and exits with 1, or prints nothing
-and exits with 0. The check does not cover objects, handlers, `Fork`, `Join`,
-and declared types yet, and a normal run does not use it.
+`vuzol --check file.vzl` checks types and effects without running the program.
+It prints each mistake with its source line and exits with 1, or exits with 0
+if there is none. It does not cover objects, handlers, fibers, and declared
+types yet, and a normal run does not use it.
 
 ## CEKH machine
 
