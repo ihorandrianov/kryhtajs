@@ -350,7 +350,6 @@ fn an_expression_span_covers_the_whole_expression() {
         "(a, b)",
         "(a + b)",
         "((a) + (b)) * c",
-        "{ a: 1 }",
         "P { a: 1 }",
         "|a, b| a",
         "|| { a }",
@@ -414,7 +413,7 @@ fn a_statement_span_includes_its_semicolon() {
 
 #[test]
 fn a_pattern_has_a_span() {
-    let source = "match v { -1 => 0, (a, [_, b]) => 0, { key: c, short } => 0, ((d)) => 0, () => 0 }";
+    let source = "match v { -1 => 0, (a, [_, b]) => 0, P { key: c, short } => 0, ((d)) => 0, () => 0 }";
     let program = parse(source);
     let texts: Vec<&str> = (0..program.arena.patterns.len() as u32)
         .map(|id| program.surface.pattern(vuzol::ast::PatternId(id)).text(source))
@@ -430,7 +429,7 @@ fn a_pattern_has_a_span() {
             "(a, [_, b])",
             "c",
             "short",
-            "{ key: c, short }",
+            "P { key: c, short }",
             "((d))",
             "()"
         ]
@@ -459,7 +458,7 @@ fn a_name_inside_an_expression_has_a_span() {
             ref other => panic!("{source}: {other:?}"),
         }
     }
-    let source = "handle { { size: 1 } } with { Ask!(question, resume) -> 1 }";
+    let source = "handle { P { size: 1 } } with { Ask!(question, resume) -> 1 }";
     let program = parse(source);
     assert_eq!(program.surface.prop_key(0).text(source), "size");
     assert_eq!(program.surface.clause_effect(0).text(source), "Ask");
@@ -474,7 +473,7 @@ fn a_name_inside_an_expression_has_a_span() {
 
 #[test]
 fn the_tables_of_a_later_parse_start_where_its_nodes_do() {
-    let first = parse("fn f(a: i64) -> i64 { match a { 1 => { x: 1 }, {y} => y, _ => a } }");
+    let first = parse("fn f(a: i64) -> i64 { match a { 1 => P { x: 1 }, P { y } => y, _ => a } }");
     let nodes = first.arena.exprs.len() as u32;
     let source = "let later = |b| b + 1;";
     let second = Parser::with_state(source, first.strings, first.arena)

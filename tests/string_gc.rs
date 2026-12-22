@@ -39,21 +39,24 @@ fn string_gc_is_deterministic_across_runs() {
 }
 
 #[test]
-fn dynamic_object_keys_survive_gc() {
+fn a_key_that_only_a_map_holds_survives_gc() {
     let mut rt = Runtime::new();
-    // The key "k123" is runtime-created (concat) and reachable ONLY as a
-    // property key. Alloc churn forces GCs; the key must not be swept.
+    // The key "k123" is runtime-created (concat) and reachable ONLY as the
+    // key of a map. Alloc churn forces GCs; the key must not be swept.
     let v = rt
         .eval(
-            "let o = { a: 1 };\n\
-             let key = \"k\" + \"123\";\n\
-             o[key] = 42;\n\
+            "struct Junk { value: i64 }\n\
+             let m = Map::new();\n\
+             m.insert(\"k\" + \"123\", 42);\n\
              let mut i = 0;\n\
-             while i < 5000 { let t = { a: 1 }; i = i + 1; }\n\
-             o[\"k\" + \"123\"]",
+             while i < 5000 { let t = Junk { value: 1 }; i = i + 1; }\n\
+             (m.get(\"k\" + \"123\"), m)",
         )
         .unwrap();
-    assert_eq!(v, vuzol::value::JSValue::Int(42));
+    assert_eq!(
+        rt.interpreter.to_string(v),
+        "(Option::Some(42), Map { \"k123\": 42 })"
+    );
 }
 
 #[test]
@@ -61,9 +64,10 @@ fn runtime_string_values_survive_gc() {
     let mut rt = Runtime::new();
     let v = rt
         .eval(
-            "let s = \"a\" + \"b\" + \"c\";\n\
+            "struct Junk { value: i64 }\n\
+             let s = \"a\" + \"b\" + \"c\";\n\
              let mut i = 0;\n\
-             while i < 5000 { let t = { a: 1 }; i = i + 1; }\n\
+             while i < 5000 { let t = Junk { value: 1 }; i = i + 1; }\n\
              s",
         )
         .unwrap();
@@ -77,9 +81,10 @@ fn runtime_string_values_survive_gc() {
 fn gc_rebaselines_the_heap_estimate_to_the_exact_live_total() {
     let mut rt = Runtime::new();
     rt.eval(
-        "let keep = [1, 2, 3];\n\
+        "struct Junk { value: i64 }\n\
+         let keep = [1, 2, 3];\n\
          let mut i = 0;\n\
-         while i < 5000 { let t = { a: 1 }; i = i + 1; }",
+         while i < 5000 { let t = Junk { value: 1 }; i = i + 1; }",
     )
     .unwrap();
     assert!(rt.gc_stats().collections > 0);

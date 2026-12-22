@@ -470,27 +470,19 @@ mod tests {
     fn nested_structures_round_trip() {
         let mut rt = Runtime::new();
         let interp = &mut rt.interpreter;
-        let hv = HostValue::Object(vec![
-            (
-                "items".to_string(),
-                HostValue::Array(vec![HostValue::Int(1), HostValue::Str("two".to_string())]),
-            ),
-            ("ok".to_string(), HostValue::Bool(false)),
-        ]);
+        let hv = HostValue::Enum {
+            name: "Option".to_string(),
+            variant: "Some".to_string(),
+            payload: HostPayload::Tuple(vec![HostValue::Map(vec![
+                (
+                    HostKey::Str("items".to_string()),
+                    HostValue::Array(vec![HostValue::Int(1), HostValue::Str("two".to_string())]),
+                ),
+                (HostKey::Str("ok".to_string()), HostValue::Bool(false)),
+            ])]),
+        };
         let js = from_host_value(interp, &hv).unwrap();
         assert_eq!(to_host_value(interp, js).unwrap(), hv);
-    }
-
-    #[test]
-    fn object_keys_are_sorted_deterministically() {
-        let mut rt = Runtime::new();
-        let v = rt.eval("let o = {zeta: 1, alpha: 2}; o").unwrap();
-        let hv = to_host_value(&rt.interpreter, v).unwrap();
-        let HostValue::Object(pairs) = hv else {
-            panic!("expected object, got {hv:?}")
-        };
-        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, vec!["alpha", "zeta"]);
     }
 
     #[test]
@@ -502,9 +494,9 @@ mod tests {
     }
 
     #[test]
-    fn cyclic_object_errors_instead_of_hanging() {
+    fn a_cycle_errors_instead_of_hanging() {
         let mut rt = Runtime::new();
-        let v = rt.eval("let o = { me: 0 }; o.me = o; o").unwrap();
+        let v = rt.eval("let a = []; a.push(a); a").unwrap();
         let err = to_host_value(&rt.interpreter, v).unwrap_err();
         assert!(err.to_string().contains("cyclic"), "{err}");
     }

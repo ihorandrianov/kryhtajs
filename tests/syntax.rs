@@ -349,17 +349,12 @@ fn an_angle_bracket_in_an_expression_compares() {
 }
 
 #[test]
-fn a_brace_opens_an_object_only_before_a_key_and_a_colon() {
+fn a_brace_without_a_name_opens_a_block() {
     assert_ints(&[
-        ("{ a: 1 }.a", 1),
-        ("{ \"a b\": 2 }[\"a b\"]", 2),
-        ("let o = { a: { b: 3, }, }; o.a.b", 3),
         ("let a = 4; { a }", 4),
-        ("let f = |x| { a: x }; f(5).a", 5),
         ("let f = |x| { x }; f(6)", 6),
-        ("let o = match 1 { _ => { a: 7 } }; o.a", 7),
-        ("let o = if true { { a: 8 } } else { { a: 9 } }; o.a", 8),
-        ("match { a: 1 } { {a} => a }", 1),
+        ("match 1 { _ => { 7 } }", 7),
+        ("if true { { 8 } } else { { 9 } }", 8),
     ]);
     assert_true(&[
         "let empty = {}; empty == ()",
@@ -435,8 +430,8 @@ fn a_for_loop_walks_an_array() {
     ]);
     assert_eq!(fault("for x in 5 {}"), "`for` walks an array, got i64");
     assert_eq!(
-        fault("for x in { a: 1 } {}"),
-        "`for` walks an array, got object"
+        fault("for x in Map::new() {}"),
+        "`for` walks an array, got map"
     );
 }
 
@@ -468,7 +463,7 @@ fn operators_bind_as_in_rust() {
         "false && false || true",
         "true || false && false",
         "!false == true",
-        "!{ a: false }.a",
+        "struct Flag { up: bool } !Flag { up: false }.up",
     ]);
 }
 
@@ -489,7 +484,10 @@ fn every_list_takes_a_trailing_comma() {
         ("fn f(a: i64, b: i64,) -> i64 { a - b } f(3, 1,)", 2),
         ("[1, 2,].len()", 2),
         ("match [1, 2] { [a, b,] => a + b, }", 3),
-        ("match { a: 1 } { {a,} => a, }", 1),
+        (
+            "struct P { a: i64 } match (P { a: 1, }) { P { a, } => a, }",
+            1,
+        ),
         ("handle { perform A!(1, 2,) } with { A!(x, y, resume,) -> resume(x + y), }", 3),
     ]);
 }

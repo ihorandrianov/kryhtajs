@@ -4,7 +4,10 @@ fn inc(x: i64) -> i64 {
     x + 1
 }
 
-let boxed = { answer: 1 };
+struct Boxed { answer: i64 }
+struct Junk { value: i64 }
+
+let boxed = Boxed { answer: 1 };
 
 perform Gc!();
 
@@ -12,8 +15,8 @@ perform Gc!();
 let mut i = 0;
 let mut acc = 0;
 while i < 100 {
-    let o = { junk: i };
-    acc = acc + o.junk;
+    let o = Junk { value: i };
+    acc = acc + o.value;
     i = i + 1;
 }
 

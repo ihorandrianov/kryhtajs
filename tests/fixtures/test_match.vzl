@@ -35,15 +35,20 @@ let t8 = factorial(5) == 120;
 let t9 = match [1, 2] { [a, b] => a + b } == 3;
 let t10 = match [1, 2, 3] { [x, y, z] => x + y + z } == 6;
 
-// Object destructuring
-let t11 = match {x: 10, y: 20} { {x, y} => x + y } == 30;
-let t12 = match {a: 1, b: 2, c: 3} { {a, c} => a + c } == 4;
+// Struct destructuring
+struct Point { x: i64, y: i64 }
+struct Three { a: i64, b: i64, c: i64 }
+struct Place { point: Point }
+let t11 = match (Point { x: 10, y: 20 }) { Point { x, y } => x + y } == 30;
+let t12 = match (Three { a: 1, b: 2, c: 3 }) { Three { a, c, .. } => a + c } == 4;
 
 // Nested patterns
-let t13 = match {point: {x: 3, y: 4}} { {point: {x, y}} => x + y } == 7;
+let place = Place { point: Point { x: 3, y: 4 } };
+let t13 = match place { Place { point: Point { x, y } } => x + y } == 7;
 let t14 = match [[1, 2], [3, 4]] { [[a, b], [c, d]] => a + b + c + d } == 10;
 
-// Mixed array/object
-let t15 = match [{x: 1}, {x: 2}] { [{x: a}, {x: b}] => a + b } == 3;
+// Mixed array/struct
+let points = [Point { x: 1, y: 0 }, Point { x: 2, y: 0 }];
+let t15 = match points { [Point { x: a, .. }, Point { x: b, .. }] => a + b } == 3;
 
 t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8 && t9 && t10 && t11 && t12 && t13 && t14 && t15

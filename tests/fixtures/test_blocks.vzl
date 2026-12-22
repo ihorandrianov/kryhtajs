@@ -57,10 +57,11 @@ let t7 = {
     x
 } == 20;
 
-// Block that reads an object or an array
+// Block that reads a struct or an array
+struct Pair { a: i64, b: i64 }
 let t8 = {
-    let obj = {a: 1, b: 2};
-    obj.a + obj.b
+    let pair = Pair { a: 1, b: 2 };
+    pair.a + pair.b
 } == 3;
 
 let t9 = {

@@ -11,8 +11,8 @@ semantics.
 
 `vuzol --check file.vzl` checks types and effects without running the program.
 It prints each mistake with its source line and exits with 1, or exits with 0
-if there is none. It does not cover objects, handlers, fibers, and declared
-types yet, and a normal run does not use it.
+if there is none. It does not cover declared types, handlers, and fibers yet,
+and a normal run does not use it.
 
 ## CEKH machine
 
@@ -70,10 +70,9 @@ handle {
 
 Vuzol has no exceptions. A failure is a value, an effect, or a fault:
 
-- **Expected failures** are values. Return `{ err: reason }` and take it apart
-  with `match`. Object patterns are structural. The pattern `{ok}` matches
-  only an object that has an `ok` key, so `{ok}` and `{err}` arms tell
-  success from failure.
+- **Expected failures** are values. Return `Result::Err(reason)` or an enum of
+  your own and take it apart with `match`. A value that may be absent is an
+  `Option`.
 - **Recoverable failures** are effects. Call `perform Fail!(reason)` and let a
   handler decide. The handler can call `resume(fallback)` to continue from
   the `perform`. If it returns without resuming, the handled block stops and
@@ -169,8 +168,12 @@ fn main() -> Result<()> {
   is the unit value `()`. `HostValue::Int` is an `i64` and `HostValue::Float`
   is an `f64`, and the script sees the kind you send. Vuzol has no null. When
   your data holds a JSON `null`, choose what the script sees:
-  `HostValue::Unit` when the null only means "nothing", or an object without
-  that key, which the script can test with a pattern such as `{value}`.
+  `HostValue::Unit` when the null only means "nothing", or `Option::None` as a
+  `HostValue::Enum` when the value is absent.
+- Structs and enums cross as `HostValue::Struct` and `HostValue::Enum`, with the
+  names of their type, variant, and fields as text. `rt.resume_with` returns an
+  error when an answer names something that the script does not declare, and the
+  call stays pending.
 
 `cargo run --example host_effect` runs this loop end to end.
 

@@ -2770,7 +2770,7 @@ mod tests {
         use crate::parser::Parser;
 
         let parser =
-            Parser::new("fn f(x) { match x { {ok} => ok, _ => 0 } } f({ok: 5})")
+            Parser::new("fn f(x) { match x { P { y } => y, _ => 0 } } f(P { y: 5 })")
                 .unwrap();
         let ast = parser.parse_program().unwrap().arena;
 
@@ -3788,7 +3788,8 @@ mod tests {
         use crate::Runtime;
 
         let mut rt = Runtime::new();
-        rt.eval("fn inc(x: i64) -> i64 { x + 1 } let state = { count: inc(41) };")
+        rt.eval("struct State { count: i64 }
+                 fn inc(x: i64) -> i64 { x + 1 } let state = State { count: inc(41) };")
             .unwrap();
 
         let bytes = write_runtime(&rt, &rt.ready_queue);

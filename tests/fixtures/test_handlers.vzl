@@ -50,13 +50,14 @@ let t6 = handle {
     perform Put!(a)
 } with h6 == 10;
 
-// Handler stored in object
-let obj = {
+// Handler stored in a struct
+struct Holder { h: Handler<i64, i64, {Get}, {}> }
+let holder = Holder {
     h: handler {
         Get!(resume) -> resume(33)
     }
 };
-let t7 = handle { perform Get!() } with obj.h == 33;
+let t7 = handle { perform Get!() } with holder.h == 33;
 
 // Handler stored in array
 let arr = [handler { Get!(resume) -> resume(44) }];

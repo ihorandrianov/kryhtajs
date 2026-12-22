@@ -101,7 +101,10 @@ fn a_tuple_pattern_matches_by_length_and_elements() {
         ("match ((1, 2), [3, 4]) { ((a, _), [_, d]) => a + d }", 5),
         ("match [1, 2] { (a, b) => 1, [a, b] => 2 }", 2),
         ("match (1, 2) { () => 1, _ => 2 }", 2),
-        ("match { at: (3, 4) } { {at: (x, y)} => x * y }", 12),
+        (
+            "struct P { at: (i64, i64) } match (P { at: (3, 4) }) { P { at: (x, y) } => x * y }",
+            12,
+        ),
         ("match (-1, 2) { (-1, y) => y }", 2),
     ] {
         assert_eq!(eval(source), JSValue::Int(expected), "{source}");

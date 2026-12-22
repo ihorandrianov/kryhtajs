@@ -26,7 +26,7 @@ fn return_leaves_a_half_evaluated_expression() {
         "(return 5)(1)",
         "[1, 2, return 5]; 0",
         "(1, return 5); 0",
-        "{ a: 1, b: return 5 }; 0",
+        "Pair { a: 1, b: return 5 }; 0",
         "1 + return 5",
         "-return 5",
         "true && return 5; 0",
@@ -49,7 +49,9 @@ fn return_leaves_a_half_evaluated_expression() {
         "{ { 1 + { return 5; 2 } } }",
         "handle { sum(1, return 5, 3); 0 } with { return(v) -> 9 }",
     ] {
-        let source = format!("{SUM} fn f() -> i64 {{ {body} }} f() * 10 + 1");
+        let source = format!(
+            "struct Pair {{ a: i64, b: i64 }} {SUM} fn f() -> i64 {{ {body} }} f() * 10 + 1"
+        );
         assert_eq!(eval(&source), JSValue::Int(51), "{body}");
     }
 }
@@ -168,7 +170,8 @@ fn a_loop_word_outside_of_a_loop_is_a_syntax_error() {
 fn a_resumed_break_whose_loop_has_ended_is_a_fault() {
     let error = Runtime::new()
         .eval(
-            "let saved = { resume: 0 };
+            "struct Saved<T> { mut resume: T }
+             let saved = Saved { resume: 0 };
              fn call(f) { f(()) }
              while true {
                  handle { perform Save!(); break } with { Save!(resume) -> { saved.resume = resume; } }

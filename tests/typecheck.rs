@@ -1402,7 +1402,6 @@ mod unsupported {
         assert_unsupported("enum E { A, B }", &["E"]);
         assert_unsupported("effect Ask() -> i64;", &["Ask"]);
         assert_unsupported("host effect Ask() -> i64;", &["Ask"]);
-        assert_unsupported("let o = { a: 1 };", &["{ a: 1 }"]);
         assert_unsupported(
             "handle { 1 } with { A!(k) -> k(1) }",
             &["handle { 1 } with { A!(k) -> k(1) }"],
@@ -1414,7 +1413,6 @@ mod unsupported {
         assert_unsupported("perform Fork!(|| 1);", &["perform Fork!(|| 1)"]);
         assert_unsupported("fn f(x: Map<str, i64>) {}", &["Map<str, i64>"]);
         assert_unsupported("fn f(x: Fiber<i64>) {}", &["Fiber<i64>"]);
-        assert_unsupported("match 1 { {a} => a, _ => 1 }", &["{a}"]);
         assert_unsupported("|x| x.y", &["y"]);
         assert_unsupported("|x| { x.y = 1; }", &["y"]);
     }
@@ -1427,10 +1425,6 @@ mod unsupported {
              fn f(p: P) -> i64 / {Ask} { p.x + perform Ask!() }
              f(P { x: 1 })",
             &["P", "Ask"],
-        );
-        assert_unsupported(
-            "let o = { a: 1 }; o.a + o.b; o.f(1); o[\"a\"]; match o { {a} => a }",
-            &["{ a: 1 }"],
         );
     }
 }

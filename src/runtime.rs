@@ -1448,7 +1448,8 @@ mod host_effect_tests {
         // asked.
         let outcome = rt
             .eval_hosted(
-                "let o = {v: 1};\n\
+                "struct Shared { mut v: i64 }\n\
+                 let o = Shared { v: 1 };\n\
                  let a = perform Fork!(|| perform Ask!(o));\n\
                  let b = perform Fork!(|| { o.v = 2; 0; });\n\
                  0",
@@ -1461,11 +1462,11 @@ mod host_effect_tests {
         assert_eq!(calls[0].effect, "Ask");
         assert_eq!(
             calls[0].args,
-            vec![HostValue::Object(vec![(
-                "v".to_string(),
-                HostValue::Int(1)
-            )])],
-            "pending call must reflect the object's value at block time, not after b's later mutation"
+            vec![HostValue::Struct {
+                name: "Shared".to_string(),
+                fields: vec![("v".to_string(), HostValue::Int(1))],
+            }],
+            "pending call must reflect the struct's value at block time, not after b's later mutation"
         );
 
         rt.resume_with(calls[0].id, HostValue::Int(99)).unwrap();
@@ -1571,8 +1572,9 @@ mod fuel_scheduler_tests {
         // GC only ran inside handle_effect, so collections stayed at 0.
         let mut rt = Runtime::new();
         rt.eval(
-            "let mut i = 0;\n\
-             while i < 20000 { let o = { a: 1 }; i = i + 1; }",
+            "struct Junk { value: i64 }\n\
+             let mut i = 0;\n\
+             while i < 20000 { let o = Junk { value: 1 }; i = i + 1; }",
         )
         .unwrap();
         assert!(

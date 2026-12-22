@@ -44,8 +44,9 @@ fn garbage_churn_runs_indefinitely_under_a_modest_limit() {
     rt.set_memory_limit(Some(4 * MB)).unwrap();
     let outcome = rt
         .eval_hosted(&format!(
-            "{DECIMAL}let mut i = 0;\n\
-             while i < 30000 {{ let s = \"x\" + decimal(i); let t = {{ a: s }}; i = i + 1; }}\n\
+            "struct Text {{ text: str }}\n\
+             {DECIMAL}let mut i = 0;\n\
+             while i < 30000 {{ let s = \"x\" + decimal(i); let t = Text {{ text: s }}; i = i + 1; }}\n\
              i"
         ))
         .unwrap();

@@ -69,7 +69,7 @@ decoded yet: backslashes remain part of the stored string. `\"` keeps the
 string going, and the backslash stays in the text.
 
 A list in source holds at most 65535 entries. That covers call and `perform`
-arguments, parameters, array, tuple, and object literals, their patterns,
+arguments, parameters, array, tuple, and struct literals, their patterns,
 match arms, and handler clauses. A longer list is a syntax error that names
 the limit. Every list takes a trailing comma.
 
@@ -87,7 +87,9 @@ The value kinds are:
 - strings
 - tuples
 - arrays
-- objects
+- maps
+- structs
+- enums
 - functions
 - handlers
 - continuations, which effect clauses receive
@@ -105,8 +107,8 @@ fiber id must be an `i64`, so `scores[2.0]` faults.
 
 `()` is the only unit value. A block without a last expression, `return`
 without a value, a loop, `Print!`, and `Gc!` produce it. Nothing produces `()`
-to stand for a missing value: reading a missing property or an index out of
-range faults instead.
+to stand for a missing value. Reading an index out of range faults, and
+`Option::None` stands for a value that may be absent.
 
 ## Blocks and statements
 
@@ -188,33 +190,15 @@ A tuple cannot change. A pattern reads its elements; `pair.0` is a syntax
 error. `==` compares two tuples element by element, with the rules that `==`
 has for each element, and tuples of different lengths fault.
 
-## Arrays and objects
+## Arrays
 
 ```vuzol
-let route = {
-    name: "Borealis",
-    metrics: { distance: 23, risk: 2 },
-};
-route.selected = true;
-
 let scores = [81, 82, 0];
 scores[2] = 75;
 scores.push(90);
 
-route.metrics.distance + scores[1] + scores.len()
+scores[1] + scores.len()
 ```
-
-An object literal writes a key, a colon, and a value for each entry. A key is
-an identifier or a string. A brace opens an object only when a key and a colon
-follow it. Any other brace opens a block, so `{ x }` is a block with the value
-of `x`, and `{}` is an empty block with the value `()`. There is no literal for
-an empty object.
-
-Properties can be read and written with `object.name` or `object[key]`. The
-key must be a string, and any other key faults. Reading a missing property
-faults and names it, as in `` object has no property `speed` ``. Reading a
-property of any other kind of value faults too, as in
-`` array has no property `label` ``.
 
 An array index must be an `i64` from `0` to the length minus one, for a read
 and for a write. Anything else faults, as in
@@ -227,27 +211,126 @@ Arrays and strings have methods:
 - `s.len()` counts the characters of a string.
 
 A call to any other method faults, as in
-`` array has no method `pop` ``. A method is not a property, so `xs.len`
-without the parentheses faults. On an object, `object.name(..)` calls the
-function that the property holds.
+`` array has no method `pop` ``. A method is not a field, so `xs.len`
+without the parentheses faults.
 
-Functions have no properties. Writing one faults, as in
-`` cannot set property `label` of a function ``.
+Two names can refer to one array, and a change through one of them shows
+through the other. `==` does not compare arrays.
 
-To ask whether an object has a key, match it against an object pattern:
+## Structs
+
+`struct` declares a type with named fields:
 
 ```vuzol
-let config = { retries: 3 };
-let timeout = match config {
-    {timeout} => timeout,
-    _ => 30,
-};
+struct Route {
+    name: str,
+    distance: i64,
+    mut selected: bool,
+}
 
-timeout
+let name = "Borealis";
+let route = Route { name, distance: 23, selected: false };
+route.selected = true;
+
+route.selected && route.distance == 23
 ```
 
-Two names can refer to one object or one array, and a change through one of them
-shows through the other. `==` does not compare objects or arrays.
+A struct literal writes the name of the struct and gives every field exactly
+once, in any order. A field alone, as `name` above, takes the value of the
+variable with that name. There is no `..base`.
+
+Fields are read with `value.field`. Only a field that is declared `mut` can be
+assigned, as in `route.selected = true`. That does not need a `let mut`,
+because the assignment changes the struct and not the binding. Two names can
+refer to one struct, and a change through one of them shows through the other.
+`value.field(..)` calls the function in a field.
+
+A type can use itself and other types of the program, before or after their
+declaration. It can have type parameters, as in `struct Pair<A, B>`. All
+declarations stand at the top level of a program.
+
+A name is declared once in the life of a runtime, across evaluations. `i64`,
+`f64`, `bool`, `str`, `Vec`, `Map`, `Fiber`, `Handler`, `Math`, and the
+types that every program has cannot be declared again.
+
+## Enums
+
+`enum` declares a type with several variants. A variant holds nothing, values
+in a row, or named fields:
+
+```vuzol
+enum Shape {
+    Dot,
+    Circle(i64),
+    Rect { width: i64, height: i64 },
+}
+
+fn area(shape: Shape) -> i64 {
+    match shape {
+        Shape::Dot => 0,
+        Shape::Circle(radius) => 3 * radius * radius,
+        Shape::Rect { width, height } => width * height,
+    }
+}
+
+area(Shape::Circle(2)) + area(Shape::Rect { width: 5, height: 6 })
+```
+
+A variant is always written with its enum, as in `Shape::Dot`. What it holds
+cannot be assigned. A variant is not a function value. To pass one, write a
+closure, as in `|radius| Shape::Circle(radius)`.
+
+Every program has these types:
+
+```vuzol,no_run
+enum Option<T> { Some(T), None }
+enum Result<T, E> { Ok(T), Err(E) }
+enum SnapshotState { Saved, Restored }
+enum Fault {
+    OutOfFuel,
+    OutOfMemory,
+    IndexOutOfBounds,
+    DivisionByZero,
+    Overflow,
+    InvalidCast,
+    NoMatch,
+    HostError(str),
+    Internal(str),
+}
+struct ForkOptions { fuel: Option<i64> }
+```
+
+## Maps
+
+A map holds values under keys:
+
+```vuzol
+let stock = Map::new();
+stock.insert("bolts", 40);
+stock.insert("nuts", 25);
+stock.insert("bolts", 41);
+
+let bolts = match stock.get("bolts") {
+    Option::Some(count) => count,
+    Option::None => 0,
+};
+
+bolts + stock.len()
+```
+
+A key is a `bool`, an `i64`, or a `str`. Any other key faults. The methods are:
+
+- `m.insert(key, value)` puts `value` under `key`. It returns `Option::Some`
+  of the value that the key had before, or `Option::None`.
+- `m.get(key)` returns `Option::Some` of the value, or `Option::None`.
+- `m.remove(key)` takes the key out and returns what `get` would have.
+- `m.contains_key(key)` returns a boolean.
+- `m.len()` counts the keys.
+- `m.keys()` returns the keys in a new array.
+
+A map keeps the order in which its keys came. A new value for a key leaves it
+in its place, and a key that was removed and comes back is the last one. There
+is no `m[key]`. `==` does not compare maps.
 
 ## Functions
 
@@ -338,6 +421,7 @@ Every condition must be a boolean.
 
 In the head of an `if`, `while`, `match`, or `for`, a name followed by a brace
 is not a struct literal, so `if ready { .. }` reads `ready` as the condition.
+To use a struct literal there, put it in parentheses.
 
 `return`, `break`, and `continue` are expressions. They can stand anywhere a
 value can, and they leave the unfinished work around them behind:
@@ -376,7 +460,7 @@ Operators, from lower to higher precedence:
 
 The binary operators group to the left. A cast binds looser than a sign, so
 `-1 as f64` is `-1.0`. The left side of an assignment is a variable, a
-property, or an index. An assignment has the value `()`.
+field, or an index. An assignment has the value `()`.
 
 Operators never convert their operands. An operand of the wrong kind faults
 the fiber, and the message names the operator or the kinds involved:
@@ -400,10 +484,11 @@ the fiber, and the message names the operator or the kinds involved:
 - `<`, `<=`, `>`, and `>=` take two `i64`, two `f64`, or two strings. Strings
   compare by Unicode code point, so `"10" < "9"` is `true`.
 - `==` and `!=` take two values of the same kind. Numbers compare by value,
-  strings by content, and tuples element by element. Values of different kinds
+  strings by content, tuples element by element, and structs and enums of one
+  type field by field. Values of different kinds
   fault instead of comparing unequal: `1 == "1"` faults with
   `cannot compare i64 with string`. `() == ()` is `true`, and `() == 0`
-  faults with `cannot compare unit with i64`. Objects, arrays, functions,
+  faults with `cannot compare unit with i64`. Arrays, maps, functions,
   handlers, and continuations have no `==`, so `[1] == [1]` faults with
   `cannot compare array with array`.
 
@@ -439,18 +524,18 @@ bitwise operators. `Math::pow(x, y)` raises to a power.
 `match` is an expression:
 
 ```vuzol
-fn outcome(value) -> i64 {
+fn outcome(value: Result<Vec<i64>, str>) -> i64 / {Print} {
     match value {
-        {ok: [first, second]} => first + second,
-        {err} => {
-            perform Print!("failed:", err);
+        Result::Ok([first, second]) => first + second,
+        Result::Err(reason) => {
+            perform Print!("failed:", reason);
             0
         }
         _ => -1,
     }
 }
 
-outcome({ ok: [20, 22] })
+outcome(Result::Ok([20, 22]))
 ```
 
 A comma ends an arm. An arm whose body ends in a brace needs none, and neither
@@ -464,16 +549,18 @@ Patterns may be:
   sign
 - a tuple pattern such as `(x, y)` or `(x,)`
 - an exact-length array pattern such as `[head, tail]`
-- a structural object pattern such as `{ok}` or `{point: {x, y}}`
+- a struct pattern such as `Point { x, y: 0 }` or `Point { x, .. }`
+- a variant pattern such as `Shape::Dot`, `Shape::Circle(radius)`, or
+  `Shape::Rect { width, .. }`
 
 A literal pattern matches a value of the same kind that `==` finds equal. A
 value of another kind does not fault. It fails to match, and the next arm is
 tried, so `match 1 { 1.0 => "float", 1 => "integer" }` is `"integer"`.
 
-Object patterns require every named property to exist but allow additional
-properties. This makes `{ok}` and `{err}` useful discriminators, and an object
-pattern is how a program asks whether a key exists. Array and tuple patterns
-must have exactly the same length as the value. Arms are tried in order.
+A struct pattern names every field, or it ends in `..`, which leaves the others
+out. A field alone binds its own name, and `field: pattern` matches the value
+of the field. Array and tuple patterns must have exactly the same length as the
+value. Arms are tried in order.
 Failure to match any arm faults the current fiber and names the value's kind,
 as in `no match arm matched i64`.
 
@@ -708,15 +795,18 @@ match approval {
 ```
 
 Values crossing the host boundary may contain `()`, booleans, numbers,
-strings, tuples, arrays, and objects. A tuple crosses as `HostValue::Tuple`,
-in both directions. An `i64` crosses as `HostValue::Int` and an `f64`
+strings, tuples, arrays, maps, structs, and enums. A tuple crosses as
+`HostValue::Tuple`, in both directions. Structs and enums cross with the names
+of their type, variant, and fields as text. An answer that names a type, a
+variant, or a field that the program does not declare is an error for the host,
+and the call stays pending. An `i64` crosses as `HostValue::Int` and an `f64`
 as `HostValue::Float`, in both directions and without conversion. JSON does
 not separate the two, so a host that decodes JSON decides which one the
 program sees. `()` crosses as `HostValue::Unit`. Vuzol has no
 null, so a host whose data holds a JSON `null` decides what the program sees:
-`HostValue::Unit` when the null only means "nothing", or an object without
-that key, which the program can test with an object pattern. Functions,
-handlers, continuations, and cyclic object graphs cannot cross. Ungranted
+`HostValue::Unit` when the null only means "nothing", or `Option::None` when
+the value is absent. Functions, handlers, continuations, values that contain
+themselves, and values nested deeper than 256 cannot cross. Ungranted
 effects fault at the `perform` site, making grants an explicit capability
 boundary.
 
@@ -743,8 +833,8 @@ deterministic and auditable.
 ## Types
 
 A program can state its types. `vuzol --check` holds the program to them, and
-a run ignores them. The check reports objects, `handle`, `handler`, `Fork`,
-`Join`, `struct`, `enum`, and `effect` as not supported yet.
+a run ignores them. The check reports `struct`, `enum`, `Map`, `handle`,
+`handler`, `Fork`, `ForkWith`, `Join`, and `effect` as not supported yet.
 
 ```vuzol
 fn twice<T, effect E>(value: T, f: fn(T) -> T / E) -> T / E {
@@ -779,25 +869,6 @@ A function can have type parameters and effect parameters, as in
 `<T, effect E>`. A closure can state the types of its parameters and its
 result, but not a row.
 
-`struct` and `enum` declarations are parsed too:
-
-```vuzol,no_run
-struct Job {
-    id: str,
-    mut attempts: i64,
-}
-
-enum Event {
-    Started(Job),
-    Failed { reason: str },
-    Done,
-}
-```
-
-Running a program that declares one is a syntax error that says so, and
-nothing of that program runs. Struct literals, and patterns for structs and
-enums, are not built yet either.
-
 ## Current stability caveats
 
 Before treating source or snapshots as a long-term public contract, account
@@ -807,8 +878,6 @@ for these `0.1` limitations:
 - Snapshot and replay formats are versioned but do not yet have migrations.
 - Types, effect rows, and `mut` are checked only by `vuzol --check`, and it does
   not cover the whole language yet.
-- `struct` and `enum` are not built. Until then an absent value is modeled
-  with object keys, such as `{ok}` against `{err}`. Do not use `()` for it.
 - String escapes are retained rather than decoded.
 - There are no modules, imports, or string interpolation, and a program cannot
   define methods.

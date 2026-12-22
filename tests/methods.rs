@@ -82,15 +82,30 @@ fn a_method_is_not_a_property() {
 }
 
 #[test]
-fn calling_a_property_of_an_object_calls_the_function_in_it() {
+fn a_call_on_a_struct_calls_the_function_in_its_field() {
     assert_values(&[
-        ("let o = { push: |x| x + 1 }; o.push(1)", JSValue::Int(2)),
-        ("let o = { len: || 9 }; o.len()", JSValue::Int(9)),
-        ("let o = { f: |a, b| a - b }; o.f(5, 3)", JSValue::Int(2)),
+        (
+            "struct S { push: fn(i64) -> i64 } let s = S { push: |x| x + 1 }; s.push(1)",
+            JSValue::Int(2),
+        ),
+        (
+            "struct S { len: fn() -> i64 } let s = S { len: || 9 }; s.len()",
+            JSValue::Int(9),
+        ),
+        (
+            "struct S { f: fn(i64, i64) -> i64 } let s = S { f: |a, b| a - b }; s.f(5, 3)",
+            JSValue::Int(2),
+        ),
     ]);
     assert_faults(&[
-        ("let o = { a: 1 }; o.f(1)", "object has no property `f`"),
-        ("let o = { a: 1 }; o.a(1)", "TypeError: not a function"),
+        (
+            "struct S { a: i64 } let s = S { a: 1 }; s.f(1)",
+            "`S` has no field `f`",
+        ),
+        (
+            "struct S { a: i64 } let s = S { a: 1 }; s.a(1)",
+            "TypeError: not a function",
+        ),
     ]);
 }
 
@@ -115,8 +130,10 @@ fn an_assignment_has_the_value_unit() {
         ("let mut x = 1; x = 2", JSValue::Unit),
         ("let mut x = 1; (x = 2) == ()", JSValue::Bool(true)),
         ("let xs = [1]; xs[0] = 2", JSValue::Unit),
-        ("let o = { a: 1 }; o.a = 2", JSValue::Unit),
-        ("let o = { a: 1 }; o[\"b\"] = 2", JSValue::Unit),
+        (
+            "struct S { mut a: i64 } let s = S { a: 1 }; s.a = 2",
+            JSValue::Unit,
+        ),
         ("let mut x = 1; let set = |v| x = v; set(5)", JSValue::Unit),
     ]);
 }
@@ -145,7 +162,10 @@ fn equality_compares_primitives_and_tuples_of_them() {
             "let h = handler { A!(k) -> k(1) }; h == h",
             "cannot compare handler with handler",
         ),
-        ("{ a: 1 } == { a: 1 }", "cannot compare object with object"),
+        (
+            "let m = Map::new(); m == m",
+            "cannot compare map with map",
+        ),
         // The first elements differ, and the arrays are still looked at.
         ("(1, [1]) == (2, [1])", "cannot compare array with array"),
     ]);

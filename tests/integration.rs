@@ -97,7 +97,7 @@ fn var_this_and_typeof_are_syntax_errors() {
         "var x = 1",
         "fn f() -> i64 { var y = 2; y } f()",
         "this",
-        "let o = { a: 1 }; this.a",
+        "let o = [1]; this.a",
         "typeof 1",
         "let t = typeof 1; t",
     ];
@@ -445,9 +445,10 @@ fn test_gc_preserves_fiber_results() {
 #[test]
 fn test_gc_triggers_automatically() {
     let source = r#"
+        struct Junk { value: i64 }
         let mut i = 0;
         while i < 500 {
-            let o = { a: i };
+            let o = Junk { value: i };
             let f = perform Fork!(|| { 0 });
             perform Join!(f);
             i = i + 1;
@@ -488,15 +489,16 @@ fn test_joined_fibers_are_reaped() {
 }
 
 #[test]
-fn test_match_object_pattern_requires_keys() {
+fn test_match_tells_variants_apart() {
     run_test_file(
         r#"
-        let a = match {err: "boom"} { {ok} => 1, {err} => 2 };
-        let b = match {ok: 5} { {ok} => ok, {err} => 0 };
-        let c = match {other: 1} { {ok} => 1, {err} => 2, _ => 3 };
+        enum Outcome { Ok(i64), Err(str), Other }
+        let a = match Outcome::Err("boom") { Outcome::Ok(_) => 1, Outcome::Err(_) => 2 };
+        let b = match Outcome::Ok(5) { Outcome::Ok(v) => v, Outcome::Err(_) => 0 };
+        let c = match Outcome::Other { Outcome::Ok(_) => 1, Outcome::Err(_) => 2, _ => 3 };
         a == 2 && b == 5 && c == 3
         "#,
-        "match_object_pattern_requires_keys",
+        "match_tells_variants_apart",
     );
 }
 
@@ -569,8 +571,8 @@ fn test_control_flow() {
 }
 
 #[test]
-fn test_objects() {
-    run_test_file(include_str!("fixtures/test_objects.vzl"), "objects");
+fn test_structs() {
+    run_test_file(include_str!("fixtures/test_structs.vzl"), "structs");
 }
 
 #[test]
@@ -979,8 +981,10 @@ fn let_without_an_initializer_is_a_syntax_error() {
 #[test]
 fn reading_a_missing_property_faults_naming_it() {
     assert_faults_with(&[
-        ("let o = { a: 1 }; o.b", "no property `b`"),
-        ("let o = { a: 1 }; o[\"b\"]", "no property `b`"),
+        (
+            "struct S { a: i64 } let s = S { a: 1 }; s.b",
+            "`S` has no field `b`",
+        ),
         ("let a = [1]; a.first", "no property `first`"),
     ]);
 }
@@ -1042,26 +1046,13 @@ fn array_writes_take_an_integer_index_in_range() {
 }
 
 #[test]
-fn object_index_takes_a_string_key() {
-    assert_eq!(
-        run_js("let o = { a: 1 }; o[\"a\"] = 2; o[\"a\"]").unwrap(),
-        JSValue::Int(2)
-    );
+fn only_an_array_can_be_indexed() {
     assert_faults_with(&[
         (
-            "let o = { a: 1 }; o[0]",
-            "object key must be a string, got i64",
+            "struct S { a: i64 } let s = S { a: 1 }; s[\"a\"]",
+            "cannot index struct",
         ),
-        (
-            "let o = { a: 1 }; o[true] = 2",
-            "object key must be a string, got boolean",
-        ),
-    ]);
-}
-
-#[test]
-fn indexing_a_non_object_faults() {
-    assert_faults_with(&[
+        ("let m = Map::new(); m[1]", "cannot index map"),
         ("let s = \"abc\"; s[0]", "cannot index string"),
         ("let n = 1; n[0]", "cannot index i64"),
     ]);
@@ -1225,8 +1216,8 @@ fn lists_past_65535_entries_are_syntax_errors_naming_the_limit() {
         ),
         ("array elements", format!("[{}]", listed(n, zero))),
         (
-            "object fields",
-            format!("let o = {{ {} }};", listed(n, |i| format!("k{i}: 0"))),
+            "struct literal fields",
+            format!("let o = S {{ {} }};", listed(n, |i| format!("k{i}: 0"))),
         ),
         (
             "match arms",
@@ -1237,8 +1228,8 @@ fn lists_past_65535_entries_are_syntax_errors_naming_the_limit() {
             format!("match 1 {{ [{}] => 1, _ => 0 }}", listed(n, zero)),
         ),
         (
-            "object pattern",
-            format!("match 1 {{ {{ {} }} => 1, _ => 0 }}", listed(n, name)),
+            "struct pattern",
+            format!("match 1 {{ S {{ {} }} => 1, _ => 0 }}", listed(n, name)),
         ),
         (
             "perform arguments",

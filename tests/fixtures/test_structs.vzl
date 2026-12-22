@@ -1,0 +1,106 @@
+// Test structs, maps and arrays
+
+// A pattern does not match another variant
+enum Entry { Name(str), Count(i64) }
+let t1 = match Entry::Count(1) { Entry::Name(_) => false, _ => true };
+
+// Struct with fields
+struct Three { a: i64, b: i64, c: i64 }
+let s2 = Three { a: 1, b: 2, c: 3 };
+let t2 = s2.a == 1 && s2.b == 2 && s2.c == 3;
+
+// The order of the fields in a literal does not matter
+let t3 = Three { c: 3, a: 1, b: 2 } == s2;
+
+// Reading a map
+let m4 = Map::new();
+m4.insert("y", 20);
+let t4 = m4.get("y") == Option::Some(20);
+
+// A key that the program computes
+let key = "z" + "z";
+let m5 = Map::new();
+m5.insert(key, 30);
+let t5 = m5.get("zz") == Option::Some(30);
+
+// Field assignment
+struct Cell { mut a: i64 }
+let s6 = Cell { a: 0 };
+s6.a = 100;
+let t6 = s6.a == 100;
+
+// A new key and a new value for a key
+let m7 = Map::new();
+m7.insert("a", 0);
+m7.insert("b", 200);
+m7.insert("a", 1);
+let t7 = m7.get("b") == Option::Some(200) && m7.get("a") == Option::Some(1) && m7.len() == 2;
+
+// Nested structs
+struct Inner { value: i64 }
+struct Outer { inner: Inner }
+let s8 = Outer { inner: Inner { value: 42 } };
+let t8 = s8.inner.value == 42;
+
+// Assignment through a nested struct
+struct Counter { mut count: i64 }
+struct Holder { items: Counter }
+let s9 = Holder { items: Counter { count: 5 } };
+s9.items.count = s9.items.count + 1;
+let t9 = s9.items.count == 6;
+
+// Empty array
+let arr1 = [];
+let t10 = arr1.len() == 0;
+
+// Array with elements
+let arr2 = [1, 2, 3, 4, 5];
+let t11 = arr2[0] == 1 && arr2[4] == 5;
+
+// Array element access
+let arr3 = [10, 20, 30];
+let t12 = arr3[1] == 20;
+
+// Array element assignment
+let arr4 = [0, 0, 0];
+arr4[1] = 99;
+let t13 = arr4[1] == 99;
+
+// Mixed values in a tuple
+let t14 = match (1, "two", true, ()) {
+    (a, b, c, d) => a == 1 && b == "two" && c == true && d == (),
+};
+
+// Nested arrays (using intermediate)
+let arr6a = [1, 2];
+let arr6b = [3, 4];
+let arr6c = [5, 6];
+let arr6 = [arr6a, arr6b, arr6c];
+let t15 = arr6[0][0] == 1 && arr6[1][1] == 4 && arr6[2][0] == 5;
+
+// Array in a struct
+struct Numbers { numbers: Vec<i64> }
+let s16 = Numbers { numbers: [1, 2, 3] };
+let t16 = s16.numbers[0] == 1 && s16.numbers[2] == 3;
+
+// Structs in an array
+let arr7 = [Inner { value: 1 }, Inner { value: 2 }];
+let t17 = arr7[0].value == 1 && arr7[1].value == 2;
+
+// Two names for one struct
+let same = s6;
+same.a = 7;
+let t18 = s6.a == 7;
+
+// Shorthand field
+let value = 9;
+let t19 = Inner { value }.value == 9;
+
+// Field with an expression as its value
+struct Results { sum: i64, product: i64 }
+let s20 = Results { sum: 2 + 3, product: 4 * 5 };
+let t20 = s20.sum == 5 && s20.product == 20;
+
+// Final result
+t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8 && t9 && t10 &&
+t11 && t12 && t13 && t14 && t15 && t16 && t17 && t18 && t19 && t20
