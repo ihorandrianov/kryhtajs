@@ -11,6 +11,7 @@ pub mod exhaustiveness;
 pub mod unify;
 
 mod context;
+mod effect;
 mod expr;
 mod item;
 mod lower;
@@ -19,7 +20,7 @@ mod pattern;
 mod report;
 mod scope;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{AstArena, Expr, ExprId, Stmt, StmtId};
 use crate::parser::ParsedProgram;
@@ -190,18 +191,16 @@ enum UnknownOrigin {
 
 impl<'p> Checker<'p> {
     fn new(mut session: Session, program: &'p ParsedProgram) -> Self {
-        let mut solver = Solver::default();
-        let ambient = solver.fresh_row();
         Self {
             arena: &program.arena,
             surface: &program.surface,
             strings: &program.strings,
             scopes: Scopes::new(std::mem::take(&mut session.globals)),
             session,
-            solver,
+            solver: Solver::default(),
             generics: vec![],
             reported_types: HashSet::new(),
-            bodies: vec![Body::program(ambient)],
+            bodies: vec![Body::default()],
             pending: vec![],
             unknowns: vec![],
             met_never: vec![],
@@ -266,8 +265,7 @@ impl<'p> Checker<'p> {
 
     /// Turns what the solver knows into types without variables.
     fn finish(mut self, value: Scheme) -> Checked {
-        let ambient = self.body().ambient.clone();
-        self.solver.close_row(&ambient);
+        let effects = self.program_effects();
         let mut types = self.types.clone();
         for ty in types.types.iter_mut().flatten() {
             *ty = self.finished(ty);
@@ -281,13 +279,6 @@ impl<'p> Checker<'p> {
             ty: self.finished(&value.ty),
             generics: value.generics,
         };
-        let effects: BTreeSet<EffectDefId> = self
-            .solver
-            .zonk_row(&ambient)
-            .effects()
-            .iter()
-            .copied()
-            .collect();
         Checked {
             session: Session {
                 globals,
@@ -295,7 +286,7 @@ impl<'p> Checker<'p> {
             },
             types,
             value,
-            effects: EffectRow::closed(effects),
+            effects,
             warnings: self.diagnostics,
         }
     }

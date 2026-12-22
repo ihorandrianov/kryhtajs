@@ -4,8 +4,9 @@ use std::collections::HashMap;
 
 use super::Checker;
 use super::Effect;
-use super::context::{Body, BodyKind, Expected, ReasonKind};
+use super::context::{Expected, Function, FunctionKind, ReasonKind};
 use super::diagnostics::{Code, Diagnostic};
+use super::effect::RefusedEffects;
 use super::scope::{Binding, BindingKind, GenericName};
 use crate::ast::{Expr, ExprId, Stmt, StmtId};
 use crate::string_pool::StrId;
@@ -307,13 +308,14 @@ impl<'p> Checker<'p> {
             None => Expected::because(ret, item.signature.name, ReasonKind::NoReturn),
         };
         self.generics.push(std::mem::take(&mut item.generics));
-        let kind = BodyKind::Fn(Name {
-            id: item.name,
-            span: item.signature.name,
+        self.begin_function(Function {
+            kind: FunctionKind::Fn(Name {
+                id: item.name,
+                span: item.signature.name,
+            }),
+            ret: ret.clone(),
+            ambient: item.ty.effects.clone(),
         });
-        self.bodies
-            .push(Body::function(kind, ret.clone(), item.ty.effects.clone()));
-        self.scopes.push(self.depth());
         for ((name, param), ty) in item
             .param_names
             .iter()
@@ -326,16 +328,14 @@ impl<'p> Checker<'p> {
         self.check(item.body, &ret);
         self.settle_operators(waiting);
 
-        self.scopes.pop();
-        self.explain_missing_effects(&item);
-        self.bodies.pop();
+        let refused = self.end_function(&[]);
+        self.explain_missing_effects(&item, refused);
         self.generics.pop();
     }
 
     /// Adds the signature that a function needs to each report of an effect
     /// that it misses.
-    fn explain_missing_effects(&mut self, item: &FnItem) {
-        let refused = std::mem::take(&mut self.body_mut().refused);
+    fn explain_missing_effects(&mut self, item: &FnItem, refused: RefusedEffects) {
         let row = item.ty.effects.with_effects(refused.effects);
         let row = match (refused.param, row.tail()) {
             (Some(param), RowTail::Closed) => {

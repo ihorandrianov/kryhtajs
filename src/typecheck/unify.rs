@@ -499,7 +499,8 @@ impl Solver {
         }
     }
 
-    fn resolve_row(&self, row: &EffectRow) -> EffectRow {
+    /// Follows the solved tail of `row`. An unsolved one stays.
+    pub fn resolve_row(&self, row: &EffectRow) -> EffectRow {
         let mut row = row.clone();
         while let RowTail::Var(var) = row.tail() {
             match &self.rows[var.0 as usize] {

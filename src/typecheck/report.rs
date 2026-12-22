@@ -1,14 +1,15 @@
 //! How the checker words what it reports.
 
-use super::context::{BodyKind, Reason, ReasonKind};
-use super::diagnostics::{Code, Diagnostic, Label};
+use super::context::{Function, FunctionKind, Reason, ReasonKind};
+use super::diagnostics::{Code, Diagnostic};
+use super::effect::RefusedEffects;
 use super::scope::Lookup;
 use super::unify::{Cause, RowError, UnifyError};
 use super::{Checker, Unknown, UnknownOrigin};
 use crate::ast::{Block, Expr, ExprId, Stmt, StmtId};
 use crate::span::Span;
 use crate::string_pool::StrId;
-use crate::types::{EffectDefId, Names, RowParamId, Type};
+use crate::types::{EffectDefId, Names, RowParamId, RowTail, Type};
 
 impl Checker<'_> {
     pub(super) fn report(&mut self, diagnostic: Diagnostic) {
@@ -255,13 +256,17 @@ impl Checker<'_> {
             .collect()
     }
 
-    /// Reports the effects that the body around `span` performs there and may
-    /// not. Each is reported once for each body.
-    pub(super) fn report_missing_effects(&mut self, error: &RowError, span: Span) {
+    /// Reports the effects that `function` performs at `span` and may not.
+    pub(super) fn report_missing_effects(
+        &mut self,
+        error: &RowError,
+        function: &Function,
+        span: Span,
+        refused: &mut RefusedEffects,
+    ) {
         let RowError::NotIncluded { missing, .. } = error else {
             unreachable!("a call checks inclusion");
         };
-        let refused = &self.body().refused;
         let mut effects = missing.effects.clone();
         effects.dedup();
         effects.retain(|effect| !refused.effects.contains(effect));
@@ -273,43 +278,46 @@ impl Checker<'_> {
         let shown = self.effect_names(&effects, param);
         let plural = if shown.len() == 1 { "" } else { "s" };
         let shown = list(&shown);
-        let message = format!("missing effect{plural} {shown}");
-        let diagnostic = match self.body().kind {
-            BodyKind::Fn(name) => {
-                let function = self.text(name.id);
-                Diagnostic::new(
-                    Code::MissingEffect,
-                    message,
-                    span,
-                    format!("`{function}` does not declare {shown}"),
-                )
-                .with_label(name.span, "declared here")
-            }
-            BodyKind::Closure(reason) => {
-                let mut diagnostic = Diagnostic::new(
-                    Code::MissingEffect,
-                    message,
-                    span,
-                    format!("this closure must not perform {shown}"),
-                );
-                if let Some(Reason { span, kind }) = reason
-                    && let Some(text) = explain(kind)
-                {
-                    diagnostic.secondary.push(Label {
-                        span,
-                        text: text.to_string(),
-                    });
-                }
-                diagnostic
-            }
-            BodyKind::Program => unreachable!("a program may perform any effect"),
+        let missing = |label: String| {
+            let message = format!("missing effect{plural} {shown}");
+            Diagnostic::new(Code::MissingEffect, message, span, label)
         };
-        let report = self.diagnostics.len();
-        self.report(diagnostic);
-        let refused = &mut self.body_mut().refused;
+        let ambient = self.solver.resolve_row(&function.ambient);
+        let diagnostic = match (function.kind, ambient.tail()) {
+            // An open row takes every effect, but only one parameter, and no
+            // effect next to a tail that is its own tail.
+            (_, RowTail::Var(_)) => match (param, self.solver.zonk_row(&ambient).tail()) {
+                (Some(_), RowTail::Param(own)) => {
+                    let own = list(&self.effect_names(&[], Some(own)));
+                    missing(format!(
+                        "this closure already performs {own}, and a row has one such part"
+                    ))
+                }
+                _ => Diagnostic::new(
+                    Code::AnnotationNeeded,
+                    "a type annotation is needed",
+                    span,
+                    format!("cannot tell this {shown} from the effects of a parameter"),
+                )
+                .with_help("write the type of the parameter, as in `|f: fn()| f()`"),
+            },
+            (FunctionKind::Fn(name), _) => {
+                let text = self.text(name.id);
+                missing(format!("`{text}` does not declare {shown}"))
+                    .with_label(name.span, "declared here")
+            }
+            (FunctionKind::Closure(reason), _) => {
+                let diagnostic = missing(format!("this closure must not perform {shown}"));
+                match reason.and_then(|reason| Some((reason.span, explain(reason.kind)?))) {
+                    Some((span, text)) => diagnostic.with_label(span, text),
+                    None => diagnostic,
+                }
+            }
+        };
         refused.effects.extend(effects);
         refused.param = refused.param.or(param);
-        refused.reports.push(report);
+        refused.reports.push(self.diagnostics.len());
+        self.report(diagnostic);
     }
 }
 

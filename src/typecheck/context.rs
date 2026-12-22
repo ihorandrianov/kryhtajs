@@ -1,11 +1,12 @@
 //! What surrounds the expression that is checked.
 
 use super::Checker;
+use super::effect::Performed;
 use super::scope::FnDepth;
 use super::unify::FreeVars;
 use crate::span::Span;
 use crate::surface::Name;
-use crate::types::{EffectDefId, EffectRow, RowParamId, Type};
+use crate::types::{EffectRow, Type};
 
 /// A type that an expression must have.
 #[derive(Debug, Clone)]
@@ -53,25 +54,30 @@ impl Expected {
 }
 
 /// The program, or the function around the current place.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Body {
-    pub(super) kind: BodyKind,
-    /// What `return` takes. `None` for the program, which has no `return`.
-    pub(super) ret: Option<Expected>,
-    /// The effects that the body may perform.
-    pub(super) ambient: EffectRow,
+    /// `None` for the program.
+    pub(super) function: Option<Function>,
     /// Whether each loop around the current place has a `break`.
     pub(super) loops: Vec<LoopExit>,
     /// Whether the current place cannot be reached.
     pub(super) diverges: bool,
-    pub(super) refused: RefusedEffects,
+    pub(super) performed: Vec<Performed>,
+}
+
+#[derive(Debug)]
+pub(super) struct Function {
+    pub(super) kind: FunctionKind,
+    /// What `return` takes.
+    pub(super) ret: Expected,
+    /// The effects that the function may perform.
+    pub(super) ambient: EffectRow,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) enum BodyKind {
-    Program,
+pub(super) enum FunctionKind {
     Fn(Name),
-    /// Why its row is what it is, if its use decides that.
+    /// Why its row is what it is, if its place decides that.
     Closure(Option<Reason>),
 }
 
@@ -79,38 +85,6 @@ pub(super) enum BodyKind {
 pub(super) enum LoopExit {
     HasBreak,
     OnlyItsTest,
-}
-
-/// Effects that a body performs and its row does not allow. Each is reported
-/// where it comes first.
-#[derive(Debug, Default)]
-pub(super) struct RefusedEffects {
-    pub(super) effects: Vec<EffectDefId>,
-    pub(super) param: Option<RowParamId>,
-    /// Indices of the diagnostics. The help waits for the end of the function,
-    /// when all the effects are known.
-    pub(super) reports: Vec<usize>,
-}
-
-impl Body {
-    pub(super) fn program(ambient: EffectRow) -> Self {
-        Self::new(BodyKind::Program, None, ambient)
-    }
-
-    pub(super) fn function(kind: BodyKind, ret: Expected, ambient: EffectRow) -> Self {
-        Self::new(kind, Some(ret), ambient)
-    }
-
-    fn new(kind: BodyKind, ret: Option<Expected>, ambient: EffectRow) -> Self {
-        Self {
-            kind,
-            ret,
-            ambient,
-            loops: vec![],
-            diverges: false,
-            refused: RefusedEffects::default(),
-        }
-    }
 }
 
 impl Checker<'_> {
@@ -126,6 +100,15 @@ impl Checker<'_> {
 
     pub(super) fn depth(&self) -> FnDepth {
         FnDepth(self.bodies.len())
+    }
+
+    /// Starts the innermost function and the scope of its parameters.
+    pub(super) fn begin_function(&mut self, function: Function) {
+        self.bodies.push(Body {
+            function: Some(function),
+            ..Body::default()
+        });
+        self.scopes.push(self.depth());
     }
 
     /// Runs `check` for code that may be skipped, so that leaving inside of it
@@ -148,10 +131,13 @@ impl Checker<'_> {
             }
         }
         for body in &self.bodies {
-            if let Some(ret) = &body.ret {
-                self.solver.add_free_vars(&ret.ty, &mut fixed);
+            if let Some(function) = &body.function {
+                self.solver.add_free_vars(&function.ret.ty, &mut fixed);
+                self.solver.add_free_row_vars(&function.ambient, &mut fixed);
             }
-            self.solver.add_free_row_vars(&body.ambient, &mut fixed);
+            for performed in &body.performed {
+                self.solver.add_free_row_vars(&performed.row, &mut fixed);
+            }
         }
         for operator in &self.pending {
             self.solver.add_free_vars(&operator.operand, &mut fixed);

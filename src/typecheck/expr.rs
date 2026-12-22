@@ -4,7 +4,7 @@
 //! that type down, so a closure learns its parameters and a mistake is reported
 //! where it is. [`Checker::infer`] finds the type of any other expression.
 
-use super::context::{Body, BodyKind, Expected, LoopExit, Reason, ReasonKind};
+use super::context::{Expected, Function, FunctionKind, LoopExit, Reason, ReasonKind};
 use super::diagnostics::{Code, Diagnostic};
 use super::scope::{Binding, BindingKind, Lookup};
 use super::{Checker, Effect, Unknown, UnknownOrigin};
@@ -658,7 +658,8 @@ impl<'p> Checker<'p> {
     }
 
     fn leave_function(&mut self, id: ExprId, value: Option<ExprId>) -> Type {
-        let Some(expected) = self.body().ret.clone() else {
+        let function = self.body().function.as_ref();
+        let Some(expected) = function.map(|function| function.ret.clone()) else {
             if let Some(value) = value {
                 self.infer_misplaced(value);
             }
@@ -764,36 +765,25 @@ impl<'p> Checker<'p> {
             Some((function, _)) => function.effects.clone(),
             None => self.solver.fresh_row(),
         };
-        let kind = BodyKind::Closure(wanted.and_then(|(_, reason)| reason));
-        self.bodies
-            .push(Body::function(kind, ret.clone(), row.clone()));
-        self.scopes.push(self.depth());
+        self.begin_function(Function {
+            kind: FunctionKind::Closure(wanted.and_then(|(_, reason)| reason)),
+            ret: ret.clone(),
+            ambient: row.clone(),
+        });
         for ((name, param), ty) in names.iter().zip(written).zip(&params) {
             self.bind_local(*name, param.name, ty.clone());
         }
         self.check(body, &ret);
-        self.scopes.pop();
-        self.bodies.pop();
+        let mut given: Vec<&Type> = params.iter().collect();
+        if wanted.is_some() {
+            given.push(&ret.ty);
+        }
+        self.end_function(&given);
 
         if wanted.is_none() {
             self.close_closure_row(&params, &row);
         }
         Type::function(params, ret.ty, row)
-    }
-
-    /// Ends the row of a closure whose body is checked. Without this, a call
-    /// under more effects would add them to the closure. A tail that a parameter
-    /// or something around the closure shares is not the closure's to end.
-    fn close_closure_row(&mut self, params: &[Type], row: &EffectRow) {
-        let mut shared = self.fixed_vars();
-        for param in params {
-            self.solver.add_free_vars(param, &mut shared);
-        }
-        let mut own = super::unify::FreeVars::default();
-        self.solver.add_free_row_vars(row, &mut own);
-        if own.rows.is_disjoint(&shared.rows) {
-            self.solver.close_row(row);
-        }
     }
 
     fn call(&mut self, id: ExprId, callee: ExprId, args: &[ExprId]) -> Type {
@@ -830,7 +820,7 @@ impl<'p> Checker<'p> {
         };
         let (name, places) = self.describe_callee(callee);
         self.arguments(id, &name, &function.params, &places, args);
-        self.perform_row(&function.effects, self.span(id));
+        self.perform_row(function.effects, self.span(id));
         *function.ret
     }
 
@@ -963,16 +953,8 @@ impl<'p> Checker<'p> {
                 unreachable!("the session knows no generic effect")
             }
         };
-        self.perform_row(&EffectRow::closed([def]), span);
+        self.perform_row(EffectRow::closed([def]), span);
         ret
-    }
-
-    /// Checks that the body around `span` may perform the effects of `row`.
-    fn perform_row(&mut self, row: &EffectRow, span: Span) {
-        let ambient = self.body().ambient.clone();
-        if let Err(error) = self.solver.include_row(row, &ambient) {
-            self.report_missing_effects(&error, span);
-        }
     }
 
     /// The place of the name that is part of an expression.
