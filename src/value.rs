@@ -129,6 +129,17 @@ impl From<i64> for JSValue {
     }
 }
 
+/// The text of an `f64`, which always has a point or an exponent, so that it
+/// never reads as an `i64`. `{}` would print `2.0` as `2`.
+pub(crate) fn float_text(f: f64) -> String {
+    if f.is_infinite() {
+        let sign = if f < 0.0 { "-" } else { "" };
+        format!("{sign}Infinity")
+    } else {
+        format!("{f:?}")
+    }
+}
+
 impl From<f64> for JSValue {
     fn from(f: f64) -> Self {
         JSValue::Float(f)

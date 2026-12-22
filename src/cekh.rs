@@ -22,7 +22,7 @@ use crate::error::{JSError, Result};
 use crate::object::{FunctionData, NativeFn, Object, ObjectKind, Property};
 use crate::runtime::Outcome;
 use crate::string_pool::{StrId, StringPool};
-use crate::value::{JSValue, ObjId};
+use crate::value::{JSValue, ObjId, float_text};
 use crate::{Handler, HandlerArena};
 
 /// Control - what we're currently evaluating
@@ -1787,19 +1787,7 @@ impl CEKH {
             JSValue::Bool(true) => "true".to_string(),
             JSValue::Bool(false) => "false".to_string(),
             JSValue::Int(n) => n.to_string(),
-            JSValue::Float(f) => {
-                if f.is_nan() {
-                    "NaN".to_string()
-                } else if f.is_infinite() {
-                    if f > 0.0 {
-                        "Infinity".to_string()
-                    } else {
-                        "-Infinity".to_string()
-                    }
-                } else {
-                    f.to_string()
-                }
-            }
+            JSValue::Float(f) => float_text(f),
             JSValue::String(str_id) => self.strings.get(str_id).unwrap_or("").to_string(),
             JSValue::Object(_) => "[object Object]".to_string(),
             JSValue::Array(_) => "[object Array]".to_string(),
@@ -2449,7 +2437,10 @@ fn truncate(f: f64) -> Result<i64> {
     if (-TWO_POW_63..TWO_POW_63).contains(&f) {
         Ok(f as i64)
     } else {
-        Err(JSError::Message(format!("{f:?} does not fit i64")))
+        Err(JSError::Message(format!(
+            "{} does not fit i64",
+            float_text(f)
+        )))
     }
 }
 

@@ -297,23 +297,8 @@ fn run(source: &str, fuel: Option<u64>, memory: Option<u64>) -> Result<()> {
 
 fn print_value(val: &JSValue, runtime: &Runtime) {
     match val {
-        JSValue::Unit => println!("()"),
-        JSValue::Bool(b) => println!("{}", b),
-        JSValue::Int(n) => println!("{}", n),
-        JSValue::Float(f) => {
-            if f.is_nan() {
-                println!("NaN");
-            } else if f.is_infinite() {
-                if *f > 0.0 {
-                    println!("Infinity");
-                } else {
-                    println!("-Infinity");
-                }
-            } else if f.fract() == 0.0 {
-                println!("{}", *f as i64);
-            } else {
-                println!("{}", f);
-            }
+        JSValue::Unit | JSValue::Bool(_) | JSValue::Int(_) | JSValue::Float(_) => {
+            println!("{}", runtime.interpreter.to_string(*val));
         }
         JSValue::String(str_id) => {
             if let Some(s) = runtime.interpreter.strings.get(*str_id) {
@@ -369,21 +354,8 @@ mod cli_tests {
 
 fn format_value(val: &JSValue, runtime: &Runtime) -> String {
     match val {
-        JSValue::Unit => "()".to_string(),
-        JSValue::Bool(b) => b.to_string(),
-        JSValue::Int(n) => n.to_string(),
-        JSValue::Float(f) => {
-            if f.is_nan() {
-                "NaN".to_string()
-            } else if f.is_infinite() {
-                if *f > 0.0 {
-                    "Infinity".to_string()
-                } else {
-                    "-Infinity".to_string()
-                }
-            } else {
-                f.to_string()
-            }
+        JSValue::Unit | JSValue::Bool(_) | JSValue::Int(_) | JSValue::Float(_) => {
+            runtime.interpreter.to_string(*val)
         }
         JSValue::String(str_id) => {
             if let Some(s) = runtime.interpreter.strings.get(*str_id) {

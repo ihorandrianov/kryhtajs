@@ -532,6 +532,10 @@ them:
 | `Gc!()` | `()` | Request a full garbage collection. |
 | `Snapshot!(key)` | string | Store the whole runtime and return `"saved"`; restoration sees `"restored"`. |
 
+A printed `f64` always has a point or an exponent, so `2.0` prints as `2.0` and
+`10.0 ** 16.0` as `1e16`. The special values print as `NaN`, `Infinity`, and
+`-Infinity`. The CLI prints a program result with the same rules.
+
 Each runtime effect takes the arguments that its row shows. A different count
 faults the fiber at the `perform`. The function passed to `Fork!` must declare
 no parameters.
