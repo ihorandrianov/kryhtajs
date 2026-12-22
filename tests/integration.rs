@@ -427,13 +427,13 @@ fn test_gc_effect_collects_and_resumes() {
 
 #[test]
 fn test_gc_preserves_globals() {
-    run_test_file(include_str!("fixtures/test_gc_globals.js"), "gc_globals");
+    run_test_file(include_str!("fixtures/test_gc_globals.vzl"), "gc_globals");
 }
 
 #[test]
 fn test_gc_preserves_fiber_results() {
     run_test_file(
-        include_str!("fixtures/test_gc_fiber_results.js"),
+        include_str!("fixtures/test_gc_fiber_results.vzl"),
         "gc_fiber_results",
     );
 }
@@ -460,7 +460,7 @@ fn test_gc_triggers_automatically() {
 
 #[test]
 fn test_fork_body_gets_fresh_scope() {
-    run_test_file(include_str!("fixtures/test_fork_scope.js"), "fork_scope");
+    run_test_file(include_str!("fixtures/test_fork_scope.vzl"), "fork_scope");
 }
 
 #[test]
@@ -528,7 +528,7 @@ fn test_handler_abort_replaces_catch() {
 #[test]
 fn test_fiber_failure_contained() {
     run_test_file(
-        include_str!("fixtures/test_fiber_failure_contained.js"),
+        include_str!("fixtures/test_fiber_failure_contained.vzl"),
         "fiber_failure_contained",
     );
 }
@@ -536,67 +536,67 @@ fn test_fiber_failure_contained() {
 #[test]
 fn test_join_failed_fiber_throws() {
     run_test_file(
-        include_str!("fixtures/test_join_failed_fiber.js"),
+        include_str!("fixtures/test_join_failed_fiber.vzl"),
         "join_failed_fiber",
     );
 }
 
 #[test]
 fn test_primitives() {
-    run_test_file(include_str!("fixtures/test_primitives.js"), "primitives");
+    run_test_file(include_str!("fixtures/test_primitives.vzl"), "primitives");
 }
 
 #[test]
 fn test_operators() {
-    run_test_file(include_str!("fixtures/test_operators.js"), "operators");
+    run_test_file(include_str!("fixtures/test_operators.vzl"), "operators");
 }
 
 #[test]
 fn test_variables() {
-    run_test_file(include_str!("fixtures/test_variables.js"), "variables");
+    run_test_file(include_str!("fixtures/test_variables.vzl"), "variables");
 }
 
 #[test]
 fn test_control_flow() {
     run_test_file(
-        include_str!("fixtures/test_control_flow.js"),
+        include_str!("fixtures/test_control_flow.vzl"),
         "control_flow",
     );
 }
 
 #[test]
 fn test_objects() {
-    run_test_file(include_str!("fixtures/test_objects.js"), "objects");
+    run_test_file(include_str!("fixtures/test_objects.vzl"), "objects");
 }
 
 #[test]
 fn test_math() {
-    run_test_file(include_str!("fixtures/test_math.js"), "math");
+    run_test_file(include_str!("fixtures/test_math.vzl"), "math");
 }
 
 #[test]
 fn test_functions() {
-    run_test_file(include_str!("fixtures/test_functions.js"), "functions");
+    run_test_file(include_str!("fixtures/test_functions.vzl"), "functions");
 }
 
 #[test]
 fn test_match() {
-    run_test_file(include_str!("fixtures/test_match.js"), "match");
+    run_test_file(include_str!("fixtures/test_match.vzl"), "match");
 }
 
 #[test]
-fn test_do() {
-    run_test_file(include_str!("fixtures/test_do.js"), "do");
+fn test_blocks() {
+    run_test_file(include_str!("fixtures/test_blocks.vzl"), "blocks");
 }
 
 #[test]
 fn test_effects() {
-    run_test_file(include_str!("fixtures/test_effects.js"), "effects");
+    run_test_file(include_str!("fixtures/test_effects.vzl"), "effects");
 }
 
 #[test]
 fn test_handlers() {
-    run_test_file(include_str!("fixtures/test_handlers.js"), "handlers");
+    run_test_file(include_str!("fixtures/test_handlers.vzl"), "handlers");
 }
 
 // Resuming an outer effect must run every frame up to the handler that
@@ -712,7 +712,7 @@ fn test_snapshot_round_trip_equivalence() {
     let dir = std::env::temp_dir().join("vuzol_snap_test");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("fibers.snap");
-    let source = include_str!("fixtures/test_snapshot_fibers.js")
+    let source = include_str!("fixtures/test_snapshot_fibers.vzl")
         .replace("__SNAP_PATH__", path.to_str().unwrap());
 
     let mut original = Runtime::new();

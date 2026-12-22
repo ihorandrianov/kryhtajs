@@ -91,7 +91,7 @@ fn main() -> Result<()> {
         Some("--record") => match (args.get(1), args.get(2)) {
             (Some(log), Some(script)) => record(log, script, fuel, memory),
             _ => {
-                eprintln!("Error: Usage: vuzol --record <file.vlog> <script.js>");
+                eprintln!("Error: Usage: vuzol --record <file.vlog> <script.vzl>");
                 std::process::exit(1);
             }
         },

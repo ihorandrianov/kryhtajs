@@ -7,7 +7,7 @@ fn resume_continues_a_snapshotted_run() {
     let dir = std::env::temp_dir().join("vuzol_cli_test");
     std::fs::create_dir_all(&dir).unwrap();
     let snap = dir.join("cli.snap");
-    let script = dir.join("job.js");
+    let script = dir.join("job.vzl");
     std::fs::write(
         &script,
         format!(
@@ -60,7 +60,7 @@ fn record_then_replay_reproduces_the_run() {
     let dir = std::env::temp_dir().join("vuzol_cli_test");
     std::fs::create_dir_all(&dir).unwrap();
     let log = dir.join("run.klog");
-    let script = dir.join("pure.js");
+    let script = dir.join("pure.vzl");
     std::fs::write(&script, "perform Print!(\"hi\"); 40 + 2").unwrap();
 
     let bin = env!("CARGO_BIN_EXE_vuzol");
@@ -99,7 +99,7 @@ fn replay_rejects_garbage_logs() {
 fn fuel_flag_works_in_any_position() {
     let dir = std::env::temp_dir().join("vuzol_cli_fuel");
     std::fs::create_dir_all(&dir).unwrap();
-    let script = dir.join("bounded.js");
+    let script = dir.join("bounded.vzl");
     std::fs::write(&script, "let mut x = 0; while x < 500 { x = x + 1; } x").unwrap();
 
     let bin = env!("CARGO_BIN_EXE_vuzol");
@@ -135,7 +135,7 @@ fn fuel_flag_works_in_any_position() {
 fn a_tuple_result_prints_as_a_tuple() {
     let dir = std::env::temp_dir().join("vuzol_cli_tuples");
     std::fs::create_dir_all(&dir).unwrap();
-    let script = dir.join("tuple.js");
+    let script = dir.join("tuple.vzl");
     let bin = env!("CARGO_BIN_EXE_vuzol");
 
     for (source, shown) in [
@@ -153,7 +153,7 @@ fn a_tuple_result_prints_as_a_tuple() {
 fn printing_shows_the_kind_of_a_number() {
     let dir = std::env::temp_dir().join("vuzol_cli_numbers");
     std::fs::create_dir_all(&dir).unwrap();
-    let script = dir.join("number.js");
+    let script = dir.join("number.vzl");
     let bin = env!("CARGO_BIN_EXE_vuzol");
 
     for (number, expected) in [

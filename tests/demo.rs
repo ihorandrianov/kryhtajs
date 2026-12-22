@@ -4,7 +4,7 @@ use vuzol::{JSValue, RunOutcome, Runtime};
 fn asteria_mission_runs_and_resumes() {
     let snapshot =
         std::env::temp_dir().join(format!("vuzol_asteria_demo_{}.snap", std::process::id()));
-    let source = include_str!("../examples/asteria_mission.js")
+    let source = include_str!("../examples/asteria_mission.vzl")
         .replace("asteria-mission.snap", snapshot.to_str().unwrap());
 
     let mut original = Runtime::new();

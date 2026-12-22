@@ -8,7 +8,7 @@
 //   - the entire mission checkpoints immediately before launch
 //
 // Run the original timeline:
-//   cargo run --bin vuzol examples/asteria_mission.js
+//   cargo run --bin vuzol examples/asteria_mission.vzl
 //
 // Resume the alternate timeline from the launch checkpoint:
 //   cargo run --bin vuzol -- --resume asteria-mission.snap
