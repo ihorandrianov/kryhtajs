@@ -24,6 +24,19 @@ fn assert_syntax_errors(sources: &[&str]) {
     }
 }
 
+fn assert_faults(cases: &[(&str, &str)]) {
+    for (source, expected) in cases {
+        let message = match run(source) {
+            Ok(value) => panic!("{source}: expected a fault, got {value:?}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            message.contains(expected),
+            "{source}: expected `{expected}`, got `{message}`"
+        );
+    }
+}
+
 fn granted(effect: &str) -> Runtime {
     let mut runtime = Runtime::new();
     runtime.grant(effect).unwrap();
@@ -219,4 +232,87 @@ fn a_wide_literal_survives_a_snapshot() {
     let call = restored.run_resumed().unwrap();
     let last = answer(&mut restored, call, HostValue::Unit);
     assert_eq!(done(last), JSValue::Int(PAST_F64));
+}
+
+#[test]
+fn a_cast_converts_between_the_number_kinds() {
+    assert_eq!(eval("7 as f64"), JSValue::Float(7.0));
+    assert_eq!(eval("7.0 as i64"), JSValue::Int(7));
+    assert_eq!(eval("7 as i64"), JSValue::Int(7));
+    assert_eq!(eval("7.5 as f64"), JSValue::Float(7.5));
+    assert_eq!(
+        eval("9007199254740993 as f64"),
+        JSValue::Float(9_007_199_254_740_992.0)
+    );
+}
+
+#[test]
+fn casting_to_i64_truncates_toward_zero() {
+    assert_eq!(eval("2.9 as i64"), JSValue::Int(2));
+    assert_eq!(eval("-2.9 as i64"), JSValue::Int(-2));
+    assert_eq!(eval("-0.5 as i64"), JSValue::Int(0));
+}
+
+#[test]
+fn casting_to_i64_faults_outside_its_range() {
+    // 2^63 is the first f64 past i64::MAX. -2^63 is i64::MIN and fits.
+    assert_eq!(
+        eval("-9223372036854775808.0 as i64"),
+        JSValue::Int(i64::MIN)
+    );
+    assert_eq!(
+        eval("9223372036854774784.0 as i64"),
+        JSValue::Int(9_223_372_036_854_774_784)
+    );
+    assert_faults(&[
+        ("9223372036854775808.0 as i64", "does not fit i64"),
+        ("9223372036854775807 as f64 as i64", "does not fit i64"),
+        ("-9223372036854777856.0 as i64", "does not fit i64"),
+    ]);
+}
+
+#[test]
+fn casting_nan_and_infinity_to_i64_faults() {
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut runtime = granted("Ask");
+        let call = pending(runtime.eval_hosted("perform Ask!() as i64").unwrap());
+        runtime.resume_with(call.id, HostValue::Float(value)).unwrap();
+        let error = runtime.run_hosted_continue().unwrap_err().to_string();
+        assert!(error.contains("does not fit i64"), "{value}: {error}");
+    }
+}
+
+#[test]
+fn a_cast_takes_a_number() {
+    assert_faults(&[
+        ("\"7\" as i64", "`as i64` takes a number, got string"),
+        ("true as f64", "`as f64` takes a number, got boolean"),
+        ("() as i64", "`as i64` takes a number, got unit"),
+    ]);
+}
+
+#[test]
+fn a_cast_binds_tighter_than_multiplication_and_looser_than_unary() {
+    assert_eq!(eval("0.5 * 3 as f64"), JSValue::Float(1.5));
+    assert_eq!(eval("7.9 * 1.5 as i64 as f64"), JSValue::Float(7.9));
+    assert_eq!(eval("-1.5 as i64"), JSValue::Int(-1));
+    assert_eq!(eval("let a = [1.5]; a[0] as i64 + 1"), JSValue::Int(2));
+    assert_eq!(eval("let f = () => 3; f() as f64"), JSValue::Float(3.0));
+}
+
+#[test]
+fn a_cast_names_i64_or_f64() {
+    assert_syntax_errors(&["1 as", "1 as i32", "1 as string", "1 as 2", "let as = 1;"]);
+    assert_eq!(eval("let i64 = 1; let f64 = 2; i64 + f64"), JSValue::Int(3));
+}
+
+#[test]
+fn a_cast_waiting_on_its_operand_survives_a_snapshot() {
+    let mut runtime = granted("Ask");
+    runtime.eval_hosted("perform Ask!() as i64 as f64").unwrap();
+    let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
+    let mut restored = Runtime::from_snapshot(&bytes).unwrap();
+    let call = restored.run_resumed().unwrap();
+    let last = answer(&mut restored, call, HostValue::Float(2.75));
+    assert_eq!(done(last), JSValue::Float(2.0));
 }
