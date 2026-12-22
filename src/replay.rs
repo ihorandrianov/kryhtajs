@@ -2,7 +2,7 @@
 //! in application order, so a run can be re-executed from source + log alone.
 
 use crate::error::{JSError, Result};
-use crate::host::{HostValue, RunOutcome};
+use crate::host::{HostPayload, HostValue, RunOutcome};
 use crate::runtime::{FiberId, FiberStatus};
 use crate::snapshot::{read_host_value, write_host_value, ByteReader, ByteWriter};
 use crate::storage::StorageRef;
@@ -10,7 +10,7 @@ use crate::storage::StorageRef;
 // Legacy wire identifier retained so logs created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub(crate) const LOG_MAGIC: &[u8; 4] = b"KRLG";
-pub(crate) const LOG_VERSION: u8 = 10;
+pub(crate) const LOG_VERSION: u8 = 11;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LogHeader {
@@ -268,13 +268,46 @@ pub(crate) fn host_value_bit_eq(a: &HostValue, b: &HostValue) -> bool {
         | (HostValue::Tuple(xs), HostValue::Tuple(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| host_value_bit_eq(x, y))
         }
-        (HostValue::Object(xs), HostValue::Object(ys)) => {
-            xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|((kx, x), (ky, y))| kx == ky && host_value_bit_eq(x, y))
+        (HostValue::Object(xs), HostValue::Object(ys)) => entries_bit_eq(xs, ys),
+        (
+            HostValue::Struct { name, fields },
+            HostValue::Struct {
+                name: other,
+                fields: others,
+            },
+        ) => name == other && entries_bit_eq(fields, others),
+        (
+            HostValue::Enum {
+                name,
+                variant,
+                payload,
+            },
+            HostValue::Enum {
+                name: other,
+                variant: other_variant,
+                payload: other_payload,
+            },
+        ) => name == other && variant == other_variant && payload_bit_eq(payload, other_payload),
+        (HostValue::Map(xs), HostValue::Map(ys)) => entries_bit_eq(xs, ys),
+        _ => false,
+    }
+}
+
+fn entries_bit_eq<K: PartialEq>(xs: &[(K, HostValue)], ys: &[(K, HostValue)]) -> bool {
+    xs.len() == ys.len()
+        && xs
+            .iter()
+            .zip(ys)
+            .all(|((kx, x), (ky, y))| kx == ky && host_value_bit_eq(x, y))
+}
+
+fn payload_bit_eq(a: &HostPayload, b: &HostPayload) -> bool {
+    match (a, b) {
+        (HostPayload::Unit, HostPayload::Unit) => true,
+        (HostPayload::Tuple(xs), HostPayload::Tuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| host_value_bit_eq(x, y))
         }
+        (HostPayload::Struct(xs), HostPayload::Struct(ys)) => entries_bit_eq(xs, ys),
         _ => false,
     }
 }
@@ -435,7 +468,7 @@ impl Runtime {
                         .map_err(|e| {
                             JSError::Message(format!("replay diverged at event {i}: {e}"))
                         })?;
-                    rt.apply_host_answer(FiberId(*call_id), answer);
+                    rt.apply_host_answer(FiberId(*call_id), answer)?;
                     unflushed_answers = true;
                 }
                 LogEvent::Continue => {

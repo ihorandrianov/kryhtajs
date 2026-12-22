@@ -48,7 +48,40 @@ pub enum HostValue {
     /// The empty tuple is `()`, so the runtime reads it as `Unit`.
     Tuple(Vec<HostValue>),
     Object(Vec<(String, HostValue)>),
+    /// The fields can come in any order. The runtime sends them in declaration
+    /// order.
+    Struct {
+        name: String,
+        fields: Vec<(String, HostValue)>,
+    },
+    /// `Option::Some(1)` has the name `Option` and the variant `Some`.
+    Enum {
+        name: String,
+        variant: String,
+        payload: HostPayload,
+    },
+    /// In insertion order.
+    Map(Vec<(HostKey, HostValue)>),
 }
+
+/// What a variant holds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostPayload {
+    Unit,
+    Tuple(Vec<HostValue>),
+    Struct(Vec<(String, HostValue)>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HostKey {
+    Bool(bool),
+    Int(i64),
+    Str(String),
+}
+
+/// How deep values can nest at the boundary. Snapshots and logs refuse to read
+/// a deeper one.
+pub(crate) const MAX_DEPTH: u32 = 256;
 
 /// Deep-convert a runtime value into a self-contained host value.
 /// Functions, handlers, and continuations cannot cross the boundary;
@@ -131,16 +164,15 @@ fn convert_all_out(
 }
 
 /// Materialize a host value into the runtime's arenas.
-pub fn from_host_value(interp: &mut CEKH, hv: &HostValue) -> JSValue {
-    match hv {
+pub fn from_host_value(interp: &mut CEKH, hv: &HostValue) -> Result<JSValue> {
+    Ok(match hv {
         HostValue::Unit => JSValue::Unit,
         HostValue::Bool(b) => JSValue::Bool(*b),
         HostValue::Int(i) => JSValue::Int(*i),
         HostValue::Float(f) => JSValue::Float(*f),
         HostValue::Str(s) => JSValue::String(interp.strings.intern(s)),
         HostValue::Array(items) => {
-            let elements: Vec<JSValue> =
-                items.iter().map(|el| from_host_value(interp, el)).collect();
+            let elements = convert_all_in(interp, items)?;
             let mut obj = Object::array();
             if let ObjectKind::Array(data) = &mut obj.kind {
                 data.elements = elements;
@@ -150,24 +182,35 @@ pub fn from_host_value(interp: &mut CEKH, hv: &HostValue) -> JSValue {
         }
         HostValue::Tuple(items) if items.is_empty() => JSValue::Unit,
         HostValue::Tuple(items) => {
-            let elements = items.iter().map(|el| from_host_value(interp, el)).collect();
+            let elements = convert_all_in(interp, items)?;
             let id = interp.objects.alloc(Object::tuple(elements));
             JSValue::Tuple(ObjId(id.index() as u32))
         }
         HostValue::Object(pairs) => {
-            let values: Vec<(String, JSValue)> = pairs
-                .iter()
-                .map(|(k, v)| (k.clone(), from_host_value(interp, v)))
-                .collect();
             let mut obj = Object::new();
-            for (k, v) in values {
-                let key = interp.strings.intern(&k);
-                obj.set(key, v);
+            for (name, value) in pairs {
+                let value = from_host_value(interp, value)?;
+                obj.set(interp.strings.intern(name), value);
             }
             let id = interp.objects.alloc(obj);
             JSValue::Object(ObjId(id.index() as u32))
         }
-    }
+        HostValue::Struct { .. } | HostValue::Enum { .. } | HostValue::Map(_) => {
+            return Err(JSError::Message(
+                "host boundary: structs, enums and maps cannot cross yet".to_string(),
+            ));
+        }
+    })
+}
+
+fn convert_all_in<'a>(
+    interp: &mut CEKH,
+    values: impl IntoIterator<Item = &'a HostValue>,
+) -> Result<Vec<JSValue>> {
+    values
+        .into_iter()
+        .map(|value| from_host_value(interp, value))
+        .collect()
 }
 
 #[cfg(test)]
@@ -186,7 +229,7 @@ mod tests {
             HostValue::Float(2.5),
             HostValue::Str("hello".to_string()),
         ] {
-            let js = from_host_value(interp, &hv);
+            let js = from_host_value(interp, &hv).unwrap();
             assert_eq!(to_host_value(interp, js).unwrap(), hv);
         }
     }
@@ -202,7 +245,7 @@ mod tests {
             ),
             ("ok".to_string(), HostValue::Bool(false)),
         ]);
-        let js = from_host_value(interp, &hv);
+        let js = from_host_value(interp, &hv).unwrap();
         assert_eq!(to_host_value(interp, js).unwrap(), hv);
     }
 

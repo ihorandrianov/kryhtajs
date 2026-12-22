@@ -17,7 +17,7 @@ use crate::error::{FaultKind, JSError, Result};
 use crate::fuel::Meters;
 use crate::gc::GC;
 use crate::handler::{Handler, HandlerArena};
-use crate::host::HostValue;
+use crate::host::{HostKey, HostPayload, HostValue};
 use crate::map::{MapData, MapKey};
 use crate::object::{
     ArrayData, BoundFunctionData, EnumData, FunctionData, NativeFn, Object, ObjectKind, Property,
@@ -283,27 +283,115 @@ pub(crate) fn write_host_value(w: &mut ByteWriter, v: &HostValue) {
         }
         HostValue::Object(pairs) => {
             w.u8(7);
-            w.u32(pairs.len() as u32);
-            for (key, value) in pairs {
-                w.str_(key);
-                write_host_value(w, value);
-            }
+            write_host_fields(w, pairs);
         }
         HostValue::Tuple(items) => {
             w.u8(8);
-            w.u32(items.len() as u32);
-            for item in items {
-                write_host_value(w, item);
+            write_seq_host_values(w, items);
+        }
+        HostValue::Struct { name, fields } => {
+            w.u8(9);
+            w.str_(name);
+            write_host_fields(w, fields);
+        }
+        HostValue::Enum {
+            name,
+            variant,
+            payload,
+        } => {
+            w.u8(10);
+            w.str_(name);
+            w.str_(variant);
+            match payload {
+                HostPayload::Unit => w.u8(0),
+                HostPayload::Tuple(items) => {
+                    w.u8(1);
+                    write_seq_host_values(w, items);
+                }
+                HostPayload::Struct(fields) => {
+                    w.u8(2);
+                    write_host_fields(w, fields);
+                }
+            }
+        }
+        HostValue::Map(entries) => {
+            w.u8(11);
+            w.u32(entries.len() as u32);
+            for (key, value) in entries {
+                match key {
+                    HostKey::Bool(b) => {
+                        w.u8(0);
+                        w.bool_(*b);
+                    }
+                    HostKey::Int(n) => {
+                        w.u8(1);
+                        w.i64(*n);
+                    }
+                    HostKey::Str(s) => {
+                        w.u8(2);
+                        w.str_(s);
+                    }
+                }
+                write_host_value(w, value);
             }
         }
     }
 }
 
+fn write_host_fields(w: &mut ByteWriter, fields: &[(String, HostValue)]) {
+    w.u32(fields.len() as u32);
+    for (name, value) in fields {
+        w.str_(name);
+        write_host_value(w, value);
+    }
+}
+
+fn read_host_fields(r: &mut ByteReader, depth: u32) -> Result<Vec<(String, HostValue)>> {
+    read_host_list(r, |r| Ok((r.str_()?, read_host_value_at(r, depth + 1)?)))
+}
+
+fn read_host_list<T>(
+    r: &mut ByteReader,
+    mut item: impl FnMut(&mut ByteReader) -> Result<T>,
+) -> Result<Vec<T>> {
+    let n = r.u32()? as usize;
+    let mut items = Vec::with_capacity(n.min(1 << 16));
+    for _ in 0..n {
+        items.push(item(r)?);
+    }
+    Ok(items)
+}
+
+fn read_host_payload(r: &mut ByteReader, depth: u32) -> Result<HostPayload> {
+    Ok(match r.u8()? {
+        0 => HostPayload::Unit,
+        1 => HostPayload::Tuple(read_host_list(r, |r| read_host_value_at(r, depth + 1))?),
+        2 => HostPayload::Struct(read_host_fields(r, depth)?),
+        tag => {
+            return Err(JSError::Message(format!(
+                "snapshot: bad host payload tag {tag}"
+            )));
+        }
+    })
+}
+
+fn read_host_key(r: &mut ByteReader) -> Result<HostKey> {
+    Ok(match r.u8()? {
+        0 => HostKey::Bool(r.bool_()?),
+        1 => HostKey::Int(r.i64()?),
+        2 => HostKey::Str(r.str_()?),
+        tag => {
+            return Err(JSError::Message(format!(
+                "snapshot: bad host key tag {tag}"
+            )));
+        }
+    })
+}
+
 /// Recursion guard for `read_host_value`: this is the codec's only
 /// recursive decoder, so a crafted snapshot of nested Array/Object tags
-/// (~5 bytes per level) could otherwise overflow the stack. Real values
-/// can't get this deep — cycles are rejected at the host boundary.
-const MAX_HOST_VALUE_DEPTH: u32 = 256;
+/// (~5 bytes per level) could otherwise overflow the stack.
+const MAX_HOST_VALUE_DEPTH: u32 = crate::host::MAX_DEPTH;
 
 pub(crate) fn read_host_value(r: &mut ByteReader) -> Result<HostValue> {
     read_host_value_at(r, 0)
@@ -333,16 +421,19 @@ fn read_host_value_at(r: &mut ByteReader, depth: u32) -> Result<HostValue> {
                 HostValue::Tuple(items)
             }
         }
-        7 => {
-            let n = r.u32()? as usize;
-            let mut pairs = Vec::with_capacity(n.min(1 << 16));
-            for _ in 0..n {
-                let key = r.str_()?;
-                let value = read_host_value_at(r, depth + 1)?;
-                pairs.push((key, value));
-            }
-            HostValue::Object(pairs)
-        }
+        7 => HostValue::Object(read_host_fields(r, depth)?),
+        9 => HostValue::Struct {
+            name: r.str_()?,
+            fields: read_host_fields(r, depth)?,
+        },
+        10 => HostValue::Enum {
+            name: r.str_()?,
+            variant: r.str_()?,
+            payload: read_host_payload(r, depth)?,
+        },
+        11 => HostValue::Map(read_host_list(r, |r| {
+            Ok((read_host_key(r)?, read_host_value_at(r, depth + 1)?))
+        })?),
         tag => {
             return Err(JSError::Message(format!(
                 "snapshot: bad host value tag {tag}"
@@ -3798,6 +3889,7 @@ mod tests {
                     HostValue::Bool(true),
                     HostValue::Array(vec![HostValue::Str("nested".to_string())]),
                     HostValue::Object(vec![("k".to_string(), HostValue::Unit)]),
+                    host_kinds(),
                 ],
             },
         );
@@ -3814,8 +3906,33 @@ mod tests {
                 HostValue::Bool(true),
                 HostValue::Array(vec![HostValue::Str("nested".to_string())]),
                 HostValue::Object(vec![("k".to_string(), HostValue::Unit)]),
+                host_kinds(),
             ]
         );
+    }
+
+    /// One of each struct, enum payload and map key.
+    fn host_kinds() -> HostValue {
+        let variant = |payload| HostValue::Enum {
+            name: "E".to_string(),
+            variant: "V".to_string(),
+            payload,
+        };
+        let field = |value| vec![("f".to_string(), value)];
+        HostValue::Struct {
+            name: "S".to_string(),
+            fields: field(HostValue::Map(vec![
+                (HostKey::Bool(true), variant(HostPayload::Unit)),
+                (
+                    HostKey::Int(-1),
+                    variant(HostPayload::Tuple(vec![HostValue::Int(1)])),
+                ),
+                (
+                    HostKey::Str("k".to_string()),
+                    variant(HostPayload::Struct(field(HostValue::Unit))),
+                ),
+            ])),
+        }
     }
 
     #[test]

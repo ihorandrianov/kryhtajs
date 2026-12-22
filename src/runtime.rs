@@ -599,13 +599,13 @@ impl Runtime {
                 w.append(&event, steps)?;
             }
         }
-        self.apply_host_answer(fiber_id, &value);
-        Ok(())
+        self.apply_host_answer(fiber_id, &value)
     }
 
-    pub(crate) fn apply_host_answer(&mut self, fiber_id: FiberId, value: &HostValue) {
-        let v = crate::host::from_host_value(&mut self.interpreter, value);
+    pub(crate) fn apply_host_answer(&mut self, fiber_id: FiberId, value: &HostValue) -> Result<()> {
+        let v = crate::host::from_host_value(&mut self.interpreter, value)?;
         self.unblock_fiber(fiber_id, v);
+        Ok(())
     }
 
     /// Pending-call derivation (single source of truth — never stored).
