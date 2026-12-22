@@ -364,6 +364,21 @@ fn a_brace_without_a_name_opens_a_block() {
 }
 
 #[test]
+#[ignore = "the next commit"]
+fn a_brace_without_a_name_is_no_struct() {
+    let literal = "a struct literal is written `Point { x: 1 }`";
+    let pattern = "a struct pattern is written `Point { x }`";
+    assert_syntax_errors(&[
+        ("{ a: 1 }", literal),
+        ("let o = { a: 1 };", literal),
+        ("let o = { \"a\": 1 };", literal),
+        ("let f = |x| { a: x };", literal),
+        ("match 1 { {a} => a, _ => 1 }", pattern),
+        ("match 1 { [{a: 1}] => 1, _ => 1 }", pattern),
+    ]);
+}
+
+#[test]
 fn a_range_counts_up_to_its_end() {
     let sum = |head: &str| format!("let n = 3; let mut s = 0; for i in {head} {{ s = s * 10 + i; }} s");
     for (head, expected) in [
