@@ -158,8 +158,232 @@ impl Diagnostic {
 
     /// The diagnostic as text for a terminal, with the source lines it points
     /// at. `source` must be the text that was checked.
-    pub fn render(&self, _file_name: &str, _source: &str) -> String {
-        todo!()
+    pub fn render(&self, file_name: &str, source: &str) -> String {
+        let at = LineCol::of(source, self.primary.span.start);
+        let excerpt = Excerpt::new(self, source);
+        let margin = " ".repeat(excerpt.number_width());
+        let mut out = format!(
+            "{}[{}]: {}\n{margin}--> {file_name}:{}:{}\n{margin} |\n",
+            self.severity(),
+            self.code,
+            self.message,
+            at.line,
+            at.column
+        );
+        excerpt.write(&mut out);
+        if !self.help.is_empty() {
+            out.push_str(&format!("{margin} |\n"));
+        }
+        for help in &self.help {
+            out.push_str(&format!("{margin} = help: {help}\n"));
+        }
+        out
+    }
+}
+
+/// How many columns a tab takes. The excerpt shows spaces in its place.
+const TAB_WIDTH: usize = 4;
+
+/// The part of a label that lies on one line, in display columns.
+#[derive(Debug, Clone, Copy)]
+struct Mark<'a> {
+    /// Index of the line, from 0.
+    line: usize,
+    start: usize,
+    /// Greater than `start`.
+    end: usize,
+    symbol: char,
+    text: &'a str,
+}
+
+/// The source lines that a diagnostic points at.
+struct Excerpt<'a> {
+    lines: Vec<&'a str>,
+    /// Never empty, in the order of their lines.
+    marks: Vec<Mark<'a>>,
+}
+
+impl<'a> Excerpt<'a> {
+    fn new(diagnostic: &'a Diagnostic, source: &'a str) -> Self {
+        let lines: Vec<&str> = source
+            .split('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect();
+        let mut marks = marks(&diagnostic.primary, '^', source, &lines);
+        for label in &diagnostic.secondary {
+            marks.extend(self::marks(label, '-', source, &lines));
+        }
+        marks.sort_by_key(|mark| mark.line);
+        Self { lines, marks }
+    }
+
+    fn number_width(&self) -> usize {
+        let last = self.marks.last().map_or(0, |mark| mark.line);
+        (last + 1).to_string().len()
+    }
+
+    fn write(&self, out: &mut String) {
+        let width = self.number_width();
+        let mut previous: Option<usize> = None;
+        for marks in self.marks.chunk_by(|a, b| a.line == b.line) {
+            let line = marks[0].line;
+            match previous.map(|previous| line - previous) {
+                Some(2) => self.write_line(line - 1, out),
+                Some(3..) => out.push_str("...\n"),
+                _ => {}
+            }
+            self.write_line(line, out);
+            for row in rows_below(marks) {
+                out.push_str(&format!("{:width$} | {}\n", "", row.trim_end()));
+            }
+            previous = Some(line);
+        }
+    }
+
+    fn write_line(&self, line: usize, out: &mut String) {
+        let width = self.number_width();
+        let text: String = self.lines[line].chars().map(shown).collect();
+        let row = format!("{:>width$} | {text}", line + 1);
+        out.push_str(row.trim_end());
+        out.push('\n');
+    }
+}
+
+/// A label on several lines marks the first and the last one, and its text
+/// stands at the last.
+fn marks<'a>(label: &'a Label, symbol: char, source: &str, lines: &[&str]) -> Vec<Mark<'a>> {
+    let start = position(source, label.span.start.0 as usize);
+    // The end is exclusive. A label that ends in a line break ends on the line
+    // before it.
+    let covered = label.span.text(source).trim_end();
+    let end = position(source, label.span.start.0 as usize + covered.len());
+    let mark = |line: usize, from: usize, to: usize, text: &'a str| {
+        let columns = |bytes: usize| {
+            let bytes = bytes.min(lines[line].len());
+            lines[line][..bytes].chars().map(columns).sum::<usize>()
+        };
+        let start = columns(from);
+        Mark {
+            line,
+            start,
+            end: columns(to).max(start + 1),
+            symbol,
+            text,
+        }
+    };
+    if start.0 == end.0 {
+        return vec![mark(start.0, start.1, end.1, &label.text)];
+    }
+    let last = lines[end.0];
+    let indent = last.len() - last.trim_start().len();
+    vec![
+        mark(start.0, start.1, lines[start.0].len(), ""),
+        mark(end.0, indent, end.1, &label.text),
+    ]
+}
+
+/// The index of the line that holds the byte at `offset`, and the bytes of
+/// that line before it.
+fn position(source: &str, offset: usize) -> (usize, usize) {
+    let before = &source[..offset];
+    let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+    (before.matches('\n').count(), offset - line_start)
+}
+
+/// The underlines of one line and the texts that hang from them.
+fn rows_below(marks: &[Mark]) -> Vec<String> {
+    let mut underline = Row::default();
+    // The primary label is drawn last, so it stays whole where labels overlap.
+    for symbol in ['-', '^'] {
+        for mark in marks.iter().filter(|mark| mark.symbol == symbol) {
+            for column in mark.start..mark.end {
+                underline.put(column, symbol);
+            }
+        }
+    }
+
+    let mut hanging: Vec<&Mark> = marks.iter().filter(|mark| !mark.text.is_empty()).collect();
+    hanging.sort_by_key(|mark| mark.start);
+    let beside = hanging.pop_if(|last| marks.iter().all(|mark| mark.end <= last.end));
+    if let Some(mark) = beside {
+        underline.write(mark.end + 1, mark.text);
+    }
+
+    let mut rows = vec![underline.0];
+    if !hanging.is_empty() {
+        rows.push(stems(&hanging).0);
+    }
+    while let Some(mark) = hanging.pop() {
+        let mut row = stems(&hanging);
+        row.write(mark.start, mark.text);
+        rows.push(row.0);
+    }
+    rows
+}
+
+fn stems(marks: &[&Mark]) -> Row {
+    let mut row = Row::default();
+    for mark in marks {
+        row.put(mark.start, '|');
+    }
+    row
+}
+
+/// A line of the drawing, where every character is one column wide.
+#[derive(Default)]
+struct Row(String);
+
+impl Row {
+    fn put(&mut self, column: usize, symbol: char) {
+        self.pad_to(column);
+        let mut chars: Vec<char> = self.0.chars().collect();
+        if column < chars.len() {
+            chars[column] = symbol;
+        } else {
+            chars.push(symbol);
+        }
+        self.0 = chars.into_iter().collect();
+    }
+
+    /// Writes `text` at `column` and drops what stood there and after it.
+    fn write(&mut self, column: usize, text: &str) {
+        self.pad_to(column);
+        self.0 = self.0.chars().take(column).collect();
+        self.0.push_str(text);
+    }
+
+    fn pad_to(&mut self, column: usize) {
+        let missing = column.saturating_sub(self.0.chars().count());
+        self.0.extend(std::iter::repeat_n(' ', missing));
+    }
+}
+
+/// What the excerpt prints for a character of the source.
+fn shown(c: char) -> String {
+    match c {
+        '\t' => " ".repeat(TAB_WIDTH),
+        // A source file must not control the terminal.
+        c if c.is_control() => char::REPLACEMENT_CHARACTER.to_string(),
+        c => c.to_string(),
+    }
+}
+
+/// How many terminal columns [`shown`] takes. This covers combining marks, East
+/// Asian wide characters and emoji, not every rule of Unicode.
+fn columns(c: char) -> usize {
+    match c {
+        '\t' => TAB_WIDTH,
+        '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}' => 0,
+        '\u{1100}'..='\u{115f}'
+        | '\u{2e80}'..='\u{a4cf}'
+        | '\u{ac00}'..='\u{d7a3}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{fe30}'..='\u{fe6f}'
+        | '\u{ff00}'..='\u{ff60}'
+        | '\u{ffe0}'..='\u{ffe6}'
+        | '\u{1f300}'..='\u{1faff}'
+        | '\u{20000}'..='\u{3fffd}' => 2,
+        _ => 1,
     }
 }
 
