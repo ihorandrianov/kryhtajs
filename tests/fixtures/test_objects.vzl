@@ -44,7 +44,7 @@ let t9 = obj9["data"].items["count"] == 5;
 
 // Empty array
 let arr1 = [];
-let t10 = arr1.length == 0;
+let t10 = arr1.len() == 0;
 
 // Array with elements
 let arr2 = [1, 2, 3, 4, 5];

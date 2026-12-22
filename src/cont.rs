@@ -5,6 +5,7 @@
 
 use crate::arena::{Arena, ArenaId};
 use crate::ast::{BinaryOp, Block, ExprId, UnaryOp};
+use crate::builtins::Method;
 use crate::env::EnvId;
 use crate::string_pool::StrId;
 use crate::value::{JSValue, ObjId};
@@ -18,6 +19,13 @@ pub type ContId = ArenaId<Kont>;
 pub enum SequenceKind {
     Array,
     Tuple,
+}
+
+/// What a call runs once its arguments are evaluated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Callee {
+    Value(JSValue),
+    Method { receiver: JSValue, method: Method },
 }
 
 /// Continuation frame - what to do when we have a value
@@ -211,9 +219,18 @@ pub enum Kont {
         k: ContId,
     },
 
+    /// `receiver.name(args)` - evaluating the receiver
+    ReceiverK {
+        name: StrId,
+        args_start: u32,
+        args_count: u16,
+        env: EnvId,
+        k: ContId,
+    },
+
     /// Evaluating arguments - have callee, collecting args
     ArgsK {
-        callee: JSValue,
+        callee: Callee,
         done: Vec<JSValue>,
         args_start: u32,
         args_idx: u16,
@@ -347,6 +364,7 @@ impl Kont {
             | Kont::RangeEndK { k, .. }
             | Kont::RangeBodyK { k, .. }
             | Kont::CalleeK { k, .. }
+            | Kont::ReceiverK { k, .. }
             | Kont::ArgsK { k, .. }
             | Kont::ReturnK { k, .. }
             | Kont::ReturnExprK { k, .. }

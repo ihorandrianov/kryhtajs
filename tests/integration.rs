@@ -983,8 +983,8 @@ fn reading_a_property_of_a_non_object_faults() {
 
 #[test]
 fn string_length_counts_characters() {
-    assert_eq!(run_js("\"abc\".length").unwrap(), JSValue::Int(3));
-    assert_eq!(run_js("\"h\u{e9}llo\".length").unwrap(), JSValue::Int(5));
+    assert_eq!(run_js("\"abc\".len()").unwrap(), JSValue::Int(3));
+    assert_eq!(run_js("\"h\u{e9}llo\".len()").unwrap(), JSValue::Int(5));
 }
 
 #[test]
@@ -1010,15 +1010,11 @@ fn array_reads_take_an_integer_index_in_range() {
 }
 
 #[test]
-fn array_writes_append_at_the_end_and_fault_past_it() {
-    assert_eq!(
-        run_js("let a = [1, 2]; a[2] = 3; a.length == 3 && a[2] == 3").unwrap(),
-        JSValue::Bool(true)
-    );
+fn array_writes_take_an_integer_index_in_range() {
     assert_faults_with(&[
         (
-            "let a = [1, 2]; a[3] = 1",
-            "index 3 is out of range for an array of length 2",
+            "let a = [1, 2]; a[2] = 1",
+            "index 2 is out of range for an array of length 2",
         ),
         (
             "let a = [1, 2]; a[-1] = 1",
@@ -1073,9 +1069,9 @@ fn arrays_have_no_named_properties() {
 }
 
 #[test]
-fn array_length_and_index_writes_still_work() {
+fn array_len_and_index_writes_work() {
     assert_eq!(
-        run_js("let a = [1, 2]; a[0] = 7; a[2] = 9; a.length == 3 && a[0] == 7 && a[2] == 9")
+        run_js("let a = [1, 2]; a[0] = 7; a.push(9); a.len() == 3 && a[0] == 7 && a[2] == 9")
             .unwrap(),
         JSValue::Bool(true)
     );
@@ -1295,7 +1291,7 @@ fn underscore_cannot_be_read() {
 #[test]
 fn lists_of_65535_entries_still_parse() {
     let n = OVER_LIST_LIMIT - 1;
-    let array = format!("[{}].length == 65535", listed(n, |_| "0".to_string()));
+    let array = format!("[{}].len() == 65535", listed(n, |_| "0".to_string()));
     assert_eq!(run_js(&array).unwrap(), JSValue::Bool(true));
     let call = format!(
         "fn f({}) {{ p65534 }} f({})",

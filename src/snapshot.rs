@@ -9,8 +9,9 @@ use crate::ast::{
     AstArena, BinaryOp, Block, EffectClause, Expr, ExprId, MatchArm, Pattern, PatternField, PatternId,
     PropEntry, Stmt, StmtId, UnaryOp,
 };
+use crate::builtins::Method;
 use crate::cekh::{CEKH, Control};
-use crate::cont::{ContArena, Kont, SequenceKind};
+use crate::cont::{Callee, ContArena, Kont, SequenceKind};
 use crate::env::{Env, EnvArena, EnvId};
 use crate::error::{JSError, Result};
 use crate::fuel::Meters;
@@ -769,6 +770,39 @@ fn read_sequence_kind(r: &mut ByteReader) -> Result<SequenceKind> {
     })
 }
 
+fn write_callee(w: &mut ByteWriter, callee: Callee) {
+    match callee {
+        Callee::Value(value) => {
+            w.u8(0);
+            write_value(w, value);
+        }
+        Callee::Method { receiver, method } => {
+            w.u8(1);
+            write_value(w, receiver);
+            w.u8(method as u8);
+        }
+    }
+}
+
+fn read_callee(r: &mut ByteReader) -> Result<Callee> {
+    Ok(match r.u8()? {
+        0 => Callee::Value(read_value(r)?),
+        1 => Callee::Method {
+            receiver: read_value(r)?,
+            method: read_method(r)?,
+        },
+        tag => return Err(JSError::Message(format!("snapshot: bad callee tag {tag}"))),
+    })
+}
+
+fn read_method(r: &mut ByteReader) -> Result<Method> {
+    Ok(match r.u8()? {
+        0 => Method::Push,
+        1 => Method::Len,
+        tag => return Err(JSError::Message(format!("snapshot: bad method tag {tag}"))),
+    })
+}
+
 fn write_kont(w: &mut ByteWriter, k: &Kont) {
     match k {
         Kont::Halt => w.u8(0),
@@ -905,6 +939,20 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
         }
+        Kont::ReceiverK {
+            name,
+            args_start,
+            args_count,
+            env,
+            k,
+        } => {
+            w.u8(47);
+            w.u32(name.0);
+            w.u32(*args_start);
+            w.u16(*args_count);
+            w.u32(env.index() as u32);
+            w.u32(k.index() as u32);
+        }
         Kont::ArgsK {
             callee,
             done,
@@ -915,7 +963,7 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
             k,
         } => {
             w.u8(26);
-            write_value(w, *callee);
+            write_callee(w, *callee);
             write_seq_values(w, done);
             w.u32(*args_start);
             w.u16(*args_idx);
@@ -1229,7 +1277,7 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
             k: ContId::new(r.u32()?),
         },
         26 => Kont::ArgsK {
-            callee: read_value(r)?,
+            callee: read_callee(r)?,
             done: read_seq_values(r)?,
             args_start: r.u32()?,
             args_idx: r.u16()?,
@@ -1352,6 +1400,13 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
         },
         40 => Kont::HandleWithK {
             body: ExprId(r.u32()?),
+            env: EnvId::new(r.u32()?),
+            k: ContId::new(r.u32()?),
+        },
+        47 => Kont::ReceiverK {
+            name: StrId(r.u32()?),
+            args_start: r.u32()?,
+            args_count: r.u16()?,
             env: EnvId::new(r.u32()?),
             k: ContId::new(r.u32()?),
         },
@@ -1935,7 +1990,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 12;
+pub const VERSION: u8 = 13;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();
@@ -2278,21 +2333,33 @@ mod tests {
     fn kont_round_trips() {
         use crate::cont::Kont;
 
-        let k = Kont::ArgsK {
-            callee: crate::JSValue::Function(crate::ObjId(2)),
-            done: vec![crate::JSValue::Int(1)],
-            args_start: 5,
-            args_idx: 1,
-            args_count: 2,
-            env: crate::EnvId::new(0),
-            k: crate::ContId::new(0),
-        };
-        let mut w = ByteWriter::new();
-        write_kont(&mut w, &k);
-        let bytes = w.finish();
-        let mut r = ByteReader::new(&bytes);
-        assert_eq!(read_kont(&mut r).unwrap(), k);
-        assert!(r.is_at_end());
+        for callee in [
+            Callee::Value(JSValue::Function(ObjId(2))),
+            Callee::Method {
+                receiver: JSValue::Array(ObjId(2)),
+                method: Method::Push,
+            },
+            Callee::Method {
+                receiver: JSValue::String(StrId(1)),
+                method: Method::Len,
+            },
+        ] {
+            let k = Kont::ArgsK {
+                callee,
+                done: vec![JSValue::Int(1)],
+                args_start: 5,
+                args_idx: 1,
+                args_count: 2,
+                env: EnvId::new(0),
+                k: ContId::new(0),
+            };
+            let mut w = ByteWriter::new();
+            write_kont(&mut w, &k);
+            let bytes = w.finish();
+            let mut r = ByteReader::new(&bytes);
+            assert_eq!(read_kont(&mut r).unwrap(), k);
+            assert!(r.is_at_end());
+        }
     }
 
     #[test]
@@ -2819,8 +2886,15 @@ mod tests {
                 env,
                 k,
             },
+            Kont::ReceiverK {
+                name,
+                args_start: 3,
+                args_count: 4,
+                env,
+                k,
+            },
             Kont::ArgsK {
-                callee: JSValue::Function(ObjId(2)),
+                callee: Callee::Value(JSValue::Function(ObjId(2))),
                 done: vec![JSValue::Int(1)],
                 args_start: 5,
                 args_idx: 1,
@@ -2926,7 +3000,7 @@ mod tests {
             Kont::HandleWithK { body: e3, env, k },
         ];
 
-        assert_eq!(variants.len(), 36, "expected all 36 Kont variants covered");
+        assert_eq!(variants.len(), 37, "expected all 37 Kont variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();

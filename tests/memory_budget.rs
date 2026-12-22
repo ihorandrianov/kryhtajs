@@ -31,7 +31,7 @@ fn array_push_loop_pauses_at_the_budget() {
     let mut rt = Runtime::new();
     rt.set_memory_limit(Some(MB)).unwrap();
     let outcome = rt
-        .eval_hosted("let a = []; let mut i = 0; while true { a[i] = i; i = i + 1; }")
+        .eval_hosted("let a = []; let mut i = 0; while true { a.push(i); i = i + 1; }")
         .unwrap();
     assert!(matches!(outcome, RunOutcome::OutOfMemory { .. }));
 }
@@ -62,7 +62,7 @@ fn raise_and_resume_completes_a_bounded_program() {
     let outcome = rt
         .eval_hosted(
             "let a = []; let mut i = 0;\n\
-             while i < 100000 { a[i] = i; i = i + 1; }\n\
+             while i < 100000 { a.push(i); i = i + 1; }\n\
              i",
         )
         .unwrap();
@@ -120,7 +120,7 @@ fn plain_run_reports_out_of_memory_as_error() {
 fn no_limit_means_no_enforcement() {
     let mut rt = Runtime::new();
     let v = rt
-        .eval("let a = []; let mut i = 0; while i < 1000 { a[i] = i; i = i + 1; } i")
+        .eval("let a = []; let mut i = 0; while i < 1000 { a.push(i); i = i + 1; } i")
         .unwrap();
     assert_eq!(v, vuzol::value::JSValue::Int(1000));
 }
@@ -132,7 +132,7 @@ fn oom_paused_run_survives_a_snapshot_round_trip() {
     let outcome = rt
         .eval_hosted(
             "let a = []; let mut i = 0;\n\
-             while i < 100000 { a[i] = i; i = i + 1; }\n\
+             while i < 100000 { a.push(i); i = i + 1; }\n\
              i",
         )
         .unwrap();

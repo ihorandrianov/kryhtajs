@@ -1,8 +1,42 @@
 //! Builtin functions and constants, named by paths such as `Math::floor`.
 
+use crate::arity::Arity;
 use crate::error::{JSError, Result};
 use crate::object::NativeFn;
-use crate::value::JSValue;
+use crate::value::{JSValue, Kind};
+
+/// A builtin that is called on a value, as in `xs.push(1)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Method {
+    Push,
+    Len,
+}
+
+impl Method {
+    /// The method that a value of kind `receiver` has under `name`.
+    pub(crate) fn lookup(receiver: Kind, name: &str) -> Option<Self> {
+        match (receiver, name) {
+            (Kind::Array, "push") => Some(Method::Push),
+            (Kind::Array | Kind::String, "len") => Some(Method::Len),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Method::Push => "push",
+            Method::Len => "len",
+        }
+    }
+
+    pub(crate) fn arity(self) -> Arity {
+        match self {
+            Method::Push => Arity::Exactly(1),
+            Method::Len => Arity::Exactly(0),
+        }
+    }
+}
 
 /// The builtin that `scope::name` stands for.
 pub(crate) fn lookup_path(scope: &str, name: &str) -> Option<JSValue> {

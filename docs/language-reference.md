@@ -198,9 +198,9 @@ route.selected = true;
 
 let scores = [81, 82, 0];
 scores[2] = 75;
-scores[3] = 90;
+scores.push(90);
 
-route.metrics.distance + scores[1] + scores.length
+route.metrics.distance + scores[1] + scores.len()
 ```
 
 An object literal writes a key, a colon, and a value for each entry. A key is
@@ -212,17 +212,23 @@ an empty object.
 Properties can be read and written with `object.name` or `object[key]`. The
 key must be a string, and any other key faults. Reading a missing property
 faults and names it, as in `` object has no property `speed` ``. Reading a
-property of a number, boolean, string, or `()` faults too. The one exception
-is `.length` on a string, which counts its characters.
+property of any other kind of value faults too, as in
+`` array has no property `label` ``.
 
-An array index must be an `i64`. Reads take an index from `0` to the length
-minus one, and anything else faults, as in
-`index 5 is out of range for an array of length 3`. Writing at the length
-appends one element, and writing further out faults, so an array has no
-holes. `.length` reads the element count. An array has no other named
-property. Reading one faults with `` array has no property `label` ``, and
-writing any, `.length` included, faults with
-`` cannot set property `label` of an array ``.
+An array index must be an `i64` from `0` to the length minus one, for a read
+and for a write. Anything else faults, as in
+`index 5 is out of range for an array of length 3`.
+
+Arrays and strings have methods:
+
+- `xs.push(value)` adds one element at the end of an array and returns `()`.
+- `xs.len()` counts the elements of an array.
+- `s.len()` counts the characters of a string.
+
+A call to any other method faults, as in
+`` array has no method `pop` ``. A method is not a property, so `xs.len`
+without the parentheses faults. On an object, `object.name(..)` calls the
+function that the property holds.
 
 Functions have no properties. Writing one faults, as in
 `` cannot set property `label` of a function ``.
@@ -239,8 +245,8 @@ let timeout = match config {
 timeout
 ```
 
-Objects and arrays have identity: equality compares references, not their
-contents.
+Two names can refer to one object or one array, and a change through one of them
+shows through the other. `==` does not compare objects or arrays.
 
 ## Functions
 
@@ -367,10 +373,9 @@ Operators, from lower to higher precedence:
 | Prefix | `-`, `!` |
 | Access and call | `.`, `[]`, `()` |
 
-Assignment groups to the right and has the assigned value as its value. The
-other binary operators group to the left. A cast binds looser than a sign, so
+The binary operators group to the left. A cast binds looser than a sign, so
 `-1 as f64` is `-1.0`. The left side of an assignment is a variable, a
-property, or an index.
+property, or an index. An assignment has the value `()`.
 
 Operators never convert their operands. An operand of the wrong kind faults
 the fiber, and the message names the operator or the kinds involved:
@@ -394,11 +399,12 @@ the fiber, and the message names the operator or the kinds involved:
 - `<`, `<=`, `>`, and `>=` take two `i64`, two `f64`, or two strings. Strings
   compare by Unicode code point, so `"10" < "9"` is `true`.
 - `==` and `!=` take two values of the same kind. Numbers compare by value,
-  strings by content, and tuples element by element. Objects, arrays,
-  functions, handlers, and continuations compare by identity. Values of
-  different kinds fault instead of comparing unequal: `1 == "1"` faults with
+  strings by content, and tuples element by element. Values of different kinds
+  fault instead of comparing unequal: `1 == "1"` faults with
   `cannot compare i64 with string`. `() == ()` is `true`, and `() == 0`
-  faults with `cannot compare unit with i64`.
+  faults with `cannot compare unit with i64`. Objects, arrays, functions,
+  handlers, and continuations have no `==`, so `[1] == [1]` faults with
+  `cannot compare array with array`.
 
 ```vuzol
 let total = 2 + 3;
@@ -787,7 +793,8 @@ for these `0.1` limitations:
 - `struct` and `enum` are not built. Until then an absent value is modeled
   with object keys, such as `{ok}` against `{err}`. Do not use `()` for it.
 - String escapes are retained rather than decoded.
-- There are no modules, imports, methods, or string interpolation.
+- There are no modules, imports, or string interpolation, and a program cannot
+  define methods.
 
 These behaviors are documented so programs can avoid depending on them.
 Tightening them may be intentionally breaking before `1.0`.

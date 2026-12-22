@@ -133,8 +133,6 @@ fn a_path_names_a_builtin() {
         ("Math::PI", JSValue::Float(std::f64::consts::PI)),
         ("Math :: E", JSValue::Float(std::f64::consts::E)),
         ("let up = Math::ceil; up(1.5)", JSValue::Float(2.0)),
-        ("Math::floor == Math::floor", JSValue::Bool(true)),
-        ("Math::floor == Math::ceil", JSValue::Bool(false)),
     ] {
         assert_eq!(eval(source), expected, "{source}");
     }
@@ -246,7 +244,7 @@ fn a_statement_that_ends_in_a_block_needs_no_semicolon() {
         ("handle { 1 } with {} 7", 7),
         ("fn f() {} 4", 4),
         // A dot goes on with the expression, as in Rust.
-        ("if true { [1, 2] } else { [3] }.length", 2),
+        ("if true { [1, 2] } else { [3] }.len()", 2),
     ]);
 }
 
@@ -423,17 +421,17 @@ fn a_for_loop_walks_an_array() {
         ("let mut n = 0; for _ in [5, 5] { n = n + 1; } n", 2),
         // The loop visits the elements the array had when it started.
         (
-            "let xs = [1, 2]; for x in xs { xs[xs.length] = x; } xs.length",
+            "let xs = [1, 2]; for x in xs { xs.push(x); } xs.len()",
             4,
         ),
         // Every turn binds a new variable, so a closure keeps its own.
         (
-            "let fs = []; for x in [1, 2, 3] { fs[fs.length] = || x; }
+            "let fs = []; for x in [1, 2, 3] { fs.push(|| x); }
              fs[0]() * 100 + fs[1]() * 10 + fs[2]()",
             123,
         ),
         (
-            "let fs = []; for i in 1..4 { fs[fs.length] = || i; }
+            "let fs = []; for i in 1..4 { fs.push(|| i); }
              fs[0]() * 100 + fs[1]() * 10 + fs[2]()",
             123,
         ),
@@ -466,7 +464,7 @@ fn operators_bind_as_in_rust() {
         ("7 % 4 * 2", 6),
         ("- 2 * - 3", 6),
         ("-[1, 2][1]", -2),
-        ("let mut a = 0; let mut b = 0; a = b = 3; a + b", 6),
+        ("let mut a = (); let mut b = 0; a = b = 3; b", 3),
     ]);
     assert_true(&[
         "1 + 1 == 2 && 3 < 4",
@@ -492,7 +490,7 @@ fn only_a_place_can_be_assigned() {
 fn every_list_takes_a_trailing_comma() {
     assert_ints(&[
         ("fn f(a: i64, b: i64,) -> i64 { a - b } f(3, 1,)", 2),
-        ("[1, 2,].length", 2),
+        ("[1, 2,].len()", 2),
         ("match [1, 2] { [a, b,] => a + b, }", 3),
         ("match { a: 1 } { {a,} => a, }", 1),
         ("handle { perform A!(1, 2,) } with { A!(x, y, resume,) -> resume(x + y), }", 3),

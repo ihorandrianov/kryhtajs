@@ -59,6 +59,21 @@ pub(crate) enum Kind {
     Continuation,
 }
 
+impl Kind {
+    /// Whether `==` compares values of this kind by content.
+    pub(crate) fn is_primitive(self) -> bool {
+        match self {
+            Kind::Unit | Kind::Boolean | Kind::I64 | Kind::F64 | Kind::String => true,
+            Kind::Object
+            | Kind::Array
+            | Kind::Tuple
+            | Kind::Function
+            | Kind::Handler
+            | Kind::Continuation => false,
+        }
+    }
+}
+
 impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

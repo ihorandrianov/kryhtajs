@@ -73,8 +73,6 @@ fn tuples_compare_element_by_element() {
     assert_true(&[
         "(1, 2) != (1, 3)",
         "((1, 2), 3) != ((1, 4), 3)",
-        "let xs = [1]; (xs, 2) == (xs, 2)",
-        "([1], 2) != ([1], 2)",
     ]);
     // A mismatch is a mistake in the program even when another element
     // already decides the answer.

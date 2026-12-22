@@ -17,8 +17,8 @@ use crate::arity::Arity;
 use crate::ast::{
     AstArena, BinaryOp, Block, Expr, ExprId, Pattern, PatternId, Stmt, StmtId, UnaryOp,
 };
-use crate::builtins::{call_native, lookup_path};
-use crate::cont::{ContArena, ContId, Kont, SequenceKind};
+use crate::builtins::{Method, call_native, lookup_path};
+use crate::cont::{Callee, ContArena, ContId, Kont, SequenceKind};
 use crate::env::{EnvArena, EnvId};
 use crate::error::{JSError, Result};
 use crate::object::{FunctionData, Object, ObjectKind, Property};
@@ -435,13 +435,30 @@ impl CEKH {
                 args_start,
                 args_count,
             } => {
-                self.control = Control::Expr(callee);
-                self.cont = self.conts.alloc(Kont::CalleeK {
-                    args_start,
-                    args_count,
-                    env: self.env,
-                    k: self.cont,
-                });
+                let (env, k) = (self.env, self.cont);
+                let (operand, frame) = match ast.get_expr(callee) {
+                    Some(Expr::Member { object, property }) => (
+                        object,
+                        Kont::ReceiverK {
+                            name: property,
+                            args_start,
+                            args_count,
+                            env,
+                            k,
+                        },
+                    ),
+                    _ => (
+                        callee,
+                        Kont::CalleeK {
+                            args_start,
+                            args_count,
+                            env,
+                            k,
+                        },
+                    ),
+                };
+                self.control = Control::Expr(operand);
+                self.cont = self.conts.alloc(frame);
             }
 
             Expr::Closure {
@@ -775,7 +792,7 @@ impl CEKH {
                 if !self.envs.assign(env, name, val) {
                     return Err(self.name_fault("cannot assign to undeclared name", name));
                 }
-                self.control = Control::Value(val);
+                self.control = Control::Value(JSValue::Unit);
                 self.cont = k;
             }
 
@@ -796,7 +813,7 @@ impl CEKH {
 
             Kont::AssignMemberValK { obj, property, k } => {
                 self.set_property(obj, property, val)?;
-                self.control = Control::Value(val);
+                self.control = Control::Value(JSValue::Unit);
                 self.cont = k;
             }
 
@@ -824,7 +841,7 @@ impl CEKH {
 
             Kont::AssignIndexValK { obj, key, k } => {
                 self.set_index(obj, key, val)?;
-                self.control = Control::Value(val);
+                self.control = Control::Value(JSValue::Unit);
                 self.cont = k;
             }
 
@@ -931,23 +948,17 @@ impl CEKH {
                 args_count,
                 env,
                 k,
+            } => self.start_args(Callee::Value(val), (args_start, args_count), env, k, ast)?,
+
+            Kont::ReceiverK {
+                name,
+                args_start,
+                args_count,
+                env,
+                k,
             } => {
-                if args_count == 0 {
-                    self.call_function(val, Vec::new(), k, ast)?;
-                } else {
-                    let args = ast.get_expr_list(args_start, args_count);
-                    self.control = Control::Expr(args[0]);
-                    self.env = env;
-                    self.cont = self.conts.alloc(Kont::ArgsK {
-                        callee: val,
-                        done: Vec::with_capacity(args_count as usize),
-                        args_start,
-                        args_idx: 1,
-                        args_count,
-                        env,
-                        k,
-                    });
-                }
+                let callee = self.member_callee(val, name)?;
+                self.start_args(callee, (args_start, args_count), env, k, ast)?;
             }
 
             Kont::ArgsK {
@@ -962,7 +973,7 @@ impl CEKH {
                 done.push(val);
 
                 if args_idx >= args_count {
-                    self.call_function(callee, done, k, ast)?;
+                    self.call(callee, done, k, ast)?;
                 } else {
                     let args = ast.get_expr_list(args_start, args_count);
                     self.control = Control::Expr(args[args_idx as usize]);
@@ -1242,6 +1253,106 @@ impl CEKH {
         }
     }
 
+    /// Evaluates the arguments of a call to `callee`, or calls it at once when
+    /// there are none.
+    fn start_args(
+        &mut self,
+        callee: Callee,
+        (args_start, args_count): (u32, u16),
+        env: EnvId,
+        k: ContId,
+        ast: &AstArena,
+    ) -> Result<()> {
+        let Some(first) = ast.get_expr_list(args_start, args_count).first() else {
+            return self.call(callee, Vec::new(), k, ast);
+        };
+        self.control = Control::Expr(*first);
+        self.env = env;
+        self.cont = self.conts.alloc(Kont::ArgsK {
+            callee,
+            done: Vec::with_capacity(args_count as usize),
+            args_start,
+            args_idx: 1,
+            args_count,
+            env,
+            k,
+        });
+        Ok(())
+    }
+
+    /// What `receiver.name(..)` calls: the function in a property of an
+    /// object, or a builtin method of any other value.
+    fn member_callee(&self, receiver: JSValue, name: StrId) -> Result<Callee> {
+        if let JSValue::Object(_) = receiver {
+            return self.get_property(receiver, name).map(Callee::Value);
+        }
+        Method::lookup(receiver.kind(), self.name_text(name))
+            .map(|method| Callee::Method { receiver, method })
+            .ok_or_else(|| {
+                self.name_fault(&format!("{} has no method", receiver.kind()), name)
+            })
+    }
+
+    fn call(
+        &mut self,
+        callee: Callee,
+        args: Vec<JSValue>,
+        k: ContId,
+        ast: &AstArena,
+    ) -> Result<()> {
+        match callee {
+            Callee::Value(value) => self.call_function(value, args, k, ast),
+            Callee::Method { receiver, method } => {
+                self.control = Control::Value(self.call_method(receiver, method, &args)?);
+                self.cont = k;
+                Ok(())
+            }
+        }
+    }
+
+    fn call_method(
+        &mut self,
+        receiver: JSValue,
+        method: Method,
+        args: &[JSValue],
+    ) -> Result<JSValue> {
+        method
+            .arity()
+            .check(args.len(), || format!("`{}`", method.name()))?;
+        match (method, receiver) {
+            (Method::Push, JSValue::Array(id)) => {
+                self.array_elements_mut(id)?.push(args[0]);
+                self.array_growth_bytes += crate::heap::PER_ENTRY;
+                Ok(JSValue::Unit)
+            }
+            (Method::Len, JSValue::Array(id)) => length_value(self.array_elements(id)?.len()),
+            (Method::Len, JSValue::String(id)) => {
+                let text = self
+                    .strings
+                    .get(id)
+                    .ok_or(JSError::InternalError("dangling string id"))?;
+                length_value(text.chars().count())
+            }
+            _ => Err(JSError::InternalError("a method of another kind of value")),
+        }
+    }
+
+    fn array_elements(&self, id: ObjId) -> Result<&Vec<JSValue>> {
+        self.objects
+            .get(id.into_arena_id())
+            .and_then(Object::as_array)
+            .map(|data| &data.elements)
+            .ok_or(JSError::InternalError("array value without array data"))
+    }
+
+    fn array_elements_mut(&mut self, id: ObjId) -> Result<&mut Vec<JSValue>> {
+        self.objects
+            .get_mut(id.into_arena_id())
+            .and_then(Object::as_array_mut)
+            .map(|data| &mut data.elements)
+            .ok_or(JSError::InternalError("array value without array data"))
+    }
+
     fn call_function(
         &mut self,
         callee: JSValue,
@@ -1407,9 +1518,9 @@ impl CEKH {
         }
     }
 
-    /// `==` and `!=`. Values of different kinds fault instead of comparing
-    /// unequal, and so do tuples of different lengths. Match patterns use
-    /// `strict_equals`, which does not fault.
+    /// `==` and `!=` on primitives and tuples of them. Other values fault, and
+    /// so do values of different kinds and tuples of different lengths. Match
+    /// patterns use `same_primitive`, which does not fault.
     fn equals(&self, left: JSValue, right: JSValue) -> Result<bool> {
         let mut equal = true;
         // A program can nest tuples deeper than the native stack allows.
@@ -1428,8 +1539,10 @@ impl CEKH {
                     )));
                 }
                 pairs.extend(l.iter().copied().zip(r.iter().copied()).rev());
+            } else if left.kind().is_primitive() {
+                equal &= same_primitive(left, right);
             } else {
-                equal &= self.strict_equals(left, right);
+                return Err(compare_fault(left, right));
             }
         }
         Ok(equal)
@@ -1457,41 +1570,14 @@ impl CEKH {
     }
 
     fn get_property(&self, obj: JSValue, property: StrId) -> Result<JSValue> {
-        let obj_id = match obj {
-            JSValue::Object(id) | JSValue::Array(id) | JSValue::Function(id) => id,
-            JSValue::String(text) if self.is_length(property) => {
-                let text = self
-                    .strings
-                    .get(text)
-                    .ok_or(JSError::InternalError("dangling string id"))?;
-                return length_value(text.chars().count());
-            }
-            _ => return Err(self.property_fault(obj, property)),
-        };
-
-        let object = self
-            .objects
-            .get(obj_id.into_arena_id())
-            .ok_or(JSError::InternalError("Invalid object"))?;
-
-        if let ObjectKind::Array(ref data) = object.kind {
-            debug_assert!(
-                object.properties.is_empty(),
-                "set_property refuses named writes on arrays"
-            );
-            if self.is_length(property) {
-                return length_value(data.elements.len());
-            }
+        let JSValue::Object(id) = obj else {
             return Err(self.property_fault(obj, property));
-        }
-
-        object
+        };
+        self.objects
+            .get(id.into_arena_id())
+            .ok_or(JSError::InternalError("Invalid object"))?
             .get(property)
             .ok_or_else(|| self.property_fault(obj, property))
-    }
-
-    fn is_length(&self, property: StrId) -> bool {
-        self.strings.get(property) == Some("length")
     }
 
     fn property_fault(&self, obj: JSValue, property: StrId) -> JSError {
@@ -1540,15 +1626,8 @@ impl CEKH {
             }
             _ => return Err(index_fault(obj)),
         };
-        let arr = self
-            .objects
-            .get(arr_id.into_arena_id())
-            .ok_or(JSError::InternalError("Invalid object"))?;
-        let ObjectKind::Array(data) = &arr.kind else {
-            return Err(JSError::InternalError("array value without array data"));
-        };
-        let len = data.elements.len();
-        Ok(data.elements[array_slot(key, len, len)?])
+        let elements = self.array_elements(arr_id)?;
+        Ok(elements[array_slot(key, elements.len())?])
     }
 
     fn set_index(&mut self, obj: JSValue, key: JSValue, value: JSValue) -> Result<()> {
@@ -1559,21 +1638,9 @@ impl CEKH {
             }
             _ => return Err(index_fault(obj)),
         };
-        let arr = self
-            .objects
-            .get_mut(arr_id.into_arena_id())
-            .ok_or(JSError::InternalError("Invalid object"))?;
-        let ObjectKind::Array(data) = &mut arr.kind else {
-            return Err(JSError::InternalError("array value without array data"));
-        };
-        let len = data.elements.len();
-        let slot = array_slot(key, len, len + 1)?;
-        if slot == len {
-            data.elements.push(value);
-            self.array_growth_bytes += crate::heap::PER_ENTRY;
-        } else {
-            data.elements[slot] = value;
-        }
+        let elements = self.array_elements_mut(arr_id)?;
+        let slot = array_slot(key, elements.len())?;
+        elements[slot] = value;
         Ok(())
     }
 
@@ -1591,27 +1658,6 @@ impl CEKH {
             JSValue::Function(_) | JSValue::Native(_) => "[object Function]".to_string(),
             JSValue::Continuation(..) => "[cont Continuation]".to_string(),
             JSValue::Handler(_) => "[handler Handler]".to_string(),
-        }
-    }
-
-    fn strict_equals(&self, a: JSValue, b: JSValue) -> bool {
-        debug_assert!(
-            !matches!((a, b), (JSValue::Tuple(_), JSValue::Tuple(_))),
-            "`equals` walks tuples, and no pattern literal is a tuple"
-        );
-        match (a, b) {
-            (JSValue::Unit, JSValue::Unit) => true,
-            (JSValue::Bool(a), JSValue::Bool(b)) => a == b,
-            (JSValue::Int(a), JSValue::Int(b)) => a == b,
-            (JSValue::Float(a), JSValue::Float(b)) => a == b,
-            (JSValue::String(a), JSValue::String(b)) => a == b,
-            (JSValue::Object(a), JSValue::Object(b)) => a == b,
-            (JSValue::Array(a), JSValue::Array(b)) => a == b,
-            (JSValue::Function(a), JSValue::Function(b)) => a == b,
-            (JSValue::Native(a), JSValue::Native(b)) => a == b,
-            (JSValue::Continuation(a, ..), JSValue::Continuation(b, ..)) => a == b,
-            (JSValue::Handler(a), JSValue::Handler(b)) => a == b,
-            _ => false,
         }
     }
 
@@ -1681,7 +1727,7 @@ impl CEKH {
 
             Pattern::Literal(expr_id) => {
                 let lit_val = self.eval_literal(expr_id, ast)?;
-                if self.strict_equals(val, lit_val) {
+                if same_primitive(val, lit_val) {
                     Ok(Some(HashMap::new()))
                 } else {
                     Ok(None)
@@ -2060,6 +2106,19 @@ impl CEKH {
                 env,
                 k: new_k,
             },
+            Kont::ReceiverK {
+                name,
+                args_start,
+                args_count,
+                env,
+                ..
+            } => Kont::ReceiverK {
+                name,
+                args_start,
+                args_count,
+                env,
+                k: new_k,
+            },
             Kont::ArgsK {
                 callee,
                 done,
@@ -2285,10 +2344,8 @@ fn arithmetic(
     }
 }
 
-/// The array slot that `key` names, if it lies in `0..limit`. Reads pass the
-/// length as the limit. Writes pass the length plus one, so writing at the
-/// length appends and there are no holes.
-fn array_slot(key: JSValue, len: usize, limit: usize) -> Result<usize> {
+/// The slot that `key` names in an array of length `len`.
+fn array_slot(key: JSValue, len: usize) -> Result<usize> {
     let JSValue::Int(index) = key else {
         return Err(JSError::Message(format!(
             "array index must be an i64, got {}",
@@ -2297,7 +2354,7 @@ fn array_slot(key: JSValue, len: usize, limit: usize) -> Result<usize> {
     };
     usize::try_from(index)
         .ok()
-        .filter(|slot| *slot < limit)
+        .filter(|slot| *slot < len)
         .ok_or_else(|| {
             JSError::Message(format!(
                 "index {index} is out of range for an array of length {len}"
@@ -2323,6 +2380,18 @@ fn object_key(key: JSValue) -> Result<StrId> {
 
 fn index_fault(obj: JSValue) -> JSError {
     JSError::Message(format!("cannot index {}", obj.kind()))
+}
+
+/// Whether two primitives are of one kind and equal. Any other pair is not.
+fn same_primitive(a: JSValue, b: JSValue) -> bool {
+    match (a, b) {
+        (JSValue::Unit, JSValue::Unit) => true,
+        (JSValue::Bool(a), JSValue::Bool(b)) => a == b,
+        (JSValue::Int(a), JSValue::Int(b)) => a == b,
+        (JSValue::Float(a), JSValue::Float(b)) => a == b,
+        (JSValue::String(a), JSValue::String(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn compare_fault(left: JSValue, right: JSValue) -> JSError {

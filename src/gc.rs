@@ -218,7 +218,7 @@ impl GC {
             return;
         };
 
-        use crate::cont::Kont;
+        use crate::cont::{Callee, Kont};
         match kont {
             Kont::Halt => {}
 
@@ -305,7 +305,7 @@ impl GC {
                 self.work_list.push(WorkItem::Cont(k));
             }
 
-            Kont::CalleeK { env, k, .. } => {
+            Kont::CalleeK { env, k, .. } | Kont::ReceiverK { env, k, .. } => {
                 self.work_list.push(WorkItem::Env(env));
                 self.work_list.push(WorkItem::Cont(k));
             }
@@ -317,7 +317,10 @@ impl GC {
                 k,
                 ..
             } => {
-                self.work_list.push(WorkItem::Value(callee));
+                self.work_list.push(WorkItem::Value(match callee {
+                    Callee::Value(value) => value,
+                    Callee::Method { receiver, .. } => receiver,
+                }));
                 self.live_cost += crate::heap::PER_ENTRY * done.len() as u64;
                 for v in done {
                     self.work_list.push(WorkItem::Value(v));
