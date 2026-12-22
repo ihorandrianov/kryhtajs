@@ -16,7 +16,6 @@ use crate::replay::{LogEvent, LogHeader, LogMode, LogWriter};
 use crate::span::LineCol;
 use crate::storage::StorageRef;
 use crate::string_pool::{StrId, StringPool};
-use crate::surface::Declaration;
 use crate::value::{JSValue, ObjId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -374,19 +373,20 @@ impl Runtime {
         let program =
             Parser::with_state(source, self.interpreter.strings.clone(), self.ast.clone())?
                 .parse_program()?;
-        for (stmt, declaration) in program.surface.declarations() {
-            let word = match declaration {
-                Declaration::Struct(_) => "struct",
-                Declaration::Enum(_) => "enum",
-                Declaration::Effect(_) => continue,
-            };
-            let start = program.surface.stmt(stmt).span.start;
+        let mut types = self.interpreter.types.clone();
+        let declared = types.declare(&program.strings, &program.surface);
+        let first_error = declared
+            .errors
+            .iter()
+            .min_by_key(|error| error.name.span.start);
+        if let Some(error) = first_error {
             return Err(JSError::syntax(
-                format!("`{word}` declarations are not supported yet"),
-                LineCol::of(source, start),
+                error.message(&program.strings),
+                LineCol::of(source, error.name.span.start),
             ));
         }
         self.interpreter.strings = program.strings;
+        self.interpreter.types = types;
         self.ast = program.arena;
         Ok(())
     }

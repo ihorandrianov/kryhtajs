@@ -583,12 +583,12 @@ fn effect_declarations_change_nothing_at_run_time() {
 }
 
 #[test]
-fn running_a_struct_or_enum_declaration_is_an_error() {
+fn a_program_with_a_wrong_declaration_does_not_run() {
     let mut runtime = Runtime::new();
     runtime.eval("let kept = 1;").unwrap();
     for (source, message, line, column) in [
-        ("struct P { x: i64 } kept", "`struct` declarations are not supported yet", 1, 1),
-        ("let a = 2;\n enum E { A, B(i64) }", "`enum` declarations are not supported yet", 2, 2),
+        ("struct P { x: i64, x: i64 } kept", "the field `x` is already declared", 1, 20),
+        ("let a = 2;\n enum Vec { A, B(i64) }", "`Vec` is a built-in name", 2, 7),
     ] {
         let error = syntax_error(source);
         assert_eq!(error.message, message);

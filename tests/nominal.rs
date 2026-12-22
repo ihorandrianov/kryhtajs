@@ -23,7 +23,6 @@ fn assert_faults(cases: &[(&str, &str)]) {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_program_declares_structs_and_enums() {
     for source in [
         "struct Empty {}",
@@ -37,7 +36,6 @@ fn a_program_declares_structs_and_enums() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_wrong_declaration_is_refused_where_it_stands() {
     assert_faults(&[
         (
@@ -85,7 +83,6 @@ fn a_wrong_declaration_is_refused_where_it_stands() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_type_name_is_taken_for_the_life_of_a_runtime() {
     let mut runtime = Runtime::new();
     runtime.eval("struct A {}").unwrap();
@@ -97,7 +94,6 @@ fn a_type_name_is_taken_for_the_life_of_a_runtime() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_program_that_is_refused_declares_nothing() {
     let mut runtime = Runtime::new();
     for source in ["struct A {} struct B { x: i64, x: i64 }", "struct A {} let = 1;"] {
@@ -107,7 +103,6 @@ fn a_program_that_is_refused_declares_nothing() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_snapshot_carries_the_declared_types() {
     let mut runtime = Runtime::new();
     runtime

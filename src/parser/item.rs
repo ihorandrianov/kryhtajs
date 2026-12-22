@@ -242,6 +242,12 @@ impl Parser<'_> {
         let variants = self.comma_list(&Token::RBrace, "}", |parser| {
             let name = parser.name("a variant name")?;
             let payload = if parser.eat(&Token::LParen)? {
+                if parser.check(&Token::RParen) {
+                    let parens = parser.previous_span;
+                    return Err(
+                        parser.error_at(parens, "a variant without values has no parentheses")
+                    );
+                }
                 Payload::Tuple(parser.comma_list(&Token::RParen, ")", Self::ty)?)
             } else if parser.eat(&Token::LBrace)? {
                 Payload::Struct(parser.fields()?)
