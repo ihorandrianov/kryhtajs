@@ -9,8 +9,10 @@ later. Blocks, functions, closures, and `match` are written as in Rust. The
 [language reference](docs/language-reference.md) describes the syntax and the
 semantics.
 
-Type annotations and effect rows are part of the syntax. The interpreter
-parses them and does not check them yet.
+Types and effects can be checked before a program runs. `vuzol --check file.vzl`
+prints every mistake with its source line and exits with 1, or prints nothing
+and exits with 0. The check does not cover objects, handlers, `Fork`, `Join`,
+and declared types yet, and a normal run does not use it.
 
 ## CEKH machine
 
@@ -30,6 +32,7 @@ later. Algebraic effects are built on that.
 cargo build --bin vuzol
 cargo run --bin vuzol           # REPL
 cargo run --bin vuzol file.vzl  # Run file
+cargo run --bin vuzol -- --check file.vzl  # Check types and effects, run nothing
 ```
 
 The Asteria mission demo uses most of the language and checkpoints itself

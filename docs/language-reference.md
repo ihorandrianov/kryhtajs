@@ -16,8 +16,10 @@ the embedding host.
 A source file ends in `.vzl` by convention. The CLI runs a file with any
 name.
 
-Programs are checked while they run. Types, `mut`, and effect rows are parsed
-and recorded, but nothing checks a program against them yet. See
+`vuzol --check file.vzl` checks types, `mut`, and effects without running the
+program. It prints each mistake to stderr and exits with 1, or prints nothing
+and exits with 0. A match arm that can never match is only a warning. A normal
+run does not check a program first. It finds a mistake when it gets there. See
 [Types](#types).
 
 ## First program
@@ -153,9 +155,9 @@ total + named
 
 - `let` creates a binding and requires an initializer, so `let x;` is a
   syntax error. It binds one name.
-- `let mut` marks a binding that the program assigns to. The interpreter does
-  not check it yet, so an assignment to a binding without `mut` still runs. Do
-  not rely on that.
+- `let mut` marks a binding that the program assigns to. Only `vuzol --check`
+  reports an assignment to a binding without `mut`. A run accepts it. Do not
+  rely on that.
 - The type after the name is optional.
 - A function declaration binds its name in the enclosing block when execution
   reaches it, so a function is not visible above its declaration or outside
@@ -727,8 +729,11 @@ deterministic and auditable.
 
 ## Types
 
-A program can state its types, and the interpreter parses them, records them,
-and then ignores them. A wrong annotation changes nothing yet.
+A program can state its types. `vuzol --check` holds the program to them, and
+a run ignores them, so a wrong annotation changes nothing there. The check
+infers the types of variables and closures, and a `fn` has to state its own. It
+reports object literals, field access, `handle`, `handler`, `Fork`, `Join`,
+`struct`, `enum`, and `effect` as not supported yet.
 
 ```vuzol
 fn twice<T, effect E>(value: T, f: fn(T) -> T / E) -> T / E {
@@ -789,7 +794,8 @@ for these `0.1` limitations:
 
 - Source semantics and public Rust APIs are not frozen.
 - Snapshot and replay formats are versioned but do not yet have migrations.
-- Types, effect rows, and `mut` are not checked.
+- Types, effect rows, and `mut` are checked only by `vuzol --check`, and it does
+  not cover the whole language yet.
 - `struct` and `enum` are not built. Until then an absent value is modeled
   with object keys, such as `{ok}` against `{err}`. Do not use `()` for it.
 - String escapes are retained rather than decoded.
