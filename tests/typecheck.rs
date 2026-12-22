@@ -1403,6 +1403,8 @@ mod unsupported {
         assert_unsupported("fn f(x: Map<str, i64>) {}", &["Map<str, i64>"]);
         assert_unsupported("fn f(x: Fiber<i64>) {}", &["Fiber<i64>"]);
         assert_unsupported("match 1 { {a} => a, _ => 1 }", &["{a}"]);
+        assert_unsupported("|x| x.y", &["y"]);
+        assert_unsupported("|x| { x.y = 1; }", &["y"]);
     }
 
     #[test]
