@@ -53,10 +53,12 @@ Semicolons are optional in many statement positions, but Vuzol does not
 implement JavaScript's complete automatic-semicolon-insertion rules. Use
 semicolons when two adjacent constructs could be ambiguous.
 
-Numeric literals currently support decimal integers and decimal fractions.
-Exponent notation, hexadecimal, binary, numeric separators, and bigint
-literals are not supported. Integral values inside the signed 32-bit range are
-stored as integers; other numeric results use 64-bit floating point.
+A number literal is decimal. `1` is an `i64`, a signed 64-bit integer, and
+`1.0` is an `f64`, a 64-bit float. A float literal needs a digit on both sides
+of the point, so `1.` and `.5` are syntax errors. A literal outside the range
+of its type is a syntax error too. The smallest `i64` is written
+`-9223372036854775808`. Exponent notation, hexadecimal, binary, numeric
+separators, and bigint literals are not supported.
 
 Strings use single or double quotes. Template literals and interpolation are
 not supported. Escape sequences are not decoded yet: backslashes remain part

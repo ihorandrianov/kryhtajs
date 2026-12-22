@@ -6,7 +6,11 @@ use crate::error::{JSError, Result};
 pub enum Token<'a> {
     True,
     False,
-    Number(f64),
+    Int(i64),
+    /// The digits `9223372036854775808`, one past `i64::MAX`. The minus sign
+    /// is its own token, so only the parser can tell `i64::MIN` from overflow.
+    I64MinMagnitude,
+    Float(f64),
     String(&'a str),
     Identifier(&'a str),
     Let,
@@ -87,6 +91,8 @@ pub enum Token<'a> {
     Spread,
     Eof,
 }
+
+pub(crate) const INT_OUT_OF_RANGE: &str = "integer literal is out of range for i64";
 
 #[derive(Clone)]
 pub struct Lexer<'a> {
@@ -175,33 +181,44 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn number(&mut self, first: char) -> Result<Token<'a>> {
-        let mut value: f64 = (first as u8 - b'0') as f64;
-        let mut is_float = false;
+    /// Byte offset of the current character.
+    fn offset(&self) -> usize {
+        self.source.len()
+            - self.chars.as_str().len()
+            - self.current.map(|c| c.len_utf8()).unwrap_or(0)
+    }
 
-        while let Some(c) = self.peek() {
-            if c.is_ascii_digit() {
-                value = value * 10.0 + (c as u8 - b'0') as f64;
-                self.advance();
-            } else if c == '.' && !is_float {
-                is_float = true;
-                self.advance();
-                let mut decimal = 0.1;
-                while let Some(c) = self.peek() {
-                    if c.is_ascii_digit() {
-                        value += (c as u8 - b'0') as f64 * decimal;
-                        decimal *= 0.1;
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-            } else {
-                break;
-            }
+    fn skip_digits(&mut self) {
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.advance();
         }
+    }
 
-        Ok(Token::Number(value))
+    fn number(&mut self, start_pos: usize) -> Result<Token<'a>> {
+        self.skip_digits();
+        // The point needs a digit after it, so `a..b` keeps both its dots.
+        let is_float =
+            self.peek() == Some('.') && self.peek_next().is_some_and(|c| c.is_ascii_digit());
+        if is_float {
+            self.advance();
+            self.skip_digits();
+        }
+        let text = &self.source[start_pos..self.offset()];
+
+        let out_of_range =
+            |message| Err(JSError::syntax(message, self.start_line, self.start_column));
+
+        if is_float {
+            return match text.parse::<f64>() {
+                Ok(value) if value.is_finite() => Ok(Token::Float(value)),
+                _ => out_of_range("float literal is out of range for f64"),
+            };
+        }
+        match text.parse::<i64>() {
+            Ok(value) => Ok(Token::Int(value)),
+            Err(_) if text.parse() == Ok(i64::MIN.unsigned_abs()) => Ok(Token::I64MinMagnitude),
+            Err(_) => out_of_range(INT_OUT_OF_RANGE),
+        }
     }
 
     fn identifier_or_keyword(&mut self, start_pos: usize) -> Result<Token<'a>> {
@@ -213,9 +230,7 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        let end_pos = self.source.len()
-            - self.chars.as_str().len()
-            - self.current.map(|c| c.len_utf8()).unwrap_or(0);
+        let end_pos = self.offset();
         let text = &self.source[start_pos..end_pos];
 
         let unsupported =
@@ -258,15 +273,11 @@ impl<'a> Lexer<'a> {
 
     fn string(&mut self, quote: char) -> Result<Token<'a>> {
         // Position of current char (first string content char)
-        let start_pos = self.source.len()
-            - self.chars.as_str().len()
-            - self.current.map(|c| c.len_utf8()).unwrap_or(0);
+        let start_pos = self.offset();
 
         while let Some(c) = self.peek() {
             if c == quote {
-                let end_pos = self.source.len()
-                    - self.chars.as_str().len()
-                    - self.current.map(|c| c.len_utf8()).unwrap_or(0);
+                let end_pos = self.offset();
                 self.advance(); // consume closing quote
                 return Ok(Token::String(&self.source[start_pos..end_pos]));
             }
@@ -509,15 +520,10 @@ impl<'a> Lexer<'a> {
 
             '"' | '\'' => self.string(c),
 
-            '0'..='9' => self.number(c),
+            '0'..='9' => self.number(self.offset() - c.len_utf8()),
 
             'a'..='z' | 'A'..='Z' | '_' | '$' => {
-                // Position of 'c' = position of current - c.len_utf8()
-                let start_pos = self.source.len()
-                    - self.chars.as_str().len()
-                    - self.current.map(|ch| ch.len_utf8()).unwrap_or(0)
-                    - c.len_utf8();
-                self.identifier_or_keyword(start_pos)
+                self.identifier_or_keyword(self.offset() - c.len_utf8())
             }
 
             _ => Err(JSError::syntax(
@@ -526,5 +532,29 @@ impl<'a> Lexer<'a> {
                 self.column,
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokens(source: &str) -> Vec<Token<'_>> {
+        let mut lexer = Lexer::new(source);
+        let mut tokens = Vec::new();
+        loop {
+            match lexer.next_token().unwrap() {
+                Token::Eof => return tokens,
+                token => tokens.push(token),
+            }
+        }
+    }
+
+    #[test]
+    fn a_range_between_integers_keeps_both_dots() {
+        use Token::*;
+        assert_eq!(tokens("1..5"), [Int(1), Dot, Dot, Int(5)]);
+        assert_eq!(tokens("1.5..2.5"), [Float(1.5), Dot, Dot, Float(2.5)]);
+        assert_eq!(tokens("n.."), [Identifier("n"), Dot, Dot]);
     }
 }

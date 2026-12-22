@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::ast::{AstArena, BinaryOp, Expr, ExprId, Pattern, PatternId, Stmt, StmtId, UnaryOp};
 use crate::error::{JSError, Result};
-use crate::lexer::{Lexer, Token};
+use crate::lexer::{INT_OUT_OF_RANGE, Lexer, Token};
 use crate::string_pool::{StrId, StringPool};
 
 pub struct Parser<'a> {
@@ -568,6 +568,11 @@ impl<'a> Parser<'a> {
             _ => return self.parse_postfix(),
         };
         self.advance()?;
+        if op == UnaryOp::Neg && self.check(&Token::I64MinMagnitude) {
+            self.advance()?;
+            let min = self.arena.alloc_expr(Expr::Int(i64::MIN));
+            return self.parse_call_suffix(min);
+        }
         let operand = self.parse_unary()?;
         Ok(self.arena.alloc_expr(Expr::Unary { op, operand }))
     }
@@ -598,8 +603,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_call(&mut self) -> Result<ExprId> {
-        let mut expr = self.parse_primary()?;
+        let callee = self.parse_primary()?;
+        self.parse_call_suffix(callee)
+    }
 
+    /// Calls, member reads, and indexing that follow `expr`.
+    fn parse_call_suffix(&mut self, mut expr: ExprId) -> Result<ExprId> {
         loop {
             match &self.current {
                 Token::LParen => {
@@ -666,13 +675,13 @@ impl<'a> Parser<'a> {
         match self.advance()? {
             Token::True => Ok(self.arena.alloc_expr(Expr::Bool(true))),
             Token::False => Ok(self.arena.alloc_expr(Expr::Bool(false))),
-            Token::Number(n) => {
-                if n.fract() == 0.0 && n >= i32::MIN as f64 && n <= i32::MAX as f64 {
-                    Ok(self.arena.alloc_expr(Expr::Int(i64::from(n as i32))))
-                } else {
-                    Ok(self.arena.alloc_expr(Expr::Float(n)))
-                }
-            }
+            Token::Int(n) => Ok(self.arena.alloc_expr(Expr::Int(n))),
+            Token::Float(f) => Ok(self.arena.alloc_expr(Expr::Float(f))),
+            Token::I64MinMagnitude => Err(JSError::syntax(
+                INT_OUT_OF_RANGE,
+                self.lexer.line(),
+                self.lexer.column(),
+            )),
             Token::String(s) => {
                 let str_id = self.strings.intern(s);
                 Ok(self.arena.alloc_expr(Expr::String(str_id)))
@@ -941,16 +950,21 @@ impl<'a> Parser<'a> {
                 let expr_id = self.arena.alloc_expr(Expr::Bool(false));
                 Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
             }
-            Token::Number(n) => {
-                let n = *n;
+            Token::Int(n) => {
+                let expr_id = self.arena.alloc_expr(Expr::Int(*n));
                 self.advance()?;
-                let expr_id = if n.fract() == 0.0 && n >= i32::MIN as f64 && n <= i32::MAX as f64 {
-                    self.arena.alloc_expr(Expr::Int(i64::from(n as i32)))
-                } else {
-                    self.arena.alloc_expr(Expr::Float(n))
-                };
                 Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
             }
+            Token::Float(f) => {
+                let expr_id = self.arena.alloc_expr(Expr::Float(*f));
+                self.advance()?;
+                Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
+            }
+            Token::I64MinMagnitude => Err(JSError::syntax(
+                INT_OUT_OF_RANGE,
+                self.lexer.line(),
+                self.lexer.column(),
+            )),
             Token::String(s) => {
                 let str_id = self.strings.intern(s);
                 self.advance()?;
