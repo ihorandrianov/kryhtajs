@@ -923,6 +923,18 @@ impl<'a> Parser<'a> {
                 Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
             }
             Token::I64MinMagnitude => Err(self.error(INT_OUT_OF_RANGE)),
+            Token::Minus => {
+                self.advance()?;
+                let literal = match self.current {
+                    Token::Int(n) => Expr::Int(-n),
+                    Token::Float(f) => Expr::Float(-f),
+                    Token::I64MinMagnitude => Expr::Int(i64::MIN),
+                    _ => return Err(self.error("expected a number after `-` in a pattern")),
+                };
+                self.advance()?;
+                let expr_id = self.arena.alloc_expr(literal);
+                Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
+            }
             Token::String(s) => {
                 let str_id = self.strings.intern(s);
                 self.advance()?;

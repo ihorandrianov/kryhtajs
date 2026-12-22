@@ -227,11 +227,18 @@ impl<'a> Lexer<'a> {
         let is_digit = |c: char| c.is_ascii_digit();
         self.skip_while(is_digit);
         // The point needs a digit after it, so `a..b` keeps both its dots.
-        let is_float = self.peek() == Some('.') && self.peek_next().is_some_and(is_digit);
-        if is_float {
+        let has_fraction = self.peek() == Some('.') && self.peek_next().is_some_and(is_digit);
+        if has_fraction {
             self.advance();
             self.skip_while(is_digit);
         }
+        let has_exponent = self.exponent_follows();
+        if has_exponent {
+            self.advance();
+            self.advance();
+            self.skip_while(is_digit);
+        }
+        let is_float = has_fraction || has_exponent;
         let text = &self.source[self.start..self.pos];
 
         if is_float {
@@ -245,6 +252,16 @@ impl<'a> Lexer<'a> {
             Err(_) if text.parse() == Ok(i64::MIN.unsigned_abs()) => Ok(Token::I64MinMagnitude),
             Err(_) => Err(self.error(INT_OUT_OF_RANGE)),
         }
+    }
+
+    /// Whether the text goes on with `e`, an optional sign, and a digit.
+    fn exponent_follows(&self) -> bool {
+        let rest = &self.source[self.pos..];
+        let Some(power) = rest.strip_prefix(['e', 'E']) else {
+            return false;
+        };
+        let digits = power.strip_prefix(['+', '-']).unwrap_or(power);
+        digits.starts_with(|c: char| c.is_ascii_digit())
     }
 
     fn identifier_or_keyword(&mut self) -> Result<Token<'a>> {
