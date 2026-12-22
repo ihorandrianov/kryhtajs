@@ -152,7 +152,6 @@ fn a_snapshot_carries_the_declared_types() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_struct_holds_its_fields() {
     assert_values(
         SHAPES,
@@ -177,7 +176,6 @@ fn a_struct_holds_its_fields() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn field_values_run_in_source_order() {
     assert_values(
         SHAPES,
@@ -192,7 +190,6 @@ fn field_values_run_in_source_order() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_struct_literal_gives_every_field_once() {
     for (source, expected) in [
         ("Pt { x: 1 }", "unknown type `Pt`"),
@@ -221,7 +218,6 @@ fn a_struct_literal_gives_every_field_once() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_variant_is_constructed_on_the_spot() {
     assert_values(
         SHAPES,
@@ -239,7 +235,7 @@ fn a_variant_is_constructed_on_the_spot() {
                 JSValue::Int(12),
             ),
             (
-                "let w = 3; match Shape::Rect { h: 4, w } { Shape::Rect { w, h } => w * 10 + h, _ => 0 }",
+                "let w = 3; match (Shape::Rect { h: 4, w }) { Shape::Rect { w, h } => w * 10 + h, _ => 0 }",
                 JSValue::Int(34),
             ),
             (
@@ -283,7 +279,6 @@ fn a_variant_is_constructed_on_the_spot() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_field_is_written_only_if_it_is_mut() {
     assert_values(
         SHAPES,
@@ -323,7 +318,6 @@ fn a_field_is_written_only_if_it_is_mut() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_function_in_a_field_is_called_through_it() {
     assert_values(
         "struct Ops { push: fn(i64) -> i64, n: i64 }",
@@ -345,25 +339,24 @@ fn a_function_in_a_field_is_called_through_it() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_struct_pattern_takes_fields_by_name() {
     assert_values(
         SHAPES,
         &[
             (
-                "match Point { x: 1, y: 2 } { Point { y, x } => x * 10 + y }",
+                "match (Point { x: 1, y: 2 }) { Point { y, x } => x * 10 + y }",
                 JSValue::Int(12),
             ),
             (
-                "match Point { x: 1, y: 2 } { Point { x: 9, .. } => 0, Point { y: b, .. } => b }",
+                "match (Point { x: 1, y: 2 }) { Point { x: 9, .. } => 0, Point { y: b, .. } => b }",
                 JSValue::Int(2),
             ),
             (
-                "match Point { x: 1, y: 2 } { Point { .. } => 5 }",
+                "match (Point { x: 1, y: 2 }) { Point { .. } => 5 }",
                 JSValue::Int(5),
             ),
             (
-                "match Point { x: 1, y: 2 } { Point { x: 2, y } => y, _ => 6 }",
+                "match (Point { x: 1, y: 2 }) { Point { x: 2, y } => y, _ => 6 }",
                 JSValue::Int(6),
             ),
             // A value of another kind is no match, as for every pattern.
@@ -375,19 +368,19 @@ fn a_struct_pattern_takes_fields_by_name() {
     );
     for (source, expected) in [
         (
-            "match Point { x: 1, y: 2 } { Pt { .. } => 1 }",
+            "match (Point { x: 1, y: 2 }) { Pt { .. } => 1 }",
             "unknown type `Pt`",
         ),
         (
-            "match Point { x: 1, y: 2 } { Point { x } => x }",
+            "match (Point { x: 1, y: 2 }) { Point { x } => x }",
             "`Point` needs its field `y`",
         ),
         (
-            "match Point { x: 1, y: 2 } { Point { z, .. } => z }",
+            "match (Point { x: 1, y: 2 }) { Point { z, .. } => z }",
             "`Point` has no field `z`",
         ),
         (
-            "match Point { x: 1, y: 2 } { Point { x, x: 1, .. } => x }",
+            "match (Point { x: 1, y: 2 }) { Point { x, x: 1, .. } => x }",
             "the field `x` is given twice",
         ),
         (
@@ -434,7 +427,6 @@ fn a_struct_pattern_takes_fields_by_name() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn equality_compares_structs_and_enums_by_content() {
     assert_values(
         SHAPES,
@@ -480,7 +472,6 @@ fn equality_compares_structs_and_enums_by_content() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn equality_ends_on_cyclic_and_shared_values() {
     assert_values(
         &format!(
@@ -518,7 +509,6 @@ fn equality_ends_on_cyclic_and_shared_values() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn print_shows_a_value_as_the_program_writes_it() {
     for (source, expected) in [
         ("Point { y: 2, x: 1 }", "Point { x: 1, y: 2 }"),
@@ -539,7 +529,6 @@ fn print_shows_a_value_as_the_program_writes_it() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn printing_ends_on_cyclic_shared_and_deep_values() {
     assert_eq!(
         printed(&format!(
@@ -565,7 +554,6 @@ fn printing_ends_on_cyclic_shared_and_deep_values() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn values_and_half_built_values_survive_collection() {
     assert_values(
         SHAPES,
@@ -595,7 +583,6 @@ fn values_and_half_built_values_survive_collection() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_kept_value_costs_one_object_and_its_entries() {
     let live_after = |source: &str| {
         let mut runtime = Runtime::new();
@@ -616,7 +603,6 @@ fn a_kept_value_costs_one_object_and_its_entries() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_snapshot_keeps_values_and_cycles() {
     let mut runtime = Runtime::new();
     runtime
@@ -641,7 +627,6 @@ fn a_snapshot_keeps_values_and_cycles() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_snapshot_keeps_a_value_that_is_half_built() {
     for (source, expected) in [
         (
@@ -681,7 +666,6 @@ fn a_snapshot_keeps_a_value_that_is_half_built() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_literal_can_be_finished_twice() {
     assert_eq!(
         printed(&format!(

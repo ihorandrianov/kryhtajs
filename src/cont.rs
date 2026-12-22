@@ -8,6 +8,7 @@ use crate::ast::{BinaryOp, Block, ExprId, UnaryOp};
 use crate::builtins::Method;
 use crate::env::EnvId;
 use crate::string_pool::StrId;
+use crate::type_table::{RecordId, VariantId};
 use crate::value::{JSValue, ObjId};
 
 /// Continuation ID - index into the continuation arena
@@ -26,6 +27,8 @@ pub enum SequenceKind {
 pub enum Callee {
     Value(JSValue),
     Method { receiver: JSValue, method: Method },
+    /// A variant with a tuple payload, as in `Option::Some(x)`.
+    Variant(VariantId),
 }
 
 /// Continuation frame - what to do when we have a value
@@ -272,6 +275,17 @@ pub enum Kont {
         k: ContId,
     },
 
+    /// Struct literal - evaluating field values, in the order they are written
+    StructK {
+        record: RecordId,
+        done: Vec<JSValue>,
+        props_start: u32,
+        props_idx: u16,
+        props_count: u16,
+        env: EnvId,
+        k: ContId,
+    },
+
     //Variable Binding    /// let x = init
     LetK {
         name: StrId,
@@ -370,6 +384,7 @@ impl Kont {
             | Kont::ReturnExprK { k, .. }
             | Kont::SequenceK { k, .. }
             | Kont::ObjectK { k, .. }
+            | Kont::StructK { k, .. }
             | Kont::LetK { k, .. }
             | Kont::BlockK { k, .. }
             | Kont::MatchK { k, .. }

@@ -8,6 +8,7 @@ use crate::string_pool::StrId;
 use crate::surface::{ExprDetail, Name, Param};
 
 pub(super) const CLOSURE_HINT: &str = "a function without a name is a closure, written `|x| x + 1`";
+pub(super) const PATH_HINT: &str = "a path has two names, as in `Math::floor`";
 
 /// How tightly a binary operator binds. A higher level binds tighter.
 type Level = u8;
@@ -286,7 +287,7 @@ impl Parser<'_> {
         let head = if self.eat(&Token::ColonColon)? {
             let last = self.name("a name after `::`")?;
             if self.check(&Token::ColonColon) {
-                return Err(self.error("a path has two names, as in `Math::floor`"));
+                return Err(self.error(PATH_HINT));
             }
             let path = Expr::Path {
                 scope: first.id,
@@ -302,13 +303,36 @@ impl Parser<'_> {
         if !(self.context.struct_literals && self.check(&Token::LBrace)) {
             return Ok(head);
         }
-        let (props_start, props_count) = self.props("a struct literal holds at most 65535 fields")?;
+        let (props_start, props_count) = self.struct_fields()?;
         let literal = Expr::Struct {
             head,
             props_start,
             props_count,
         };
         Ok(self.add_expr(start, literal))
+    }
+
+    /// `{ x: value, y }`, where a name alone is also the variable to read, as a
+    /// list in the arena.
+    fn struct_fields(&mut self) -> Result<(u32, u16)> {
+        self.expect(&Token::LBrace, "{")?;
+        let fields = self.within(Context::enter_brackets, |parser| {
+            parser.comma_list(&Token::RBrace, "}", |parser| {
+                if parser.check(&Token::DotDot) {
+                    return Err(parser
+                        .error("a struct literal gives every field, `..` does not fill the rest"));
+                }
+                let start = parser.here();
+                let key = parser.name("a field name")?;
+                let value = if parser.eat(&Token::Colon)? {
+                    parser.expression()?
+                } else {
+                    parser.add_expr(start, Expr::Identifier(key.id))
+                };
+                Ok((key, value))
+            })
+        })?;
+        self.push_props(fields, "a struct literal holds at most 65535 fields")
     }
 
     /// `()`, `(e)`, which is `e`, or a tuple.
@@ -375,6 +399,14 @@ impl Parser<'_> {
                 Ok((key, parser.expression()?))
             })
         })?;
+        self.push_props(props, too_long)
+    }
+
+    fn push_props(
+        &mut self,
+        props: Vec<(Name, ExprId)>,
+        too_long: &'static str,
+    ) -> Result<(u32, u16)> {
         let count = self.list_len(props.len(), too_long)?;
         let start = self.arena.start_prop_list();
         for ((key, value), index) in props.into_iter().zip(start..) {

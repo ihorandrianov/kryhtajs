@@ -170,6 +170,8 @@ impl GC {
             JSValue::Object(obj_id)
             | JSValue::Array(obj_id)
             | JSValue::Tuple(obj_id)
+            | JSValue::Struct(obj_id)
+            | JSValue::Enum(obj_id)
             | JSValue::Function(obj_id) => {
                 self.trace_object(obj_id, interpreter);
             }
@@ -320,10 +322,13 @@ impl GC {
                 k,
                 ..
             } => {
-                self.work_list.push(WorkItem::Value(match callee {
-                    Callee::Value(value) => value,
-                    Callee::Method { receiver, .. } => receiver,
-                }));
+                match callee {
+                    Callee::Value(value)
+                    | Callee::Method {
+                        receiver: value, ..
+                    } => self.work_list.push(WorkItem::Value(value)),
+                    Callee::Variant(_) => {}
+                }
                 self.live_cost += crate::heap::PER_ENTRY * done.len() as u64;
                 for v in done {
                     self.work_list.push(WorkItem::Value(v));
@@ -341,7 +346,7 @@ impl GC {
                 self.work_list.push(WorkItem::Cont(k));
             }
 
-            Kont::SequenceK { done, env, k, .. } => {
+            Kont::SequenceK { done, env, k, .. } | Kont::StructK { done, env, k, .. } => {
                 self.live_cost += crate::heap::PER_ENTRY * done.len() as u64;
                 for v in done {
                     self.work_list.push(WorkItem::Value(v));
@@ -431,6 +436,8 @@ impl GC {
         self.live_cost += match &obj.kind {
             ObjectKind::Array(arr) => crate::heap::PER_ENTRY * arr.elements.len() as u64,
             ObjectKind::Tuple(elements) => crate::heap::PER_ENTRY * elements.len() as u64,
+            ObjectKind::Struct(data) => crate::heap::PER_ENTRY * data.fields.len() as u64,
+            ObjectKind::Enum(data) => crate::heap::PER_ENTRY * data.payload.len() as u64,
             ObjectKind::BoundFunction(b) => crate::heap::PER_ENTRY * b.bound_args.len() as u64,
             _ => 0,
         };
@@ -438,6 +445,8 @@ impl GC {
             ObjectKind::Ordinary => vec![],
             ObjectKind::Array(arr) => arr.elements.iter().map(|v| WorkItem::Value(*v)).collect(),
             ObjectKind::Tuple(elements) => elements.iter().map(|v| WorkItem::Value(*v)).collect(),
+            ObjectKind::Struct(data) => data.fields.iter().map(|v| WorkItem::Value(*v)).collect(),
+            ObjectKind::Enum(data) => data.payload.iter().map(|v| WorkItem::Value(*v)).collect(),
             ObjectKind::Function(func) => {
                 vec![WorkItem::Env(func.env)]
             }

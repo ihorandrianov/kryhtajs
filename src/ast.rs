@@ -30,7 +30,7 @@ impl StmtId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PatternId(pub u32);
 
 impl PatternId {
@@ -56,6 +56,23 @@ pub enum Pattern {
     Object {
         fields_start: u32,
         fields_count: u16,
+    },
+    /// `Point { x, y: p }`, `Shape::Rect { w, .. }`
+    Struct {
+        /// The enum, if the pattern is of a variant.
+        scope: Option<StrId>,
+        name: StrId,
+        fields_start: u32,
+        fields_count: u16,
+        /// Whether it ends in `..` and so can leave fields out.
+        rest: bool,
+    },
+    /// `Shape::Dot`, `Shape::Circle(r)`. No elements mean no parentheses.
+    Variant {
+        scope: StrId,
+        name: StrId,
+        elems_start: u32,
+        elems_count: u16,
     },
 }
 

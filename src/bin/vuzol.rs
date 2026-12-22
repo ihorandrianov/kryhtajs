@@ -2,7 +2,6 @@
 //!
 //! Uses Runtime with CEKH machine for direct AST interpretation.
 
-use vuzol::object::ObjectKind;
 use vuzol::parser::Parser;
 use vuzol::string_pool::StringPool;
 use vuzol::typecheck::Session;
@@ -261,7 +260,7 @@ fn report_outcome(outcome: RunOutcome, runtime: &Runtime) {
     match outcome {
         RunOutcome::Done(result) => {
             if !matches!(result, JSValue::Unit) {
-                print_value(&result, runtime);
+                println!("{}", runtime.interpreter.to_source(result));
             }
         }
         RunOutcome::Pending(calls) => {
@@ -307,7 +306,7 @@ fn repl() -> Result<()> {
 
                 match eval_line(&mut runtime, line) {
                     Ok(JSValue::Unit) => {}
-                    Ok(result) => print_value(&result, &runtime),
+                    Ok(result) => println!("{}", runtime.interpreter.to_source(result)),
                     Err(e) => eprintln!("Error: {}", e),
                 }
             }
@@ -350,53 +349,6 @@ fn run(source: &str, fuel: Option<u64>, memory: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-fn print_value(val: &JSValue, runtime: &Runtime) {
-    match val {
-        JSValue::Unit | JSValue::Bool(_) | JSValue::Int(_) | JSValue::Float(_) => {
-            println!("{}", runtime.interpreter.to_string(*val));
-        }
-        JSValue::String(str_id) => {
-            if let Some(s) = runtime.interpreter.strings.get(*str_id) {
-                println!("'{}'", s);
-            } else {
-                println!("<invalid string>");
-            }
-        }
-        JSValue::Object(_) => println!("[object Object]"),
-        JSValue::Array(id) => {
-            if let Some(obj) = runtime.interpreter.objects.get(id.into_arena_id()) {
-                if let Some(arr) = obj.as_array() {
-                    let parts: Vec<String> = arr
-                        .elements
-                        .iter()
-                        .map(|v| format_value(v, runtime))
-                        .collect();
-                    println!("[{}]", parts.join(", "));
-                } else {
-                    println!("[object Array]");
-                }
-            } else {
-                println!("[object Array]");
-            }
-        }
-        JSValue::Tuple(id) => {
-            let elements = match runtime.interpreter.objects.get(id.into_arena_id()) {
-                Some(obj) => match &obj.kind {
-                    ObjectKind::Tuple(elements) => &elements[..],
-                    _ => &[],
-                },
-                None => &[],
-            };
-            let parts: Vec<String> = elements.iter().map(|v| format_value(v, runtime)).collect();
-            // A tuple of one is written `(x,)`.
-            let comma = if parts.len() == 1 { "," } else { "" };
-            println!("({}{comma})", parts.join(", "));
-        }
-        JSValue::Function(_) | JSValue::Native(_) | JSValue::Continuation(..) => println!("[Function]"),
-        JSValue::Handler(_) => println!("[Handler]"),
-    }
-}
-
 #[cfg(test)]
 mod cli_tests {
     use super::parse_size;
@@ -417,25 +369,5 @@ mod cli_tests {
         assert_eq!(parse_size("12Q"), None);
         assert_eq!(parse_size("-5"), None);
         assert_eq!(parse_size("1.5M"), None);
-    }
-}
-
-fn format_value(val: &JSValue, runtime: &Runtime) -> String {
-    match val {
-        JSValue::Unit | JSValue::Bool(_) | JSValue::Int(_) | JSValue::Float(_) => {
-            runtime.interpreter.to_string(*val)
-        }
-        JSValue::String(str_id) => {
-            if let Some(s) = runtime.interpreter.strings.get(*str_id) {
-                format!("'{}'", s)
-            } else {
-                "<invalid>".to_string()
-            }
-        }
-        JSValue::Object(_) => "[object Object]".to_string(),
-        JSValue::Array(_) => "[Array]".to_string(),
-        JSValue::Tuple(_) => "[Tuple]".to_string(),
-        JSValue::Function(_) | JSValue::Native(_) | JSValue::Continuation(..) => "[Function]".to_string(),
-        JSValue::Handler(_) => "[Handler]".to_string(),
     }
 }

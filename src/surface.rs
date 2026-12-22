@@ -5,6 +5,8 @@
 //! `AstArena` and never reaches a snapshot. Every parse makes its own
 //! `Surface`, which covers only the nodes that parse added to the arena.
 
+use std::collections::HashMap;
+
 use crate::ast::{AstArena, ExprId, PatternId, StmtId};
 use crate::span::Span;
 use crate::string_pool::StrId;
@@ -182,6 +184,15 @@ pub enum StmtDetail {
     Declaration(Declaration),
 }
 
+/// The names that a struct or variant pattern starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PatternHead {
+    /// `Shape::Dot`, or `Point` alone.
+    pub path: Span,
+    /// The last name of the path.
+    pub name: Span,
+}
+
 /// One entry for each arena entry from `base` on.
 #[derive(Debug, Clone)]
 struct Table<T> {
@@ -223,6 +234,7 @@ pub struct Surface {
     exprs: Table<ExprInfo>,
     stmts: Table<StmtInfo>,
     patterns: Table<Span>,
+    pattern_heads: HashMap<PatternId, PatternHead>,
     params: Table<Param>,
     prop_keys: Table<Span>,
     pattern_keys: Table<Span>,
@@ -236,6 +248,7 @@ impl Surface {
             exprs: Table::starting_at(arena.exprs.len()),
             stmts: Table::starting_at(arena.stmts.len()),
             patterns: Table::starting_at(arena.patterns.len()),
+            pattern_heads: HashMap::new(),
             params: Table::starting_at(arena.param_lists.len()),
             prop_keys: Table::starting_at(arena.prop_lists.len()),
             pattern_keys: Table::starting_at(arena.pattern_fields.len()),
@@ -264,6 +277,10 @@ impl Surface {
 
     pub(crate) fn add_pattern(&mut self, id: PatternId, span: Span) {
         self.patterns.push(id.index(), span);
+    }
+
+    pub(crate) fn add_pattern_head(&mut self, id: PatternId, head: PatternHead) {
+        self.pattern_heads.insert(id, head);
     }
 
     pub(crate) fn add_param(&mut self, index: u32, param: Param) {
@@ -307,6 +324,11 @@ impl Surface {
 
     pub fn pattern(&self, id: PatternId) -> Span {
         *self.patterns.at(id.index())
+    }
+
+    /// The head of a struct or variant pattern.
+    pub fn pattern_head(&self, id: PatternId) -> PatternHead {
+        self.pattern_heads[&id]
     }
 
     /// The parameters of a list in `AstArena::param_lists`.

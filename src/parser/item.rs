@@ -11,6 +11,8 @@ use crate::surface::{
     GenericParam, Param, Payload, RowExpr, StmtDetail, StructDecl, TypeExpr, TypeKind, VariantDecl,
 };
 
+pub(super) const NO_EMPTY_PAYLOAD: &str = "a variant without values has no parentheses";
+
 impl Parser<'_> {
     /// `: T`, if a colon is next.
     pub(super) fn optional_type(&mut self) -> Result<Option<TypeExpr>> {
@@ -244,9 +246,7 @@ impl Parser<'_> {
             let payload = if parser.eat(&Token::LParen)? {
                 if parser.check(&Token::RParen) {
                     let parens = parser.previous_span;
-                    return Err(
-                        parser.error_at(parens, "a variant without values has no parentheses")
-                    );
+                    return Err(parser.error_at(parens, NO_EMPTY_PAYLOAD));
                 }
                 Payload::Tuple(parser.comma_list(&Token::RParen, ")", Self::ty)?)
             } else if parser.eat(&Token::LBrace)? {

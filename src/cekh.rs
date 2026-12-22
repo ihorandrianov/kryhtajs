@@ -10,7 +10,7 @@
 //! first-class continuations for algebraic effects.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::arena::Arena;
 use crate::arity::Arity;
@@ -21,10 +21,11 @@ use crate::builtins::{Method, call_native, lookup_path};
 use crate::cont::{Callee, ContArena, ContId, Kont, SequenceKind};
 use crate::env::{EnvArena, EnvId};
 use crate::error::{FaultKind, JSError, Result};
-use crate::object::{FunctionData, Object, ObjectKind, Property};
+use crate::object::{EnumData, FunctionData, Object, ObjectKind, Property, StructData};
 use crate::runtime::Outcome;
 use crate::string_pool::{StrId, StringPool};
-use crate::type_table::TypeTable;
+use crate::type_table::{FieldMismatch, PayloadShape, RecordId, TypeTable, VariantId, field_slots};
+use crate::types::TypeDefId;
 use crate::value::{JSValue, ObjId, float_text};
 use crate::{Handler, HandlerArena};
 
@@ -73,9 +74,9 @@ pub struct CEKH {
 
     /// Logical heap meter; exact at GC, conservative between.
     pub heap: crate::heap::HeapMeter,
-    /// Cumulative array-element growth in logical bytes (the one growth
-    /// vector invisible to the arena allocation counters).
-    pub array_growth_bytes: u64,
+    /// Cumulative logical bytes of the entries of objects: elements, fields
+    /// and payloads. The arena allocation counters do not see them.
+    pub growth_bytes: u64,
 }
 
 impl CEKH {
@@ -100,7 +101,7 @@ impl CEKH {
             types,
             steps_spent: 0,
             heap: crate::heap::HeapMeter::new(),
-            array_growth_bytes: 0,
+            growth_bytes: 0,
         }
     }
 
@@ -119,11 +120,11 @@ impl CEKH {
             cont_allocs: self.conts.allocations(),
             handler_allocs: self.handlers.allocations(),
             string_bytes: self.strings.bytes_interned(),
-            growth_bytes: self.array_growth_bytes,
+            growth_bytes: self.growth_bytes,
         }
     }
 
-    fn name_text(&self, name: StrId) -> &str {
+    pub(crate) fn name_text(&self, name: StrId) -> &str {
         let text = self.strings.get(name);
         debug_assert!(text.is_some(), "identifier names are pinned, never swept");
         text.unwrap_or("?")
@@ -219,10 +220,11 @@ impl CEKH {
             }
 
             Expr::Path { scope, name } => {
-                let (scope, name) = (self.name_text(scope), self.name_text(name));
-                let value = lookup_path(scope, name).ok_or_else(|| {
-                    JSError::Message(format!("unknown path `{scope}::{name}`"))
-                })?;
+                let value = match self.find_variant(scope, name)? {
+                    Some(variant) => self.unit_variant(variant)?,
+                    None => lookup_path(self.name_text(scope), self.name_text(name))
+                        .ok_or_else(|| self.path_fault(scope, name))?,
+                };
                 self.control = Control::Value(value);
             }
 
@@ -390,10 +392,37 @@ impl CEKH {
                 self.control = Control::Value(JSValue::Unit);
             }
 
-            Expr::Struct { .. } => {
-                return Err(JSError::Message(
-                    "struct literals are not supported yet".to_string(),
-                ));
+            Expr::Struct {
+                head,
+                props_start,
+                props_count,
+            } => {
+                let record = match ast.get_expr(head) {
+                    Some(Expr::Identifier(name)) => self.find_record(None, name)?,
+                    Some(Expr::Path { scope, name }) => self.find_record(Some(scope), name)?,
+                    _ => return Err(JSError::InternalError("Invalid struct literal head")),
+                };
+                let props = ast.get_prop_list(props_start, props_count);
+                // Before any field runs, so that a wrong literal has no effects.
+                self.slots(record, props.iter().map(|prop| prop.key), false)?;
+                match props.first() {
+                    None => {
+                        let value = self.new_record(record, Vec::new());
+                        self.control = Control::Value(value);
+                    }
+                    Some(first) => {
+                        self.control = Control::Expr(first.value);
+                        self.cont = self.conts.alloc(Kont::StructK {
+                            record,
+                            done: Vec::with_capacity(props.len()),
+                            props_start,
+                            props_idx: 1,
+                            props_count,
+                            env: self.env,
+                            k: self.cont,
+                        });
+                    }
+                }
             }
 
             Expr::Array {
@@ -442,7 +471,22 @@ impl CEKH {
                 args_count,
             } => {
                 let (env, k) = (self.env, self.cont);
-                let (operand, frame) = match ast.get_expr(callee) {
+                let callee_expr = ast.get_expr(callee);
+                if let Some(Expr::Path { scope, name }) = callee_expr
+                    && let Some(variant) = self.find_variant(scope, name)?
+                {
+                    if !matches!(self.payload_shape(variant), Some(PayloadShape::Tuple(_))) {
+                        return Err(self.variant_form_fault(variant));
+                    }
+                    return self.start_args(
+                        Callee::Variant(variant),
+                        (args_start, args_count),
+                        env,
+                        k,
+                        ast,
+                    );
+                }
+                let (operand, frame) = match callee_expr {
                     Some(Expr::Member { object, property }) => (
                         object,
                         Kont::ReceiverK {
@@ -1041,7 +1085,7 @@ impl CEKH {
                 done.push(val);
 
                 if elems_idx >= elems_count {
-                    self.array_growth_bytes += crate::heap::PER_ENTRY * done.len() as u64;
+                    self.growth_bytes += crate::heap::PER_ENTRY * done.len() as u64;
                     self.control = Control::Value(match kind {
                         SequenceKind::Array => {
                             let mut arr_obj = Object::array();
@@ -1104,6 +1148,41 @@ impl CEKH {
                         env,
                         k,
                     });
+                }
+            }
+
+            Kont::StructK {
+                record,
+                mut done,
+                props_start,
+                props_idx,
+                props_count,
+                env,
+                k,
+            } => {
+                done.push(val);
+                let props = ast.get_prop_list(props_start, props_count);
+                if let Some(next) = props.get(props_idx as usize) {
+                    self.control = Control::Expr(next.value);
+                    self.env = env;
+                    self.cont = self.conts.alloc(Kont::StructK {
+                        record,
+                        done,
+                        props_start,
+                        props_idx: props_idx + 1,
+                        props_count,
+                        env,
+                        k,
+                    });
+                } else {
+                    let slots = self.slots(record, props.iter().map(|prop| prop.key), false)?;
+                    let mut fields = vec![JSValue::Unit; slots.len()];
+                    for (slot, value) in slots.into_iter().zip(done) {
+                        fields[slot] = value;
+                    }
+                    let value = self.new_record(record, fields);
+                    self.control = Control::Value(value);
+                    self.cont = k;
                 }
             }
 
@@ -1286,10 +1365,10 @@ impl CEKH {
         Ok(())
     }
 
-    /// What `receiver.name(..)` calls: the function in a property of an
-    /// object, or a builtin method of any other value.
+    /// What `receiver.name(..)` calls: the function in a field of a struct, or
+    /// a builtin method of any other value.
     fn member_callee(&self, receiver: JSValue, name: StrId) -> Result<Callee> {
-        if let JSValue::Object(_) = receiver {
+        if let JSValue::Object(_) | JSValue::Struct(_) = receiver {
             return self.get_property(receiver, name).map(Callee::Value);
         }
         Method::lookup(receiver.kind(), self.name_text(name))
@@ -1313,6 +1392,18 @@ impl CEKH {
                 self.cont = k;
                 Ok(())
             }
+            Callee::Variant(variant) => {
+                let count = self
+                    .payload_shape(variant)
+                    .ok_or(JSError::InternalError("a call to an unknown variant"))?
+                    .len();
+                Arity::Exactly(count).check(args.len(), || {
+                    format!("`{}`", self.variant_name(variant))
+                })?;
+                self.control = Control::Value(self.new_variant(variant, args));
+                self.cont = k;
+                Ok(())
+            }
         }
     }
 
@@ -1328,7 +1419,7 @@ impl CEKH {
         match (method, receiver) {
             (Method::Push, JSValue::Array(id)) => {
                 self.array_elements_mut(id)?.push(args[0]);
-                self.array_growth_bytes += crate::heap::PER_ENTRY;
+                self.growth_bytes += crate::heap::PER_ENTRY;
                 Ok(JSValue::Unit)
             }
             (Method::Len, JSValue::Array(id)) => length_value(self.array_elements(id)?.len()),
@@ -1523,34 +1614,222 @@ impl CEKH {
         }
     }
 
-    /// `==` and `!=` on primitives and tuples of them. Other values fault, and
-    /// so do values of different kinds and tuples of different lengths. Match
+    /// `==` and `!=` on primitives, and on tuples, structs and enums by their
+    /// content. Other values fault, and so do values of different types. Match
     /// patterns use `same_primitive`, which does not fault.
+    ///
+    /// A pair that is met again counts as equal, because the first time decides
+    /// it. So two cyclic values are equal when no path through them finds a
+    /// difference, and shared parts are compared once.
     fn equals(&self, left: JSValue, right: JSValue) -> Result<bool> {
         let mut equal = true;
-        // A program can nest tuples deeper than the native stack allows.
+        let mut met = HashSet::new();
+        // A program can nest values deeper than the native stack allows.
         let mut pairs = vec![(left, right)];
         while let Some((left, right)) = pairs.pop() {
             if left.kind() != right.kind() {
                 return Err(compare_fault(left, right));
             }
-            if let (JSValue::Tuple(l), JSValue::Tuple(r)) = (left, right) {
-                let (l, r) = (self.tuple_elements(l)?, self.tuple_elements(r)?);
-                if l.len() != r.len() {
-                    return Err(JSError::Message(format!(
-                        "cannot compare a tuple of {} with a tuple of {}",
-                        l.len(),
-                        r.len()
-                    )));
-                }
-                pairs.extend(l.iter().copied().zip(r.iter().copied()).rev());
-            } else if left.kind().is_primitive() {
+            if left.kind().is_primitive() {
                 equal &= same_primitive(left, right);
-            } else {
-                return Err(compare_fault(left, right));
+                continue;
             }
+            if let (Some(l), Some(r)) = (left.as_object(), right.as_object())
+                && !met.insert((l, r))
+            {
+                continue;
+            }
+            let (l, r) = match (left, right) {
+                (JSValue::Tuple(l), JSValue::Tuple(r)) => {
+                    let (l, r) = (self.tuple_elements(l)?, self.tuple_elements(r)?);
+                    if l.len() != r.len() {
+                        return Err(JSError::Message(format!(
+                            "cannot compare a tuple of {} with a tuple of {}",
+                            l.len(),
+                            r.len()
+                        )));
+                    }
+                    (l, r)
+                }
+                (JSValue::Struct(l), JSValue::Struct(r)) => {
+                    let (l, r) = (self.struct_data(l)?, self.struct_data(r)?);
+                    self.check_same_type(l.def, r.def)?;
+                    (&l.fields[..], &r.fields[..])
+                }
+                (JSValue::Enum(l), JSValue::Enum(r)) => {
+                    let (l, r) = (self.enum_data(l)?, self.enum_data(r)?);
+                    self.check_same_type(l.variant.def, r.variant.def)?;
+                    if l.variant != r.variant {
+                        equal = false;
+                        continue;
+                    }
+                    (&l.payload[..], &r.payload[..])
+                }
+                _ => return Err(compare_fault(left, right)),
+            };
+            pairs.extend(l.iter().copied().zip(r.iter().copied()).rev());
         }
         Ok(equal)
+    }
+
+    fn check_same_type(&self, left: TypeDefId, right: TypeDefId) -> Result<()> {
+        if left == right {
+            return Ok(());
+        }
+        Err(JSError::Message(format!(
+            "cannot compare `{}` with `{}`",
+            self.type_name(left),
+            self.type_name(right)
+        )))
+    }
+
+    fn struct_data(&self, id: ObjId) -> Result<&StructData> {
+        match self.objects.get(id.into_arena_id()).map(|obj| &obj.kind) {
+            Some(ObjectKind::Struct(data)) => Ok(data),
+            _ => Err(JSError::InternalError("struct value without struct data")),
+        }
+    }
+
+    pub(crate) fn enum_data(&self, id: ObjId) -> Result<&EnumData> {
+        match self.objects.get(id.into_arena_id()).map(|obj| &obj.kind) {
+            Some(ObjectKind::Enum(data)) => Ok(data),
+            _ => Err(JSError::InternalError("enum value without enum data")),
+        }
+    }
+
+    // Declared types
+
+    pub(crate) fn type_name(&self, id: TypeDefId) -> &str {
+        let declared = self.types.get(id);
+        debug_assert!(declared.is_some(), "{id:?} is not in the table");
+        declared.map_or("?", |declared| self.name_text(declared.name))
+    }
+
+    /// The variant that `scope::name` names. `None` if `scope` is no type.
+    fn find_variant(&self, scope: StrId, name: StrId) -> Result<Option<VariantId>> {
+        let Some(def) = self.types.find(scope) else {
+            return Ok(None);
+        };
+        if self.types.variants(def).is_none() {
+            return Err(JSError::Message(format!(
+                "`{}` is a struct and has no variants",
+                self.type_name(def)
+            )));
+        }
+        match self.types.find_variant(def, name) {
+            Some(variant) => Ok(Some(variant)),
+            None => Err(self.name_fault(
+                &format!("`{}` has no variant", self.type_name(def)),
+                name,
+            )),
+        }
+    }
+
+    fn path_fault(&self, scope: StrId, name: StrId) -> JSError {
+        let (scope, name) = (self.name_text(scope), self.name_text(name));
+        JSError::Message(format!("unknown path `{scope}::{name}`"))
+    }
+
+    /// The struct `name`, or the variant `scope::name` with named fields.
+    fn find_record(&self, scope: Option<StrId>, name: StrId) -> Result<RecordId> {
+        let Some(scope) = scope else {
+            let def = self
+                .types
+                .find(name)
+                .ok_or_else(|| self.name_fault("unknown type", name))?;
+            if self.types.fields(def).is_none() {
+                return Err(JSError::Message(format!(
+                    "`{}` is an enum, name one of its variants",
+                    self.type_name(def)
+                )));
+            }
+            return Ok(RecordId::Struct(def));
+        };
+        let variant = self
+            .find_variant(scope, name)?
+            .ok_or_else(|| self.path_fault(scope, name))?;
+        match self.payload_shape(variant) {
+            Some(PayloadShape::Struct(_)) => Ok(RecordId::Variant(variant)),
+            _ => Err(self.variant_form_fault(variant)),
+        }
+    }
+
+    /// The place of each field in `given`, or the fault that they are not the
+    /// fields of `record`.
+    fn slots(
+        &self,
+        record: RecordId,
+        given: impl IntoIterator<Item = StrId>,
+        rest: bool,
+    ) -> Result<Vec<usize>> {
+        let fields = self
+            .types
+            .field_names(record)
+            .ok_or(JSError::InternalError("a literal of an unknown type"))?;
+        field_slots(&fields, given, rest).map_err(|mismatch| {
+            let record = match record {
+                RecordId::Struct(def) => self.type_name(def).to_string(),
+                RecordId::Variant(variant) => self.variant_name(variant),
+            };
+            JSError::Message(match mismatch {
+                FieldMismatch::Unknown(name) => {
+                    format!("`{record}` has no field `{}`", self.name_text(name))
+                }
+                FieldMismatch::Repeated(name) => {
+                    format!("the field `{}` is given twice", self.name_text(name))
+                }
+                FieldMismatch::Missing(name) => {
+                    format!("`{record}` needs its field `{}`", self.name_text(name))
+                }
+            })
+        })
+    }
+
+    /// A variant is written in another way than its payload asks for.
+    fn variant_form_fault(&self, variant: VariantId) -> JSError {
+        let name = self.variant_name(variant);
+        JSError::Message(match self.payload_shape(variant) {
+            Some(PayloadShape::Tuple(_)) => format!("`{name}` is written `{name}(..)`"),
+            Some(PayloadShape::Struct(_)) => format!("`{name}` is written `{name} {{ .. }}`"),
+            Some(PayloadShape::Unit) | None => format!("`{name}` holds no values"),
+        })
+    }
+
+    fn unit_variant(&mut self, variant: VariantId) -> Result<JSValue> {
+        match self.payload_shape(variant) {
+            Some(PayloadShape::Unit) => Ok(self.new_variant(variant, Vec::new())),
+            _ => Err(self.variant_form_fault(variant)),
+        }
+    }
+
+    fn alloc_object(&mut self, object: Object) -> ObjId {
+        ObjId(self.objects.alloc(object).index() as u32)
+    }
+
+    fn new_record(&mut self, record: RecordId, fields: Vec<JSValue>) -> JSValue {
+        match record {
+            RecordId::Struct(def) => self.new_struct(def, fields),
+            RecordId::Variant(variant) => self.new_variant(variant, fields),
+        }
+    }
+
+    /// `fields` must have a value for each field of `def`, in declaration
+    /// order.
+    pub(crate) fn new_struct(&mut self, def: TypeDefId, fields: Vec<JSValue>) -> JSValue {
+        debug_assert_eq!(self.types.fields(def).map(<[_]>::len), Some(fields.len()));
+        self.growth_bytes += crate::heap::PER_ENTRY * fields.len() as u64;
+        JSValue::Struct(self.alloc_object(Object::structure(def, fields)))
+    }
+
+    /// `payload` must have each value that `variant` holds, in declaration
+    /// order.
+    pub(crate) fn new_variant(&mut self, variant: VariantId, payload: Vec<JSValue>) -> JSValue {
+        debug_assert_eq!(
+            self.payload_shape(variant).map(PayloadShape::len),
+            Some(payload.len())
+        );
+        self.growth_bytes += crate::heap::PER_ENTRY * payload.len() as u64;
+        JSValue::Enum(self.alloc_object(Object::variant(variant, payload)))
     }
 
     fn tuple_elements(&self, id: ObjId) -> Result<&[JSValue]> {
@@ -1574,7 +1853,21 @@ impl CEKH {
         }
     }
 
+    /// The place of a field in the struct `id`.
+    fn field_slot(&self, id: ObjId, name: StrId) -> Result<(TypeDefId, usize)> {
+        let def = self.struct_data(id)?.def;
+        let fields = self.types.fields(def).unwrap_or(&[]);
+        let slot = fields.iter().position(|field| field.name == name);
+        slot.map(|slot| (def, slot)).ok_or_else(|| {
+            self.name_fault(&format!("`{}` has no field", self.type_name(def)), name)
+        })
+    }
+
     fn get_property(&self, obj: JSValue, property: StrId) -> Result<JSValue> {
+        if let JSValue::Struct(id) = obj {
+            let (_, slot) = self.field_slot(id, property)?;
+            return Ok(self.struct_data(id)?.fields[slot]);
+        }
         let JSValue::Object(id) = obj else {
             return Err(self.property_fault(obj, property));
         };
@@ -1589,7 +1882,26 @@ impl CEKH {
         self.name_fault(&format!("{} has no property", obj.kind()), property)
     }
 
+    fn set_field(&mut self, id: ObjId, name: StrId, value: JSValue) -> Result<()> {
+        let (def, slot) = self.field_slot(id, name)?;
+        if !self.types.fields(def).is_some_and(|fields| fields[slot].mutable) {
+            return Err(JSError::Message(format!(
+                "the field `{}` of `{}` is not `mut`",
+                self.name_text(name),
+                self.type_name(def)
+            )));
+        }
+        match self.objects.get_mut(id.into_arena_id()).map(|obj| &mut obj.kind) {
+            Some(ObjectKind::Struct(data)) => data.fields[slot] = value,
+            _ => return Err(JSError::InternalError("struct value without struct data")),
+        }
+        Ok(())
+    }
+
     fn set_property(&mut self, obj: JSValue, property: StrId, value: JSValue) -> Result<()> {
+        if let JSValue::Struct(id) = obj {
+            return self.set_field(id, property, value);
+        }
         let name = self.strings.get(property).unwrap_or("?");
         let obj_id = match obj {
             JSValue::Object(id) => id,
@@ -1647,23 +1959,6 @@ impl CEKH {
         let slot = array_slot(key, elements.len())?;
         elements[slot] = value;
         Ok(())
-    }
-
-    pub fn to_string(&self, val: JSValue) -> String {
-        match val {
-            JSValue::Unit => "()".to_string(),
-            JSValue::Bool(true) => "true".to_string(),
-            JSValue::Bool(false) => "false".to_string(),
-            JSValue::Int(n) => n.to_string(),
-            JSValue::Float(f) => float_text(f),
-            JSValue::String(str_id) => self.strings.get(str_id).unwrap_or("").to_string(),
-            JSValue::Object(_) => "[object Object]".to_string(),
-            JSValue::Array(_) => "[object Array]".to_string(),
-            JSValue::Tuple(_) => "[object Tuple]".to_string(),
-            JSValue::Function(_) | JSValue::Native(_) => "[object Function]".to_string(),
-            JSValue::Continuation(..) => "[cont Continuation]".to_string(),
-            JSValue::Handler(_) => "[handler Handler]".to_string(),
-        }
     }
 
     fn try_match_arms(
@@ -1803,6 +2098,69 @@ impl CEKH {
                 }
 
                 Ok(Some(all_bindings))
+            }
+
+            Pattern::Struct {
+                scope,
+                name,
+                fields_start,
+                fields_count,
+                rest,
+            } => {
+                let record = self.find_record(scope, name)?;
+                let fields = ast.get_pattern_field_list(fields_start, fields_count);
+                let slots = self.slots(record, fields.iter().map(|field| field.key), rest)?;
+                let values = match (record, val) {
+                    (RecordId::Struct(def), JSValue::Struct(id)) => {
+                        let data = self.struct_data(id)?;
+                        (data.def == def).then_some(&data.fields)
+                    }
+                    (RecordId::Variant(variant), JSValue::Enum(id)) => {
+                        let data = self.enum_data(id)?;
+                        (data.variant == variant).then_some(&data.payload)
+                    }
+                    _ => None,
+                };
+                let Some(values) = values else {
+                    return Ok(None);
+                };
+                let mut all_bindings = HashMap::new();
+                for (field, slot) in fields.iter().zip(slots) {
+                    match self.match_pattern(field.pattern, values[slot], ast)? {
+                        Some(bindings) => all_bindings.extend(bindings),
+                        None => return Ok(None),
+                    }
+                }
+                Ok(Some(all_bindings))
+            }
+
+            Pattern::Variant {
+                scope,
+                name,
+                elems_start,
+                elems_count,
+            } => {
+                let variant = self
+                    .find_variant(scope, name)?
+                    .ok_or_else(|| self.path_fault(scope, name))?;
+                match (self.payload_shape(variant), elems_count) {
+                    (Some(PayloadShape::Unit), 0) => {}
+                    (Some(PayloadShape::Tuple(count)), 1..) => {
+                        Arity::Exactly(*count as usize).check(elems_count as usize, || {
+                            format!("`{}`", self.variant_name(variant))
+                        })?;
+                    }
+                    _ => return Err(self.variant_form_fault(variant)),
+                }
+                let JSValue::Enum(id) = val else {
+                    return Ok(None);
+                };
+                let data = self.enum_data(id)?;
+                if data.variant != variant {
+                    return Ok(None);
+                }
+                let patterns = ast.get_pattern_list(elems_start, elems_count);
+                self.match_elements(patterns, &data.payload, ast)
             }
         }
     }
@@ -2168,6 +2526,23 @@ impl CEKH {
                 env,
                 ..
             } => Kont::ObjectK {
+                done,
+                props_start,
+                props_idx,
+                props_count,
+                env,
+                k: new_k,
+            },
+            Kont::StructK {
+                record,
+                done,
+                props_start,
+                props_idx,
+                props_count,
+                env,
+                ..
+            } => Kont::StructK {
+                record,
                 done,
                 props_start,
                 props_idx,

@@ -284,20 +284,17 @@ fn a_name_before_the_block_of_a_head_is_not_a_struct_literal() {
 
 #[test]
 fn a_struct_literal_parses_outside_of_a_head_or_inside_brackets() {
-    for source in [
-        "Point { x: 1, y: 2 }",
-        "Shape::Dot { at: 1 };",
-        "let p = Point { x: 1 }; 1",
-        "if (Point { x: 1 }) == 1 { 1 }",
-        "match [Point { x: 1 }] { _ => 1 }",
-        "let f = |p| p; while f(Point { x: 1 }) { 1; }",
-        "for x in { let p = Point { x: 1 }; [p] } { 1; }",
+    for (source, expected) in [
+        ("Point { x: 1 }.x", 1),
+        ("match (Shape::Dot { at: 2 }) { Shape::Dot { at } => at }", 2),
+        ("let p = Point { x: 3 }; p.x", 3),
+        ("if (Point { x: 1 }) == (Point { x: 1 }) { 4 } else { 0 }", 4),
+        ("match [Point { x: 5 }] { [Point { x }] => x, _ => 0 }", 5),
+        ("let f = |p| p.x < 1; while f(Point { x: 1 }) { 1; } 6", 6),
+        ("let mut n = 0; for x in { let p = Point { x: 7 }; [p] } { n = x.x; } n", 7),
     ] {
-        assert_eq!(
-            fault(source),
-            "struct literals are not supported yet",
-            "{source}"
-        );
+        let program = format!("struct Point {{ x: i64 }} enum Shape {{ Dot {{ at: i64 }} }} {source}");
+        assert_eq!(eval(&program), JSValue::Int(expected), "{source}");
     }
     assert_syntax_errors(&[
         ("if Point { x: 1 } == 1 { 1 }", "expected"),
@@ -558,9 +555,6 @@ fn a_construct_that_is_not_built_yet_says_so() {
     assert_syntax_errors(&[
         ("let (a, b) = (1, 2);", "`let` binds one name"),
         ("(1, 2).0", "`match`"),
-        ("match 1 { Option::Some(x) => x }", "enum and struct patterns are not supported yet"),
-        ("match 1 { Some(x) => x }", "enum and struct patterns are not supported yet"),
-        ("match 1 { Point { x } => x }", "enum and struct patterns are not supported yet"),
         ("effect Ask<T>() -> T;", "an effect has no type parameters"),
     ]);
 }

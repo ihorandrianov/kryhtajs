@@ -19,13 +19,15 @@ use crate::gc::GC;
 use crate::handler::{Handler, HandlerArena};
 use crate::host::HostValue;
 use crate::object::{
-    ArrayData, BoundFunctionData, FunctionData, NativeFn, Object, ObjectKind, Property,
+    ArrayData, BoundFunctionData, EnumData, FunctionData, NativeFn, Object, ObjectKind, Property,
+    StructData,
 };
 use crate::runtime::{BuiltinEffect, EffectKind, Fiber, FiberId, FiberStatus, Runtime};
 use crate::string_pool::{StrId, StringPool};
 use crate::type_table::{
-    DeclaredType, FieldShape, PayloadShape, Shape, TypeTable, VariantShape,
+    DeclaredType, FieldShape, PayloadShape, RecordId, Shape, TypeTable, VariantId, VariantShape,
 };
+use crate::types::{TypeDefId, VariantIndex};
 use crate::value::{JSValue, ObjId};
 use crate::{ContId, HandlerId};
 
@@ -179,6 +181,14 @@ fn write_value(w: &mut ByteWriter, v: JSValue) {
             w.u8(12);
             w.u32(o.0);
         }
+        JSValue::Struct(o) => {
+            w.u8(13);
+            w.u32(o.0);
+        }
+        JSValue::Enum(o) => {
+            w.u8(14);
+            w.u32(o.0);
+        }
         JSValue::Handler(h) => {
             w.u8(9);
             w.u32(h.index() as u32);
@@ -215,6 +225,8 @@ fn read_value(r: &mut ByteReader) -> Result<JSValue> {
         }
         11 => JSValue::Native(read_native_fn(r.u8()?)?),
         12 => JSValue::Tuple(ObjId(r.u32()?)),
+        13 => JSValue::Struct(ObjId(r.u32()?)),
+        14 => JSValue::Enum(ObjId(r.u32()?)),
         tag => return Err(JSError::Message(format!("snapshot: bad value tag {tag}"))),
     })
 }
@@ -397,6 +409,16 @@ fn write_object(w: &mut ByteWriter, obj: &Object) {
             w.u8(4);
             write_seq_values(w, elements);
         }
+        ObjectKind::Struct(data) => {
+            w.u8(5);
+            w.u32(data.def.0);
+            write_seq_values(w, &data.fields);
+        }
+        ObjectKind::Enum(data) => {
+            w.u8(6);
+            write_variant_id(w, data.variant);
+            write_seq_values(w, &data.payload);
+        }
         ObjectKind::Function(f) => {
             w.u8(2);
             w.u32(f.params_start);
@@ -412,6 +434,51 @@ fn write_object(w: &mut ByteWriter, obj: &Object) {
             write_seq_values(w, &b.bound_args);
         }
     }
+}
+
+fn write_variant_id(w: &mut ByteWriter, id: VariantId) {
+    w.u32(id.def.0);
+    w.u32(id.index.0);
+}
+
+fn read_variant_id(r: &mut ByteReader) -> Result<VariantId> {
+    Ok(VariantId {
+        def: TypeDefId(r.u32()?),
+        index: VariantIndex(r.u32()?),
+    })
+}
+
+fn write_record_id(w: &mut ByteWriter, id: RecordId) {
+    match id {
+        RecordId::Struct(def) => {
+            w.u8(0);
+            w.u32(def.0);
+        }
+        RecordId::Variant(variant) => {
+            w.u8(1);
+            write_variant_id(w, variant);
+        }
+    }
+}
+
+fn read_record_id(r: &mut ByteReader) -> Result<RecordId> {
+    Ok(match r.u8()? {
+        0 => RecordId::Struct(TypeDefId(r.u32()?)),
+        1 => RecordId::Variant(read_variant_id(r)?),
+        tag => return Err(JSError::Message(format!("snapshot: bad record tag {tag}"))),
+    })
+}
+
+/// The values of a struct or an enum, one for each entry of its shape. The
+/// machine finds a field by its place, so another count is refused here.
+fn read_shaped_values(r: &mut ByteReader, expected: Option<usize>) -> Result<Box<[JSValue]>> {
+    let values = read_seq_values(r)?;
+    if expected != Some(values.len()) {
+        return Err(JSError::Message(
+            "snapshot: a value does not have the shape of its type".to_string(),
+        ));
+    }
+    Ok(values.into_boxed_slice())
 }
 
 fn read_native_fn(tag: u8) -> Result<NativeFn> {
@@ -438,7 +505,7 @@ fn read_native_fn(tag: u8) -> Result<NativeFn> {
     })
 }
 
-fn read_object(r: &mut ByteReader) -> Result<Object> {
+fn read_object(r: &mut ByteReader, types: &TypeTable) -> Result<Object> {
     let n = r.u32()? as usize;
     let mut properties = HashMap::with_capacity(n.min(1 << 16));
     for _ in 0..n {
@@ -493,6 +560,17 @@ fn read_object(r: &mut ByteReader) -> Result<Object> {
                 return Err(JSError::Message("snapshot: empty tuple object".to_string()));
             }
             ObjectKind::Tuple(elements.into_boxed_slice())
+        }
+        5 => {
+            let def = TypeDefId(r.u32()?);
+            let fields = read_shaped_values(r, types.fields(def).map(<[_]>::len))?;
+            ObjectKind::Struct(StructData { def, fields })
+        }
+        6 => {
+            let variant = read_variant_id(r)?;
+            let shape = types.variant(variant);
+            let payload = read_shaped_values(r, shape.map(|shape| shape.payload.len()))?;
+            ObjectKind::Enum(EnumData { variant, payload })
         }
         tag => {
             return Err(JSError::Message(format!(
@@ -951,6 +1029,10 @@ fn write_callee(w: &mut ByteWriter, callee: Callee) {
             write_value(w, receiver);
             w.u8(method as u8);
         }
+        Callee::Variant(variant) => {
+            w.u8(2);
+            write_variant_id(w, variant);
+        }
     }
 }
 
@@ -961,6 +1043,7 @@ fn read_callee(r: &mut ByteReader) -> Result<Callee> {
             receiver: read_value(r)?,
             method: read_method(r)?,
         },
+        2 => Callee::Variant(read_variant_id(r)?),
         tag => return Err(JSError::Message(format!("snapshot: bad callee tag {tag}"))),
     })
 }
@@ -1182,6 +1265,24 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
                 w.u32(key.0);
                 write_value(w, *value);
             }
+            w.u32(*props_start);
+            w.u16(*props_idx);
+            w.u16(*props_count);
+            w.u32(env.index() as u32);
+            w.u32(k.index() as u32);
+        }
+        Kont::StructK {
+            record,
+            done,
+            props_start,
+            props_idx,
+            props_count,
+            env,
+            k,
+        } => {
+            w.u8(48);
+            write_record_id(w, *record);
+            write_seq_values(w, done);
             w.u32(*props_start);
             w.u16(*props_idx);
             w.u16(*props_count);
@@ -1488,6 +1589,15 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
                 k: ContId::new(r.u32()?),
             }
         }
+        48 => Kont::StructK {
+            record: read_record_id(r)?,
+            done: read_seq_values(r)?,
+            props_start: r.u32()?,
+            props_idx: r.u16()?,
+            props_count: r.u16()?,
+            env: EnvId::new(r.u32()?),
+            k: ContId::new(r.u32()?),
+        },
         31 => Kont::LetK {
             name: StrId(r.u32()?),
             env: EnvId::new(r.u32()?),
@@ -1984,6 +2094,32 @@ fn write_pattern(w: &mut ByteWriter, p: &Pattern) {
             w.u32(*fields_start);
             w.u16(*fields_count);
         }
+        Pattern::Struct {
+            scope,
+            name,
+            fields_start,
+            fields_count,
+            rest,
+        } => {
+            w.u8(6);
+            write_opt_u32(w, scope.map(|scope| scope.0));
+            w.u32(name.0);
+            w.u32(*fields_start);
+            w.u16(*fields_count);
+            w.bool_(*rest);
+        }
+        Pattern::Variant {
+            scope,
+            name,
+            elems_start,
+            elems_count,
+        } => {
+            w.u8(7);
+            w.u32(scope.0);
+            w.u32(name.0);
+            w.u32(*elems_start);
+            w.u16(*elems_count);
+        }
     }
 }
 
@@ -2001,6 +2137,19 @@ fn read_pattern(r: &mut ByteReader) -> Result<Pattern> {
             fields_count: r.u16()?,
         },
         5 => Pattern::Tuple {
+            elems_start: r.u32()?,
+            elems_count: r.u16()?,
+        },
+        6 => Pattern::Struct {
+            scope: read_opt_u32(r)?.map(StrId),
+            name: StrId(r.u32()?),
+            fields_start: r.u32()?,
+            fields_count: r.u16()?,
+            rest: r.bool_()?,
+        },
+        7 => Pattern::Variant {
+            scope: StrId(r.u32()?),
+            name: StrId(r.u32()?),
             elems_start: r.u32()?,
             elems_count: r.u16()?,
         },
@@ -2178,7 +2327,7 @@ fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut Byte
 
 fn read_arena<T>(
     r: &mut ByteReader,
-    read_elem: fn(&mut ByteReader) -> Result<T>,
+    mut read_elem: impl FnMut(&mut ByteReader) -> Result<T>,
 ) -> Result<Arena<T>> {
     let n = r.u32()? as usize;
     let mut data = Vec::with_capacity(n.min(1 << 16));
@@ -2307,7 +2456,7 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
     let types = read_types(&mut r, &mut strings)?;
     let ast = read_ast(&mut r)?;
 
-    let objects = read_arena(&mut r, read_object)?;
+    let objects = read_arena(&mut r, |r| read_object(r, &types))?;
     let env_arena = read_arena(&mut r, read_env)?;
     let cont_arena = read_arena(&mut r, read_kont)?;
     // `from_arena` only debug_asserts non-emptiness; a format-valid but
@@ -2438,7 +2587,7 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         // Transient per-slice state; not part of the snapshot.
         steps_spent: 0,
         heap,
-        array_growth_bytes: 0,
+        growth_bytes: 0,
     };
 
     let mut rt = Runtime {
@@ -2480,6 +2629,11 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::type_table::prelude;
+
+    fn types() -> TypeTable {
+        TypeTable::with_prelude(&mut StringPool::new())
+    }
 
     #[test]
     fn ast_round_trips_through_bytes() {
@@ -2617,7 +2771,7 @@ mod tests {
             read_value(&mut r).unwrap(),
             JSValue::Native(NativeFn::MathSign)
         );
-        let obj2 = read_object(&mut r).unwrap();
+        let obj2 = read_object(&mut r, &types()).unwrap();
         assert_eq!(obj2.get(StrId(4)), Some(JSValue::Int(7)));
         assert_eq!(obj2.prototype, Some(crate::ObjId(11)));
         assert!(!obj2.properties[&StrId(4)].writable);
@@ -2661,13 +2815,13 @@ mod tests {
         let bytes = w.finish();
 
         let mut r = ByteReader::new(&bytes);
-        match read_object(&mut r).unwrap().kind {
+        match read_object(&mut r, &types()).unwrap().kind {
             ObjectKind::Array(a) => {
                 assert_eq!(a.elements, vec![JSValue::Int(1), JSValue::Unit])
             }
             _ => panic!("expected Array"),
         }
-        match read_object(&mut r).unwrap().kind {
+        match read_object(&mut r, &types()).unwrap().kind {
             ObjectKind::Function(f) => {
                 assert_eq!(f.params_start, 2);
                 assert_eq!(f.params_count, 3);
@@ -2677,7 +2831,7 @@ mod tests {
             }
             _ => panic!("expected Function"),
         }
-        match read_object(&mut r).unwrap().kind {
+        match read_object(&mut r, &types()).unwrap().kind {
             ObjectKind::BoundFunction(b) => {
                 assert_eq!(b.target, ObjId(12));
                 assert_eq!(b.this_arg, JSValue::Bool(true));
@@ -2685,7 +2839,7 @@ mod tests {
             }
             _ => panic!("expected BoundFunction"),
         }
-        match read_object(&mut r).unwrap().kind {
+        match read_object(&mut r, &types()).unwrap().kind {
             ObjectKind::Tuple(elements) => assert_eq!(*elements, [JSValue::Int(4)]),
             _ => panic!("expected Tuple"),
         }
@@ -2698,7 +2852,7 @@ mod tests {
         w2.u8(99); // bogus kind tag
         let bytes2 = w2.finish();
         let mut r2 = ByteReader::new(&bytes2);
-        assert!(read_object(&mut r2).is_err());
+        assert!(read_object(&mut r2, &types()).is_err());
     }
 
     #[test]
@@ -2708,7 +2862,7 @@ mod tests {
         let mut w = ByteWriter::new();
         write_object(&mut w, &array);
         let bytes = w.finish();
-        let Err(err) = read_object(&mut ByteReader::new(&bytes)) else {
+        let Err(err) = read_object(&mut ByteReader::new(&bytes), &types()) else {
             panic!("decoded an array that carries named properties");
         };
         assert!(
@@ -2718,13 +2872,52 @@ mod tests {
     }
 
     #[test]
+    fn a_struct_or_enum_object_must_have_the_shape_of_its_type() {
+        let option = |index| VariantId {
+            def: prelude::OPTION,
+            index: VariantIndex(index),
+        };
+        let one = || vec![JSValue::Int(1)];
+        for object in [
+            Object::structure(prelude::FORK_OPTIONS, one()),
+            Object::variant(prelude::SOME, one()),
+            Object::variant(prelude::NONE, vec![]),
+        ] {
+            let mut w = ByteWriter::new();
+            write_object(&mut w, &object);
+            let bytes = w.finish();
+            let decoded = read_object(&mut ByteReader::new(&bytes), &types()).unwrap();
+            let mut again = ByteWriter::new();
+            write_object(&mut again, &decoded);
+            assert_eq!(again.finish(), bytes);
+        }
+        for object in [
+            Object::structure(prelude::FORK_OPTIONS, vec![]),
+            Object::structure(prelude::OPTION, one()),
+            Object::structure(TypeDefId(1000), one()),
+            Object::variant(prelude::SOME, vec![]),
+            Object::variant(prelude::NONE, one()),
+            Object::variant(option(2), vec![]),
+            Object::variant(VariantId { def: prelude::FORK_OPTIONS, ..option(0) }, one()),
+        ] {
+            let mut w = ByteWriter::new();
+            write_object(&mut w, &object);
+            let bytes = w.finish();
+            let Err(error) = read_object(&mut ByteReader::new(&bytes), &types()) else {
+                panic!("decoded a value of another shape than its type");
+            };
+            assert!(error.to_string().contains("shape of its type"), "{error}");
+        }
+    }
+
+    #[test]
     fn an_empty_tuple_object_is_rejected() {
         let mut empty = Object::new();
         empty.kind = ObjectKind::Tuple(Box::new([]));
         let mut w = ByteWriter::new();
         write_object(&mut w, &empty);
         let bytes = w.finish();
-        let Err(err) = read_object(&mut ByteReader::new(&bytes)) else {
+        let Err(err) = read_object(&mut ByteReader::new(&bytes), &types()) else {
             panic!("decoded a second spelling of the unit value");
         };
         assert!(err.to_string().contains("empty tuple"), "{err}");
@@ -3094,6 +3287,15 @@ mod tests {
                 env,
                 k,
             },
+            Kont::StructK {
+                record: RecordId::Variant(prelude::SOME),
+                done: vec![JSValue::Int(7)],
+                props_start: 2,
+                props_idx: 1,
+                props_count: 5,
+                env,
+                k,
+            },
             Kont::LetK { name, env, k },
             Kont::BlockK {
                 block,
@@ -3173,7 +3375,7 @@ mod tests {
             Kont::HandleWithK { body: e3, env, k },
         ];
 
-        assert_eq!(variants.len(), 37, "expected all 37 Kont variants covered");
+        assert_eq!(variants.len(), 38, "expected all 38 Kont variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -3393,9 +3595,22 @@ mod tests {
                 fields_start: 1,
                 fields_count: 2,
             },
+            Pattern::Struct {
+                scope: Some(StrId(3)),
+                name: StrId(4),
+                fields_start: 1,
+                fields_count: 2,
+                rest: true,
+            },
+            Pattern::Variant {
+                scope: StrId(3),
+                name: StrId(4),
+                elems_start: 1,
+                elems_count: 2,
+            },
         ];
 
-        assert_eq!(variants.len(), 6, "expected all 6 Pattern variants covered");
+        assert_eq!(variants.len(), 8, "expected all 8 Pattern variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();

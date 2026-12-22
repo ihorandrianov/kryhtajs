@@ -14,6 +14,7 @@ pub mod ast;
 pub mod builtins;
 pub mod cekh;
 pub mod cont;
+mod display;
 pub mod env;
 pub mod error;
 pub mod fuel;

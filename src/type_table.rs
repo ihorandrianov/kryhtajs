@@ -45,6 +45,21 @@ pub struct VariantId {
     pub index: VariantIndex,
 }
 
+/// What has named fields: a struct, or a variant such as `Shape::Rect { w, h }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordId {
+    Struct(TypeDefId),
+    Variant(VariantId),
+}
+
+/// Why the names in a literal or a pattern are not the fields of its record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldMismatch {
+    Unknown(StrId),
+    Repeated(StrId),
+    Missing(StrId),
+}
+
 pub mod prelude {
     use super::{FaultKind, TypeDefId, VariantId, VariantIndex};
 
@@ -333,6 +348,20 @@ impl TypeTable {
         })
     }
 
+    /// The names of the fields of a record, in declaration order. `None` if
+    /// `id` names nothing with named fields.
+    pub fn field_names(&self, id: RecordId) -> Option<Vec<StrId>> {
+        match id {
+            RecordId::Struct(def) => {
+                Some(self.fields(def)?.iter().map(|field| field.name).collect())
+            }
+            RecordId::Variant(variant) => match &self.variant(variant)?.payload {
+                PayloadShape::Struct(fields) => Some(fields.clone()),
+                PayloadShape::Unit | PayloadShape::Tuple(_) => None,
+            },
+        }
+    }
+
     /// The types that programs declared, without the prelude.
     pub fn user_types(&self) -> &[DeclaredType] {
         &self.types[prelude::COUNT..]
@@ -355,6 +384,31 @@ impl TypeTable {
             }
             names
         })
+    }
+}
+
+/// The place in `fields` of each name in `given`, which must have every field
+/// once. With `rest` it can leave fields out.
+pub fn field_slots(
+    fields: &[StrId],
+    given: impl IntoIterator<Item = StrId>,
+    rest: bool,
+) -> Result<Vec<usize>, FieldMismatch> {
+    let mut taken = vec![false; fields.len()];
+    let mut slots = Vec::with_capacity(fields.len());
+    for name in given {
+        let slot = fields
+            .iter()
+            .position(|field| *field == name)
+            .ok_or(FieldMismatch::Unknown(name))?;
+        if std::mem::replace(&mut taken[slot], true) {
+            return Err(FieldMismatch::Repeated(name));
+        }
+        slots.push(slot);
+    }
+    match taken.iter().position(|taken| !taken) {
+        Some(slot) if !rest => Err(FieldMismatch::Missing(fields[slot])),
+        _ => Ok(slots),
     }
 }
 

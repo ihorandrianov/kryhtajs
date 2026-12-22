@@ -37,6 +37,8 @@ pub enum JSValue {
     Native(NativeFn),
     Array(ObjId),
     Tuple(ObjId),
+    Struct(ObjId),
+    Enum(ObjId),
     Handler(HandlerId),
     /// Captured stack, its environment, and the HandlerK that caught the
     /// effect. Resume rebuilds the stack up to and including that handler.
@@ -54,6 +56,8 @@ pub(crate) enum Kind {
     Object,
     Array,
     Tuple,
+    Struct,
+    Enum,
     Function,
     Handler,
     Continuation,
@@ -67,6 +71,8 @@ impl Kind {
             Kind::Object
             | Kind::Array
             | Kind::Tuple
+            | Kind::Struct
+            | Kind::Enum
             | Kind::Function
             | Kind::Handler
             | Kind::Continuation => false,
@@ -85,6 +91,8 @@ impl fmt::Display for Kind {
             Kind::Object => "object",
             Kind::Array => "array",
             Kind::Tuple => "tuple",
+            Kind::Struct => "struct",
+            Kind::Enum => "enum",
             Kind::Function => "function",
             Kind::Handler => "handler",
             Kind::Continuation => "continuation",
@@ -103,6 +111,8 @@ impl JSValue {
             JSValue::Object(_) => Kind::Object,
             JSValue::Array(_) => Kind::Array,
             JSValue::Tuple(_) => Kind::Tuple,
+            JSValue::Struct(_) => Kind::Struct,
+            JSValue::Enum(_) => Kind::Enum,
             JSValue::Function(_) | JSValue::Native(_) => Kind::Function,
             JSValue::Handler(_) => Kind::Handler,
             JSValue::Continuation(..) => Kind::Continuation,
@@ -114,6 +124,8 @@ impl JSValue {
             JSValue::Object(id)
             | JSValue::Array(id)
             | JSValue::Tuple(id)
+            | JSValue::Struct(id)
+            | JSValue::Enum(id)
             | JSValue::Function(id) => Some(*id),
             _ => None,
         }

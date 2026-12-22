@@ -139,9 +139,9 @@ fn a_tuple_result_prints_as_a_tuple() {
     let bin = env!("CARGO_BIN_EXE_vuzol");
 
     for (source, shown) in [
-        ("(1, \"a\")", "(1, 'a')\n"),
+        ("(1, \"a\")", "(1, \"a\")\n"),
         ("(1,)", "(1,)\n"),
-        ("[(1, 2)]", "[[Tuple]]\n"),
+        ("[(1, 2)]", "[(1, 2)]\n"),
     ] {
         std::fs::write(&script, source).unwrap();
         let out = Command::new(bin).arg(&script).output().unwrap();

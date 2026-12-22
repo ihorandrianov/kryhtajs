@@ -6,6 +6,8 @@ use crate::arity::Arity;
 use crate::ast::ExprId;
 use crate::env::EnvId;
 use crate::string_pool::StrId;
+use crate::type_table::VariantId;
+use crate::types::TypeDefId;
 use crate::value::{JSValue, ObjId};
 
 pub struct Object {
@@ -127,8 +129,24 @@ pub enum ObjectKind {
     Array(ArrayData),
     /// Never empty: `()` is `JSValue::Unit`.
     Tuple(Box<[JSValue]>),
+    Struct(StructData),
+    Enum(EnumData),
     Function(FunctionData),
     BoundFunction(BoundFunctionData),
+}
+
+#[derive(Clone, Debug)]
+pub struct StructData {
+    pub def: TypeDefId,
+    /// In declaration order, one for each field of `def`.
+    pub fields: Box<[JSValue]>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumData {
+    pub variant: VariantId,
+    /// In declaration order, one for each value that `variant` holds.
+    pub payload: Box<[JSValue]>,
 }
 
 impl Default for ObjectKind {
@@ -186,6 +204,28 @@ impl Object {
             properties: HashMap::new(),
             prototype: None,
             kind: ObjectKind::Tuple(elements.into_boxed_slice()),
+        }
+    }
+
+    pub fn structure(def: TypeDefId, fields: Vec<JSValue>) -> Self {
+        Self::of_kind(ObjectKind::Struct(StructData {
+            def,
+            fields: fields.into_boxed_slice(),
+        }))
+    }
+
+    pub fn variant(variant: VariantId, payload: Vec<JSValue>) -> Self {
+        Self::of_kind(ObjectKind::Enum(EnumData {
+            variant,
+            payload: payload.into_boxed_slice(),
+        }))
+    }
+
+    fn of_kind(kind: ObjectKind) -> Self {
+        Self {
+            properties: HashMap::new(),
+            prototype: None,
+            kind,
         }
     }
 

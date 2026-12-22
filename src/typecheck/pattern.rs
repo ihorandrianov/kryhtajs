@@ -161,6 +161,30 @@ impl Checker<'_> {
                 }
                 None
             }
+            Pattern::Struct {
+                fields_start,
+                fields_count,
+                ..
+            } => {
+                self.unsupported(span, "struct patterns are");
+                for field in self
+                    .arena
+                    .get_pattern_field_list(fields_start, fields_count)
+                {
+                    self.pattern(field.pattern, &Type::Error, bound);
+                }
+                None
+            }
+            Pattern::Variant {
+                elems_start,
+                elems_count,
+                ..
+            } => {
+                self.unsupported(span, "enum patterns are");
+                let elems = self.arena.get_pattern_list(elems_start, elems_count);
+                self.elements(elems, |_| Type::Error, false, bound);
+                None
+            }
         }
     }
 
