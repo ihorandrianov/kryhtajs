@@ -15,32 +15,30 @@ pub enum Token<'a> {
     String(&'a str),
     Identifier(&'a str),
     Let,
-    Const,
-    Function,
+    Mut,
+    Fn,
+    Struct,
+    Enum,
+    Effect,
     Return,
     If,
     Else,
     While,
     For,
+    In,
     Break,
     Continue,
-    Throw,
-    Try,
     Match,
     Perform,
     Handle,
     Handler,
     With,
     As,
-    Do,
     Plus,
     Minus,
     Star,
     Slash,
     Percent,
-    StarStar,
-    PlusPlus,
-    MinusMinus,
     EqEq,
     BangEq,
     Lt,
@@ -48,9 +46,9 @@ pub enum Token<'a> {
     Gt,
     GtEq,
     AmpAmp,
+    Pipe,
     PipePipe,
     Bang,
-    Question,
     Eq,
     LParen,
     RParen,
@@ -60,11 +58,14 @@ pub enum Token<'a> {
     RBracket,
     Comma,
     Dot,
+    DotDot,
     Colon,
     ColonColon,
     Semicolon,
-    Arrow,     // =>
-    ThinArrow, // ->
+    /// `->`
+    Arrow,
+    /// `=>`
+    FatArrow,
     Eof,
 }
 
@@ -179,15 +180,26 @@ impl<'a> Lexer<'a> {
             ':' if self.eat(':') => Token::ColonColon,
             ':' => Token::Colon,
             ';' => Token::Semicolon,
+            '.' if self.eat('.') => {
+                if self.peek() == Some('=') {
+                    return Err(self.error("`..=` is not supported, a range ends before its end"));
+                }
+                Token::DotDot
+            }
             '.' => Token::Dot,
             '/' => Token::Slash,
             '%' => Token::Percent,
-            '+' if self.eat('+') => Token::PlusPlus,
+            '+' | '-' if self.eat(c) => {
+                return Err(self.error(format!(
+                    "`{c}{c}` is not supported, write the assignment out as in `x = x {c} 1`"
+                )));
+            }
             '+' => Token::Plus,
-            '-' if self.eat('-') => Token::MinusMinus,
-            '-' if self.eat('>') => Token::ThinArrow,
+            '-' if self.eat('>') => Token::Arrow,
             '-' => Token::Minus,
-            '*' if self.eat('*') => Token::StarStar,
+            '*' if self.eat('*') => {
+                return Err(self.error("`**` is not supported, use `Math::pow`"));
+            }
             '*' => Token::Star,
             '=' if self.eat('=') => {
                 if self.peek() == Some('=') {
@@ -195,7 +207,7 @@ impl<'a> Lexer<'a> {
                 }
                 Token::EqEq
             }
-            '=' if self.eat('>') => Token::Arrow,
+            '=' if self.eat('>') => Token::FatArrow,
             '=' => Token::Eq,
             '!' if self.eat('=') => {
                 if self.peek() == Some('=') {
@@ -210,13 +222,16 @@ impl<'a> Lexer<'a> {
             '>' => Token::Gt,
             '&' if self.eat('&') => Token::AmpAmp,
             '|' if self.eat('|') => Token::PipePipe,
+            '|' => Token::Pipe,
             '~' => return Err(self.error("`~` is not supported")),
             '?' if self.peek() == Some('?') => {
                 return Err(
                     self.error("`??` is not supported, there is no null to fall back from")
                 );
             }
-            '?' => Token::Question,
+            '?' => {
+                return Err(self.error("`?` is not supported, write `if a { b } else { c }`"));
+            }
             '"' => self.string()?,
             '\'' => return Err(self.error("a string is written in double quotes")),
             '0'..='9' => self.number()?,
@@ -269,7 +284,27 @@ impl<'a> Lexer<'a> {
     fn identifier_or_keyword(&mut self) -> Result<Token<'a>> {
         self.skip_while(|c| c.is_ascii_alphanumeric() || c == '_');
         Ok(match &self.source[self.start..self.pos] {
-            "var" => return Err(self.error("`var` is not supported, use `let`")),
+            word @ ("var" | "const") => {
+                return Err(self.error(format!("`{word}` is not supported, use `let`")));
+            }
+            "function" => {
+                return Err(self.error(
+                    "`function` is not supported, write `fn name(x) { .. }` or `|x| x + 1`",
+                ));
+            }
+            "do" => {
+                return Err(self.error("`do` is not supported, a block is an expression already"));
+            }
+            "throw" => {
+                return Err(self.error(
+                    "`throw` is not supported, return an `{ err: .. }` value or perform an effect",
+                ));
+            }
+            "try" => {
+                return Err(self.error(
+                    "`try` is not supported, use `handle { .. } with { .. }` to recover from an effect",
+                ));
+            }
             "this" => return Err(self.error("`this` is not supported")),
             "typeof" => return Err(self.error("`typeof` is not supported")),
             word @ ("undefined" | "null") => {
@@ -280,24 +315,25 @@ impl<'a> Lexer<'a> {
             "true" => Token::True,
             "false" => Token::False,
             "let" => Token::Let,
-            "const" => Token::Const,
-            "function" => Token::Function,
+            "mut" => Token::Mut,
+            "fn" => Token::Fn,
+            "struct" => Token::Struct,
+            "enum" => Token::Enum,
+            "effect" => Token::Effect,
             "return" => Token::Return,
             "if" => Token::If,
             "else" => Token::Else,
             "while" => Token::While,
             "for" => Token::For,
+            "in" => Token::In,
             "break" => Token::Break,
             "continue" => Token::Continue,
-            "throw" => Token::Throw,
-            "try" => Token::Try,
             "match" => Token::Match,
             "perform" => Token::Perform,
             "handle" => Token::Handle,
             "handler" => Token::Handler,
             "with" => Token::With,
             "as" => Token::As,
-            "do" => Token::Do,
             name => Token::Identifier(name),
         })
     }
@@ -346,9 +382,9 @@ mod tests {
     #[test]
     fn a_range_between_integers_keeps_both_dots() {
         use Token::*;
-        assert_eq!(tokens("1..5"), [Int(1), Dot, Dot, Int(5)]);
-        assert_eq!(tokens("1.5..2.5"), [Float(1.5), Dot, Dot, Float(2.5)]);
-        assert_eq!(tokens("n.."), [Identifier("n"), Dot, Dot]);
+        assert_eq!(tokens("1..5"), [Int(1), DotDot, Int(5)]);
+        assert_eq!(tokens("1.5..2.5"), [Float(1.5), DotDot, Float(2.5)]);
+        assert_eq!(tokens("n.."), [Identifier("n"), DotDot]);
     }
 
     #[test]

@@ -100,7 +100,7 @@ fn fuel_flag_works_in_any_position() {
     let dir = std::env::temp_dir().join("vuzol_cli_fuel");
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("bounded.js");
-    std::fs::write(&script, "let x = 0; while (x < 500) { x = x + 1; } x").unwrap();
+    std::fs::write(&script, "let mut x = 0; while x < 500 { x = x + 1; } x").unwrap();
 
     let bin = env!("CARGO_BIN_EXE_vuzol");
 
@@ -163,7 +163,7 @@ fn printing_shows_the_kind_of_a_number() {
         ("-0.0", "-0.0"),
         ("9007199254740993", "9007199254740993"),
         ("9223372036854775808.0", "9.223372036854776e18"),
-        ("10.0 ** 16.0", "1e16"),
+        ("Math::pow(10.0, 16.0)", "1e16"),
         ("0.0 / 0.0", "NaN"),
         ("1.0 / 0.0", "Infinity"),
         ("-1.0 / 0.0", "-Infinity"),

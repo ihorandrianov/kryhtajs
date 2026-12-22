@@ -16,8 +16,8 @@ fn main() -> Result<()> {
     rt.grant("AskHuman")?;
     rt.record_to(log)?;
     let outcome = rt.eval_hosted(
-        "let a = perform Fork!(() => perform AskHuman!(\"deploy?\"));\n\
-         let b = perform Fork!(() => perform AskHuman!(\"notify?\"));\n\
+        "let a = perform Fork!(|| perform AskHuman!(\"deploy?\"));\n\
+         let b = perform Fork!(|| perform AskHuman!(\"notify?\"));\n\
          let ra = perform Join!(a);\n\
          let rb = perform Join!(b);\n\
          perform Print!(ra.ok, rb.ok);\n\

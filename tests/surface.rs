@@ -401,7 +401,7 @@ fn a_statement_span_includes_its_semicolon() {
     let program = parse(source);
     let roots = program
         .arena
-        .get_stmt_list(program.arena.root_start, program.arena.root_count);
+        .get_stmt_list(program.arena.root.stmts_start, program.arena.root.stmts_count);
     let texts: Vec<&str> = roots
         .iter()
         .map(|id| program.surface.stmt(*id).span.text(source))

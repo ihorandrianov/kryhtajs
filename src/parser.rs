@@ -1,15 +1,29 @@
-//! JavaScript parser
+//! Turns Vuzol source into the tree that runs and the `Surface` beside it.
+//!
+//! A recursive descent parser. This file holds the token helpers and the
+//! statements; expressions, patterns, and types with declarations each have a
+//! file of their own.
+
+mod expr;
+mod item;
+mod pattern;
 
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use crate::ast::{
-    AstArena, BinaryOp, Expr, ExprId, MatchArm, Pattern, PatternId, Stmt, StmtId, UnaryOp,
-};
+use crate::ast::{AstArena, Block, Expr, ExprId, Pattern, PatternId, Stmt, StmtId};
 use crate::error::{JSError, Result};
-use crate::lexer::{INT_OUT_OF_RANGE, Lexer, Token};
-use crate::span::{LineCol, Span};
+use crate::lexer::{Lexer, Token};
+use crate::span::{BytePos, LineCol, Span};
 use crate::string_pool::{StrId, StringPool};
+use crate::surface::{Binding, Declaration, ExprDetail, Name, Param, StmtDetail, Surface};
+
+/// Everything one parse produces.
+pub struct ParsedProgram {
+    pub arena: AstArena,
+    pub strings: StringPool,
+    pub surface: Surface,
+}
 
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
@@ -19,6 +33,35 @@ pub struct Parser<'a> {
     previous_span: Span,
     arena: AstArena,
     strings: StringPool,
+    surface: Surface,
+    context: Context,
+}
+
+/// What the text around the current token allows.
+#[derive(Clone, Copy)]
+struct Context {
+    /// False in the head of `if`, `while`, `match` and `for`, where the brace
+    /// after a name opens the body.
+    struct_literals: bool,
+    /// Whether `break` and `continue` have a loop to act on.
+    in_loop: bool,
+    top_level: bool,
+}
+
+impl Context {
+    /// Inside brackets of any kind no brace can open the body of a head.
+    fn enter_brackets(&mut self) {
+        self.struct_literals = true;
+    }
+
+    fn leave_loops(&mut self) {
+        self.in_loop = false;
+    }
+}
+
+enum StatementOrValue {
+    Statement(StmtId),
+    Value(ExprId),
 }
 
 impl<'a> Parser<'a> {
@@ -40,16 +83,72 @@ impl<'a> Parser<'a> {
             current,
             current_span,
             previous_span: Span::default(),
+            surface: Surface::beside(&arena),
             arena,
             strings,
+            context: Context {
+                struct_literals: true,
+                in_loop: false,
+                top_level: true,
+            },
         })
     }
+
+    pub fn parse_program(mut self) -> Result<ParsedProgram> {
+        self.arena.root = self.contents(&Token::Eof)?;
+        debug_assert!(self.surface.covers(&self.arena));
+        Ok(ParsedProgram {
+            arena: self.arena,
+            strings: self.strings,
+            surface: self.surface,
+        })
+    }
+
+    // Tokens
 
     fn advance(&mut self) -> Result<Token<'a>> {
         let (next, span) = self.lexer.next_token()?;
         self.previous_span = std::mem::replace(&mut self.current_span, span);
         Ok(std::mem::replace(&mut self.current, next))
     }
+
+    /// Whether the next token is of the kind of `token`.
+    fn check(&self, token: &Token) -> bool {
+        std::mem::discriminant(&self.current) == std::mem::discriminant(token)
+    }
+
+    fn eat(&mut self, token: &Token) -> Result<bool> {
+        let found = self.check(token);
+        if found {
+            self.advance()?;
+        }
+        Ok(found)
+    }
+
+    /// Consumes `token`, which the program spells `spelled`.
+    fn expect(&mut self, token: &Token, spelled: &str) -> Result<()> {
+        if !self.eat(token)? {
+            return Err(self.expected(format!("`{spelled}`")));
+        }
+        Ok(())
+    }
+
+    /// The token after the current one.
+    fn peek(&self) -> Result<Token<'a>> {
+        Ok(self.lexer.clone().next_token()?.0)
+    }
+
+    /// The span from `start` to the end of the last consumed token.
+    fn since(&self, start: BytePos) -> Span {
+        Span::new(start, self.previous_span.end)
+    }
+
+    /// Where the next token starts.
+    fn here(&self) -> BytePos {
+        self.current_span.start
+    }
+
+    // Errors
 
     fn error_at(&self, span: Span, message: impl Into<Cow<'static, str>>) -> JSError {
         JSError::syntax(message, LineCol::of(self.lexer.source(), span.start))
@@ -60,1223 +159,271 @@ impl<'a> Parser<'a> {
         self.error_at(self.current_span, message)
     }
 
-    /// An error that points at the token `advance` just returned.
-    fn error_at_previous(&self, message: impl Into<Cow<'static, str>>) -> JSError {
-        self.error_at(self.previous_span, message)
+    /// `expected {wanted}, found ..`, pointing at the next token.
+    fn expected(&self, wanted: impl std::fmt::Display) -> JSError {
+        let found = match &self.current {
+            Token::Eof => Cow::Borrowed("the end of the program"),
+            Token::String(_) => Cow::Borrowed("a string"),
+            _ => {
+                let text = self.current_span.text(self.lexer.source());
+                Cow::Owned(format!("`{text}`"))
+            }
+        };
+        let hint = match &self.current {
+            Token::FatArrow => ", a closure is written `|x| x + 1`",
+            Token::DotDot => ", a range is written only in the head of a `for`",
+            _ => "",
+        };
+        self.error(format!("expected {wanted}, found {found}{hint}"))
     }
 
-    fn check(&self, token: &Token) -> bool {
-        std::mem::discriminant(&self.current) == std::mem::discriminant(token)
+    // Nodes. Every arena entry gets its surface entry here.
+
+    fn add_expr(&mut self, start: BytePos, expr: Expr) -> ExprId {
+        self.add_expr_with(start, expr, ExprDetail::None)
     }
 
-    fn consume(&mut self, expected: Token) -> Result<()> {
-        if !self.check(&expected) {
-            return Err(self.error("Unexpected token"));
+    fn add_expr_with(&mut self, start: BytePos, expr: Expr, detail: ExprDetail) -> ExprId {
+        let id = self.arena.alloc_expr(expr);
+        self.surface.add_expr(id, self.since(start), detail);
+        id
+    }
+
+    fn add_stmt(&mut self, start: BytePos, stmt: Stmt, detail: StmtDetail) -> StmtId {
+        let id = self.arena.alloc_stmt(stmt);
+        self.surface.add_stmt(id, self.since(start), detail);
+        id
+    }
+
+    fn add_pattern(&mut self, start: BytePos, pattern: Pattern) -> PatternId {
+        let id = self.arena.alloc_pattern(pattern);
+        self.surface.add_pattern(id, self.since(start));
+        id
+    }
+
+    /// Where `id` starts in the source.
+    fn start_of(&self, id: ExprId) -> BytePos {
+        self.surface.expr(id).span.start
+    }
+
+    // Lists. The nodes of a list are collected before any is pushed, because
+    // an item can hold a list of its own and a list must be contiguous.
+
+    /// Items separated by commas, up to and including `close`. The opening
+    /// token has been consumed. The last item may have a comma after it.
+    fn comma_list<T>(
+        &mut self,
+        close: &Token,
+        spelled: &str,
+        mut item: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut items = Vec::new();
+        while !self.eat_close(close)? {
+            items.push(item(self)?);
+            if !self.eat(&Token::Comma)? {
+                if !self.eat_close(close)? {
+                    return Err(self.expected(format!("`,` or `{spelled}`")));
+                }
+                break;
+            }
         }
-        self.advance()?;
-        Ok(())
+        Ok(items)
+    }
+
+    /// Consumes `close` if it is next. `>=` and `||` are one token each, but
+    /// their first character can close a list, as in `let x: Vec<i64>= []` and
+    /// `|a||b| a + b`.
+    fn eat_close(&mut self, close: &Token) -> Result<bool> {
+        let rest = match (close, &self.current) {
+            (Token::Gt, Token::GtEq) => Token::Eq,
+            (Token::Pipe, Token::PipePipe) => Token::Pipe,
+            _ => return self.eat(close),
+        };
+        let Span { start, end } = self.current_span;
+        let middle = BytePos(start.0 + 1);
+        self.previous_span = Span::new(start, middle);
+        self.current_span = Span::new(middle, end);
+        self.current = rest;
+        Ok(true)
     }
 
     /// AST nodes store list lengths as u16, so a longer list is rejected here
     /// instead of wrapping.
     fn list_len(&self, len: usize, too_long: &'static str) -> Result<u16> {
-        u16::try_from(len)
-            .map_err(|_| self.error(too_long))
+        u16::try_from(len).map_err(|_| self.error(too_long))
     }
 
-    fn push_params(&mut self, params: &[StrId], too_long: &'static str) -> Result<(u32, u16)> {
-        let count = self.list_len(params.len(), too_long)?;
-        let mut seen = HashSet::with_capacity(params.len());
-        // `_` marks a parameter the body ignores, so it may repeat.
-        let repeats = params
-            .iter()
-            .filter(|name| self.strings.get(**name) != Some("_"))
-            .any(|name| !seen.insert(*name));
-        if repeats {
-            return Err(self.error("duplicate parameter name"));
-        }
-        let start = self.arena.start_param_list();
-        for name in params {
-            self.arena.push_param_list(*name);
+    fn push_exprs(&mut self, exprs: Vec<ExprId>, too_long: &'static str) -> Result<(u32, u16)> {
+        let count = self.list_len(exprs.len(), too_long)?;
+        let start = self.arena.start_expr_list();
+        for expr in exprs {
+            self.arena.push_expr_list(expr);
         }
         Ok((start, count))
     }
 
-    pub fn parse_program(mut self) -> Result<(AstArena, StringPool)> {
-        // Collect all root statements first, then push them to stmt_lists
-        // This is needed because nested blocks also use stmt_lists during parsing
-        let mut root_stmts = Vec::new();
-        while !self.check(&Token::Eof) {
-            let stmt = self.parse_statement()?;
-            root_stmts.push(stmt);
-        }
-        let start = self.arena.start_stmt_list();
-        for stmt in &root_stmts {
-            self.arena.push_stmt_list(*stmt);
-        }
-        self.arena.root_start = start;
-        self.arena.root_count = root_stmts.len() as u32;
-        Ok((self.arena, self.strings))
-    }
-
-    fn parse_statement(&mut self) -> Result<StmtId> {
-        match &self.current {
-            Token::Let => self.parse_let(),
-            Token::Const => self.parse_const(),
-            Token::If => self.parse_if(),
-            Token::While => self.parse_while(),
-            Token::For => self.parse_for(),
-            Token::Function => self.parse_function_decl(),
-            Token::Return => self.parse_return(),
-            Token::Break => {
-                self.advance()?;
-                if self.check(&Token::Semicolon) {
-                    self.advance()?;
-                }
-                Ok(self.arena.alloc_stmt(Stmt::Break))
-            }
-            Token::Continue => {
-                self.advance()?;
-                if self.check(&Token::Semicolon) {
-                    self.advance()?;
-                }
-                Ok(self.arena.alloc_stmt(Stmt::Continue))
-            }
-            // Exceptions are not part of the language: expected failures are
-            // values ({ok}/{err} + match), recoverable ones are effects
-            // (perform/handle), and faults kill the fiber (observed at Join).
-            Token::Throw => Err(self.error("'throw' is not supported — return an {err: ...} value or perform an effect")),
-            Token::Try => Err(self.error("'try' is not supported — use 'handle { ... } with { ... }' for recoverable errors")),
-            Token::LBrace => self.parse_block(),
-            Token::Semicolon => {
-                self.advance()?;
-                Ok(self.arena.alloc_stmt(Stmt::Empty))
-            }
-            _ => {
-                let expr = self.parse_expression()?;
-                if self.check(&Token::Semicolon) {
-                    self.advance()?;
-                }
-                Ok(self.arena.alloc_stmt(Stmt::Expr(expr)))
+    fn push_params(
+        &mut self,
+        params: Vec<(StrId, Param)>,
+        too_long: &'static str,
+    ) -> Result<(u32, u16)> {
+        let count = self.list_len(params.len(), too_long)?;
+        let mut seen = HashSet::with_capacity(params.len());
+        for (id, param) in &params {
+            // `_` marks a parameter the body ignores, so it may repeat.
+            if self.strings.get(*id) != Some("_") && !seen.insert(*id) {
+                return Err(self.error_at(param.name, "duplicate parameter name"));
             }
         }
-    }
-
-    fn parse_let(&mut self) -> Result<StmtId> {
-        self.consume(Token::Let)?;
-        let name = match self.advance()? {
-            Token::Identifier(s) => self.strings.intern(s),
-            _ => {
-                return Err(self.error_at_previous("Expected identifier"));
-            }
-        };
-        if !self.check(&Token::Eq) {
-            return Err(self.error("'let' needs an initializer"));
+        let start = self.arena.start_param_list();
+        for ((id, param), index) in params.into_iter().zip(start..) {
+            self.arena.push_param_list(id);
+            self.surface.add_param(index, param);
         }
-        self.advance()?;
-        let init = self.parse_expression()?;
-        if self.check(&Token::Semicolon) {
-            self.advance()?;
-        }
-        Ok(self.arena.alloc_stmt(Stmt::Let { name, init }))
+        Ok((start, count))
     }
 
-    fn parse_const(&mut self) -> Result<StmtId> {
-        self.consume(Token::Const)?;
-        let name = match self.advance()? {
-            Token::Identifier(s) => self.strings.intern(s),
-            _ => {
-                return Err(self.error_at_previous("Expected identifier"));
-            }
-        };
-        self.consume(Token::Eq)?;
-        let init = self.parse_expression()?;
-        if self.check(&Token::Semicolon) {
-            self.advance()?;
-        }
-        Ok(self.arena.alloc_stmt(Stmt::Const { name, init }))
-    }
-
-    fn parse_if(&mut self) -> Result<StmtId> {
-        self.consume(Token::If)?;
-        self.consume(Token::LParen)?;
-        let test = self.parse_expression()?;
-        self.consume(Token::RParen)?;
-        let consequent = self.parse_statement()?;
-        let alternate = if self.check(&Token::Else) {
-            self.advance()?;
-            self.parse_statement()?
-        } else {
-            StmtId::NONE
-        };
-        Ok(self.arena.alloc_stmt(Stmt::If {
-            test,
-            consequent,
-            alternate,
-        }))
-    }
-
-    fn parse_while(&mut self) -> Result<StmtId> {
-        self.consume(Token::While)?;
-        self.consume(Token::LParen)?;
-        let test = self.parse_expression()?;
-        self.consume(Token::RParen)?;
-        let body = self.parse_statement()?;
-        Ok(self.arena.alloc_stmt(Stmt::While { test, body }))
-    }
-
-    fn parse_for(&mut self) -> Result<StmtId> {
-        self.consume(Token::For)?;
-        self.consume(Token::LParen)?;
-
-        let init = if self.check(&Token::Semicolon) {
-            self.advance()?;
-            StmtId::NONE
-        } else if self.check(&Token::Let) {
-            let stmt = self.parse_let()?;
-            stmt
-        } else {
-            let expr = self.parse_expression()?;
-            if self.check(&Token::Semicolon) {
-                self.advance()?;
-            }
-            self.arena.alloc_stmt(Stmt::Expr(expr))
-        };
-
-        let test = if self.check(&Token::Semicolon) {
-            self.advance()?;
-            ExprId::NONE
-        } else {
-            let e = self.parse_expression()?;
-            self.consume(Token::Semicolon)?;
-            e
-        };
-
-        let update = if self.check(&Token::RParen) {
-            ExprId::NONE
-        } else {
-            self.parse_expression()?
-        };
-        self.consume(Token::RParen)?;
-
-        let body = self.parse_statement()?;
-        Ok(self.arena.alloc_stmt(Stmt::For {
-            init,
-            test,
-            update,
-            body,
-        }))
-    }
-
-    fn parse_function_decl(&mut self) -> Result<StmtId> {
-        self.consume(Token::Function)?;
-        let name = match self.advance()? {
-            Token::Identifier(s) => self.strings.intern(s),
-            _ => {
-                return Err(self.error_at_previous("Expected function name"));
-            }
-        };
-        let (params_start, params_count, body) = self.parse_function_params_body()?;
-        Ok(self.arena.alloc_stmt(Stmt::Function {
-            name,
-            params_start,
-            params_count,
-            body,
-        }))
-    }
-
-    fn parse_function_params_body(&mut self) -> Result<(u32, u16, StmtId)> {
-        self.consume(Token::LParen)?;
-        let mut params = Vec::new();
-        if !self.check(&Token::RParen) {
-            loop {
-                match self.advance()? {
-                    Token::Identifier(s) => params.push(self.strings.intern(s)),
-                    _ => {
-                        return Err(self.error_at_previous("Expected parameter name"));
-                    }
-                }
-                if !self.check(&Token::Comma) {
-                    break;
-                }
-                self.advance()?;
-            }
-        }
-        self.consume(Token::RParen)?;
-        let (params_start, params_count) =
-            self.push_params(&params, "a function takes at most 65535 parameters")?;
-        let body = self.parse_block()?;
-        Ok((params_start, params_count, body))
-    }
-
-    fn parse_return(&mut self) -> Result<StmtId> {
-        self.consume(Token::Return)?;
-        if self.check(&Token::Semicolon) || self.check(&Token::RBrace) || self.check(&Token::Eof) {
-            if self.check(&Token::Semicolon) {
-                self.advance()?;
-            }
-            return Ok(self.arena.alloc_stmt(Stmt::Return(ExprId::NONE)));
-        }
-        let expr = self.parse_expression()?;
-        if self.check(&Token::Semicolon) {
-            self.advance()?;
-        }
-        Ok(self.arena.alloc_stmt(Stmt::Return(expr)))
-    }
-
-    fn parse_block(&mut self) -> Result<StmtId> {
-        self.consume(Token::LBrace)?;
-        // Collect statements first (nested blocks may also push to stmt_lists)
-        let mut block_stmts = Vec::new();
-        while !self.check(&Token::RBrace) {
-            let stmt = self.parse_statement()?;
-            block_stmts.push(stmt);
-        }
-        self.consume(Token::RBrace)?;
-        let start = self.arena.start_stmt_list();
-        for stmt in &block_stmts {
-            self.arena.push_stmt_list(*stmt);
-        }
-        Ok(self.arena.alloc_stmt(Stmt::Block {
-            stmts_start: start,
-            stmts_count: block_stmts.len() as u32,
-        }))
-    }
-
-    /// Parse a block expression: { stmts; final_expr }
-    /// Like Rust: last expression without semicolon is the value
-    fn parse_block_expr(&mut self) -> Result<ExprId> {
-        self.consume(Token::LBrace)?;
-
-        let mut stmts = Vec::new();
-        let mut final_expr = ExprId::NONE;
-
-        while !self.check(&Token::RBrace) {
-            let is_stmt_keyword = matches!(
-                &self.current,
-                Token::Let
-                    | Token::Const
-                    | Token::If
-                    | Token::While
-                    | Token::For
-                    | Token::Function
-                    | Token::Return
-                    | Token::Break
-                    | Token::Continue
-                    | Token::Throw
-                    | Token::Try
-            );
-
-            if is_stmt_keyword {
-                let stmt = self.parse_statement()?;
-                stmts.push(stmt);
-            } else {
-                let expr = self.parse_expression()?;
-
-                if self.check(&Token::Semicolon) {
-                    self.advance()?;
-                    let stmt = self.arena.alloc_stmt(Stmt::Expr(expr));
-                    stmts.push(stmt);
-                } else if self.check(&Token::RBrace) {
-                    final_expr = expr;
-                } else {
-                    let stmt = self.arena.alloc_stmt(Stmt::Expr(expr));
-                    stmts.push(stmt);
-                }
-            }
-        }
-
-        self.consume(Token::RBrace)?;
-
-        let stmts_start = self.arena.start_stmt_list();
-        for stmt in &stmts {
-            self.arena.push_stmt_list(*stmt);
-        }
-
-        Ok(self.arena.alloc_expr(Expr::Block {
-            stmts_start,
-            stmts_count: stmts.len() as u32,
-            final_expr,
-        }))
-    }
-
-    fn parse_expression(&mut self) -> Result<ExprId> {
-        self.parse_assignment()
-    }
-
-    fn parse_assignment(&mut self) -> Result<ExprId> {
-        let left = self.parse_ternary()?;
-
-        if self.check(&Token::Eq) {
-            self.advance()?;
-            let right = self.parse_assignment()?;
-            return Ok(self.arena.alloc_expr(Expr::Assign {
-                target: left,
-                value: right,
-            }));
-        }
-
-        Ok(left)
-    }
-
-    fn parse_ternary(&mut self) -> Result<ExprId> {
-        let test = self.parse_or()?;
-
-        if self.check(&Token::Question) {
-            self.advance()?;
-            let consequent = self.parse_assignment()?;
-            self.consume(Token::Colon)?;
-            let alternate = self.parse_assignment()?;
-            return Ok(self.arena.alloc_expr(Expr::Conditional {
-                test,
-                consequent,
-                alternate,
-            }));
-        }
-
-        Ok(test)
-    }
-
-    fn parse_or(&mut self) -> Result<ExprId> {
-        let mut left = self.parse_and()?;
-        while self.check(&Token::PipePipe) {
-            self.advance()?;
-            let right = self.parse_and()?;
-            left = self.arena.alloc_expr(Expr::Binary {
-                op: BinaryOp::Or,
-                left,
-                right,
-            });
-        }
-        Ok(left)
-    }
-
-    fn parse_and(&mut self) -> Result<ExprId> {
-        let mut left = self.parse_equality()?;
-        while self.check(&Token::AmpAmp) {
-            self.advance()?;
-            let right = self.parse_equality()?;
-            left = self.arena.alloc_expr(Expr::Binary {
-                op: BinaryOp::And,
-                left,
-                right,
-            });
-        }
-        Ok(left)
-    }
-
-    fn parse_equality(&mut self) -> Result<ExprId> {
-        let mut left = self.parse_comparison()?;
-        loop {
-            let op = match &self.current {
-                Token::EqEq => BinaryOp::Eq,
-                Token::BangEq => BinaryOp::Ne,
-                _ => break,
-            };
-            self.advance()?;
-            let right = self.parse_comparison()?;
-            left = self.arena.alloc_expr(Expr::Binary { op, left, right });
-        }
-        Ok(left)
-    }
-
-    fn parse_comparison(&mut self) -> Result<ExprId> {
-        let mut left = self.parse_additive()?;
-        loop {
-            let op = match &self.current {
-                Token::Lt => BinaryOp::Lt,
-                Token::LtEq => BinaryOp::Le,
-                Token::Gt => BinaryOp::Gt,
-                Token::GtEq => BinaryOp::Ge,
-                _ => break,
-            };
-            self.advance()?;
-            let right = self.parse_additive()?;
-            left = self.arena.alloc_expr(Expr::Binary { op, left, right });
-        }
-        Ok(left)
-    }
-
-    fn parse_additive(&mut self) -> Result<ExprId> {
-        let mut left = self.parse_multiplicative()?;
-        loop {
-            let op = match &self.current {
-                Token::Plus => BinaryOp::Add,
-                Token::Minus => BinaryOp::Sub,
-                _ => break,
-            };
-            self.advance()?;
-            let right = self.parse_multiplicative()?;
-            left = self.arena.alloc_expr(Expr::Binary { op, left, right });
-        }
-        Ok(left)
-    }
-
-    fn parse_multiplicative(&mut self) -> Result<ExprId> {
-        let mut left = self.parse_cast()?;
-        loop {
-            let op = match &self.current {
-                Token::Star => BinaryOp::Mul,
-                Token::Slash => BinaryOp::Div,
-                Token::Percent => BinaryOp::Mod,
-                Token::StarStar => BinaryOp::Pow,
-                _ => break,
-            };
-            self.advance()?;
-            let right = self.parse_cast()?;
-            left = self.arena.alloc_expr(Expr::Binary { op, left, right });
-        }
-        Ok(left)
-    }
-
-    fn parse_cast(&mut self) -> Result<ExprId> {
-        let mut operand = self.parse_unary()?;
-        while self.check(&Token::As) {
-            self.advance()?;
-            let op = match self.advance()? {
-                Token::Identifier("i64") => UnaryOp::ToI64,
-                Token::Identifier("f64") => UnaryOp::ToF64,
-                _ => {
-                    return Err(self.error_at_previous("'as' casts to i64 or f64"));
-                }
-            };
-            operand = self.arena.alloc_expr(Expr::Unary { op, operand });
-        }
-        Ok(operand)
-    }
-
-    fn parse_unary(&mut self) -> Result<ExprId> {
-        let op = match &self.current {
-            Token::Minus => UnaryOp::Neg,
-            Token::Bang => UnaryOp::Not,
-            Token::Plus => {
-                return Err(self.error("unary '+' is not supported"));
-            }
-            Token::PlusPlus | Token::MinusMinus => {
-                let is_inc = self.check(&Token::PlusPlus);
-                self.advance()?;
-                let operand = self.parse_unary()?;
-                return self.update(operand, true, is_inc);
-            }
-            _ => return self.parse_postfix(),
+    /// A name, or the error that `wanted` was expected.
+    fn name(&mut self, wanted: &str) -> Result<Name> {
+        let Token::Identifier(text) = self.current else {
+            return Err(self.expected(wanted));
         };
         self.advance()?;
-        if op == UnaryOp::Neg && self.check(&Token::I64MinMagnitude) {
-            self.advance()?;
-            let min = self.arena.alloc_expr(Expr::Int(i64::MIN));
-            return self.parse_call_suffix(min);
-        }
-        let operand = self.parse_unary()?;
-        Ok(self.arena.alloc_expr(Expr::Unary { op, operand }))
-    }
-
-    fn parse_postfix(&mut self) -> Result<ExprId> {
-        let mut expr = self.parse_call()?;
-        while matches!(self.current, Token::PlusPlus | Token::MinusMinus) {
-            let is_inc = self.check(&Token::PlusPlus);
-            self.advance()?;
-            expr = self.update(expr, false, is_inc)?;
-        }
-        Ok(expr)
-    }
-
-    fn update(&mut self, operand: ExprId, is_pre: bool, is_inc: bool) -> Result<ExprId> {
-        let Some(Expr::Identifier(name)) = self.arena.get_expr(operand) else {
-            return Err(self.error("'++' and '--' only update a variable"));
-        };
-        Ok(self.arena.alloc_expr(Expr::Update {
-            name,
-            is_pre,
-            is_inc,
-        }))
-    }
-
-    fn parse_call(&mut self) -> Result<ExprId> {
-        let callee = self.parse_primary()?;
-        self.parse_call_suffix(callee)
-    }
-
-    fn parse_call_suffix(&mut self, mut expr: ExprId) -> Result<ExprId> {
-        loop {
-            match &self.current {
-                Token::LParen => {
-                    self.advance()?;
-                    // Collect args in temp vec to avoid nested calls corrupting expr_lists
-                    let mut args = Vec::new();
-                    if !self.check(&Token::RParen) {
-                        loop {
-                            let arg = self.parse_expression()?;
-                            args.push(arg);
-                            if !self.check(&Token::Comma) {
-                                break;
-                            }
-                            self.advance()?;
-                        }
-                    }
-                    self.consume(Token::RParen)?;
-                    let args_start = self.arena.start_expr_list();
-                    let args_count =
-                        self.list_len(args.len(), "a call passes at most 65535 arguments")?;
-                    for arg in args {
-                        self.arena.push_expr_list(arg);
-                    }
-                    expr = self.arena.alloc_expr(Expr::Call {
-                        callee: expr,
-                        args_start,
-                        args_count,
-                    });
-                }
-                Token::Dot => {
-                    self.advance()?;
-                    let property = match self.advance()? {
-                        Token::Identifier(s) => self.strings.intern(s),
-                        _ => {
-                            return Err(self.error_at_previous("Expected property name"));
-                        }
-                    };
-                    expr = self.arena.alloc_expr(Expr::Member {
-                        object: expr,
-                        property,
-                    });
-                }
-                Token::LBracket => {
-                    self.advance()?;
-                    let index = self.parse_expression()?;
-                    self.consume(Token::RBracket)?;
-                    expr = self.arena.alloc_expr(Expr::Index {
-                        object: expr,
-                        index,
-                    });
-                }
-                _ => break,
-            }
-        }
-
-        Ok(expr)
-    }
-
-    fn parse_primary(&mut self) -> Result<ExprId> {
-        match self.advance()? {
-            Token::True => Ok(self.arena.alloc_expr(Expr::Bool(true))),
-            Token::False => Ok(self.arena.alloc_expr(Expr::Bool(false))),
-            Token::Int(n) => Ok(self.arena.alloc_expr(Expr::Int(n))),
-            Token::Float(f) => Ok(self.arena.alloc_expr(Expr::Float(f))),
-            Token::I64MinMagnitude => Err(self.error_at_previous(INT_OUT_OF_RANGE)),
-            Token::String(s) => {
-                let str_id = self.strings.intern(s);
-                Ok(self.arena.alloc_expr(Expr::String(str_id)))
-            }
-            Token::Identifier(s) => {
-                if s == "_" {
-                    return Err(self.error_at_previous("`_` cannot be read; it marks a binding nothing uses"));
-                }
-                let str_id = self.strings.intern(s);
-                if self.check(&Token::ColonColon) {
-                    return self.parse_path(str_id);
-                }
-                if s == "Math" && self.check(&Token::Dot) {
-                    return Err(self.error("a builtin is a path, as in `Math::floor`"));
-                }
-                Ok(self.arena.alloc_expr(Expr::Identifier(str_id)))
-            }
-            Token::LParen => {
-                // Could be: (expr) or (params) => body
-                // Try to parse as arrow function params first
-                self.try_parse_arrow_or_paren()
-            }
-            Token::LBracket => {
-                // Collect elements in temp vec to avoid nested exprs corrupting expr_lists
-                let mut elems = Vec::new();
-                if !self.check(&Token::RBracket) {
-                    loop {
-                        let elem = self.parse_expression()?;
-                        elems.push(elem);
-                        if !self.check(&Token::Comma) {
-                            break;
-                        }
-                        self.advance()?;
-                    }
-                }
-                self.consume(Token::RBracket)?;
-                let elems_start = self.arena.start_expr_list();
-                let elems_count =
-                    self.list_len(elems.len(), "an array literal holds at most 65535 elements")?;
-                for elem in elems {
-                    self.arena.push_expr_list(elem);
-                }
-                Ok(self.arena.alloc_expr(Expr::Array {
-                    elems_start,
-                    elems_count,
-                }))
-            }
-            Token::LBrace => {
-                // Collect props in temp vec to avoid nested exprs corrupting prop_lists
-                let mut props = Vec::new();
-                if !self.check(&Token::RBrace) {
-                    loop {
-                        let key = match self.advance()? {
-                            Token::Identifier(s) => self.strings.intern(s),
-                            Token::String(s) => self.strings.intern(s),
-                            _ => {
-                                return Err(self.error_at_previous("Expected property name"));
-                            }
-                        };
-                        self.consume(Token::Colon)?;
-                        let value = self.parse_expression()?;
-                        props.push((key, value));
-                        if !self.check(&Token::Comma) {
-                            break;
-                        }
-                        self.advance()?;
-                    }
-                }
-                self.consume(Token::RBrace)?;
-                let props_start = self.arena.start_prop_list();
-                let props_count =
-                    self.list_len(props.len(), "an object literal holds at most 65535 fields")?;
-                for (key, value) in props {
-                    self.arena.push_prop_list(key, value);
-                }
-                Ok(self.arena.alloc_expr(Expr::Object {
-                    props_start,
-                    props_count,
-                }))
-            }
-            Token::Function => {
-                let name = if let Token::Identifier(s) = &self.current {
-                    let n = self.strings.intern(s);
-                    self.advance()?;
-                    n
-                } else {
-                    StrId::EMPTY
-                };
-                let (params_start, params_count, body) = self.parse_function_params_body()?;
-                Ok(self.arena.alloc_expr(Expr::Function {
-                    name,
-                    params_start,
-                    params_count,
-                    body,
-                }))
-            }
-            Token::Match => self.parse_match_expr(),
-            Token::Perform => self.parse_perform_expr(),
-            Token::Handler => self.parse_handler_expr(),
-            Token::Handle => self.parse_handle_expr(),
-            Token::Do => self.parse_block_expr(),
-            _ => Err(self.error_at_previous("Unexpected token")),
-        }
-    }
-
-    /// The rest of a path, from the `::` after its first name.
-    fn parse_path(&mut self, scope: StrId) -> Result<ExprId> {
-        self.consume(Token::ColonColon)?;
-        let Token::Identifier(name) = &self.current else {
-            return Err(self.error("expected a name after `::`"));
-        };
-        let name = self.strings.intern(name);
-        self.advance()?;
-        if self.check(&Token::ColonColon) {
-            return Err(self.error("a path has two names, as in `Math::floor`"));
-        }
-        Ok(self.arena.alloc_expr(Expr::Path { scope, name }))
-    }
-
-    // Arrow function or parenthesized expression
-
-    /// Parse either (expr) or (params) => body
-    /// Called after consuming '('
-    fn try_parse_arrow_or_paren(&mut self) -> Result<ExprId> {
-        // Case 1: `() => body` is an arrow with no params, and a bare `()` is unit.
-        if self.check(&Token::RParen) {
-            self.advance()?;
-            if self.check(&Token::Arrow) {
-                self.advance()?;
-                return self.parse_arrow_body(0, 0);
-            }
-            return Ok(self.arena.alloc_expr(Expr::Unit));
-        }
-
-        // An arrow's parameter list is only known once `=>` follows the `)`,
-        // so scan ahead and rewind to parse a parenthesized expression.
-        let rewind = (self.lexer.clone(), self.current.clone(), self.current_span);
-        if let Some(params) = self.scan_arrow_params()? {
-            let (params_start, params_count) =
-                self.push_params(&params, "a function takes at most 65535 parameters")?;
-            return self.parse_arrow_body(params_start, params_count);
-        }
-        (self.lexer, self.current, self.current_span) = rewind;
-        let first = self.parse_expression()?;
-        if !self.check(&Token::Comma) {
-            self.consume(Token::RParen)?;
-            return Ok(first);
-        }
-        let mut elems = vec![first];
-        while self.check(&Token::Comma) {
-            self.advance()?;
-            if self.check(&Token::RParen) {
-                break;
-            }
-            elems.push(self.parse_expression()?);
-        }
-        self.consume(Token::RParen)?;
-        let elems_count = self.list_len(elems.len(), "a tuple holds at most 65535 elements")?;
-        let elems_start = self.arena.start_expr_list();
-        for elem in elems {
-            self.arena.push_expr_list(elem);
-        }
-        Ok(self.arena.alloc_expr(Expr::Tuple {
-            elems_start,
-            elems_count,
-        }))
-    }
-
-    /// Consumes `a, b) =>` and returns the names, or None at the first
-    /// token that rules out an arrow parameter list.
-    fn scan_arrow_params(&mut self) -> Result<Option<Vec<StrId>>> {
-        let mut params = Vec::new();
-        loop {
-            let Token::Identifier(name) = &self.current else {
-                return Ok(None);
-            };
-            params.push(self.strings.intern(name));
-            self.advance()?;
-            if self.check(&Token::Comma) {
-                self.advance()?;
-            } else if self.check(&Token::RParen) {
-                break;
-            } else {
-                return Ok(None);
-            }
-        }
-        self.advance()?;
-        if !self.check(&Token::Arrow) {
-            return Ok(None);
-        }
-        self.advance()?;
-        Ok(Some(params))
-    }
-
-    /// Parse arrow function body (expression or block)
-    fn parse_arrow_body(&mut self, params_start: u32, params_count: u16) -> Result<ExprId> {
-        if self.check(&Token::LBrace) {
-            let body = self.parse_block()?;
-            Ok(self.arena.alloc_expr(Expr::Arrow {
-                params_start,
-                params_count,
-                body: ExprId(body.0),
-                is_block: true,
-            }))
-        } else {
-            let body = self.parse_expression()?;
-            Ok(self.arena.alloc_expr(Expr::Arrow {
-                params_start,
-                params_count,
-                body,
-                is_block: false,
-            }))
-        }
-    }
-
-    /// Parse: match (scrutinee) { pattern => expr, ... }
-    fn parse_match_expr(&mut self) -> Result<ExprId> {
-        self.consume(Token::LParen)?;
-        let scrutinee = self.parse_expression()?;
-        self.consume(Token::RParen)?;
-        self.consume(Token::LBrace)?;
-
-        // Arm bodies can hold nested matches that push their own arms, so the
-        // outer arms are collected first to keep their list contiguous.
-        let mut arms = Vec::new();
-        while !self.check(&Token::RBrace) {
-            arms.push(self.parse_match_arm()?);
-
-            if self.check(&Token::Comma) {
-                self.advance()?;
-            }
-        }
-
-        self.consume(Token::RBrace)?;
-
-        let arms_count = self.list_len(arms.len(), "a match holds at most 65535 arms")?;
-        let arms_start = self.arena.start_arm_list();
-        for arm in arms {
-            self.arena.push_arm(arm);
-        }
-
-        Ok(self.arena.alloc_expr(Expr::Match {
-            scrutinee,
-            arms_start,
-            arms_count,
-        }))
-    }
-
-    /// Parse: pattern => expr, or pattern if guard => expr
-    fn parse_match_arm(&mut self) -> Result<MatchArm> {
-        let pattern = self.parse_pattern()?;
-        let guard = if self.check(&Token::If) {
-            self.advance()?;
-            // `parse_expression` would read `x => body` as a lambda.
-            Some(self.parse_ternary()?)
-        } else {
-            None
-        };
-        self.consume(Token::Arrow)?;
-        let body = self.parse_expression()?;
-
-        Ok(MatchArm {
-            pattern,
-            guard,
-            body,
+        Ok(Name {
+            id: self.strings.intern(text),
+            span: self.previous_span,
         })
     }
 
-    /// Parse a pattern: _, literal, identifier, [patterns], {fields}
-    fn parse_pattern(&mut self) -> Result<PatternId> {
-        match &self.current {
-            Token::Identifier(s) if *s == "_" => {
-                self.advance()?;
-                Ok(self.arena.alloc_pattern(Pattern::Wildcard))
-            }
+    // Statements
 
-            Token::Identifier(s) => {
-                let name = self.strings.intern(s);
-                self.advance()?;
-                Ok(self.arena.alloc_pattern(Pattern::Var(name)))
-            }
-
-            Token::LParen => {
-                self.advance()?;
-                if self.check(&Token::RParen) {
-                    self.advance()?;
-                    let expr_id = self.arena.alloc_expr(Expr::Unit);
-                    return Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)));
-                }
-                let first = self.parse_pattern()?;
-                if !self.check(&Token::Comma) {
-                    self.consume(Token::RParen)?;
-                    return Ok(first);
-                }
-                let mut elems = vec![first];
-                while self.check(&Token::Comma) {
-                    self.advance()?;
-                    if self.check(&Token::RParen) {
-                        break;
-                    }
-                    elems.push(self.parse_pattern()?);
-                }
-                self.consume(Token::RParen)?;
-                let elems_count =
-                    self.list_len(elems.len(), "a tuple pattern holds at most 65535 elements")?;
-                let elems_start = self.arena.start_pattern_list();
-                for elem in elems {
-                    self.arena.push_pattern_list(elem);
-                }
-                Ok(self.arena.alloc_pattern(Pattern::Tuple {
-                    elems_start,
-                    elems_count,
-                }))
-            }
-            Token::True => {
-                self.advance()?;
-                let expr_id = self.arena.alloc_expr(Expr::Bool(true));
-                Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
-            }
-            Token::False => {
-                self.advance()?;
-                let expr_id = self.arena.alloc_expr(Expr::Bool(false));
-                Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
-            }
-            Token::Int(n) => {
-                let expr_id = self.arena.alloc_expr(Expr::Int(*n));
-                self.advance()?;
-                Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
-            }
-            Token::Float(f) => {
-                let expr_id = self.arena.alloc_expr(Expr::Float(*f));
-                self.advance()?;
-                Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
-            }
-            Token::I64MinMagnitude => Err(self.error(INT_OUT_OF_RANGE)),
-            Token::Minus => {
-                self.advance()?;
-                let literal = match self.current {
-                    Token::Int(n) => Expr::Int(-n),
-                    Token::Float(f) => Expr::Float(-f),
-                    Token::I64MinMagnitude => Expr::Int(i64::MIN),
-                    _ => return Err(self.error("expected a number after `-` in a pattern")),
-                };
-                self.advance()?;
-                let expr_id = self.arena.alloc_expr(literal);
-                Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
-            }
-            Token::String(s) => {
-                let str_id = self.strings.intern(s);
-                self.advance()?;
-                let expr_id = self.arena.alloc_expr(Expr::String(str_id));
-                Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
-            }
-
-            Token::LBracket => {
-                self.advance()?;
-                // Collect elements in temp vec to avoid nested patterns corrupting indices
-                let mut elems = Vec::new();
-
-                if !self.check(&Token::RBracket) {
-                    loop {
-                        let elem_pat = self.parse_pattern()?;
-                        elems.push(elem_pat);
-                        if !self.check(&Token::Comma) {
-                            break;
-                        }
-                        self.advance()?;
-                    }
-                }
-                self.consume(Token::RBracket)?;
-
-                let elems_start = self.arena.start_pattern_list();
-                let elems_count =
-                    self.list_len(elems.len(), "an array pattern holds at most 65535 elements")?;
-                for elem in elems {
-                    self.arena.push_pattern_list(elem);
-                }
-
-                Ok(self.arena.alloc_pattern(Pattern::Array {
-                    elems_start,
-                    elems_count,
-                }))
-            }
-
-            Token::LBrace => {
-                self.advance()?;
-                // Collect fields in temp vec to avoid nested patterns corrupting indices
-                let mut fields = Vec::new();
-
-                if !self.check(&Token::RBrace) {
-                    loop {
-                        let key = match &self.current {
-                            Token::Identifier(s) => {
-                                let k = self.strings.intern(s);
-                                self.advance()?;
-                                k
-                            }
-                            Token::String(s) => {
-                                let k = self.strings.intern(s);
-                                self.advance()?;
-                                k
-                            }
-                            _ => {
-                                return Err(self.error("Expected property name in object pattern"));
-                            }
-                        };
-
-                        let pattern = if self.check(&Token::Colon) {
-                            self.advance()?;
-                            self.parse_pattern()?
-                        } else {
-                            self.arena.alloc_pattern(Pattern::Var(key))
-                        };
-
-                        fields.push((key, pattern));
-
-                        if !self.check(&Token::Comma) {
-                            break;
-                        }
-                        self.advance()?;
-                    }
-                }
-                self.consume(Token::RBrace)?;
-
-                let fields_start = self.arena.start_pattern_field_list();
-                let fields_count =
-                    self.list_len(fields.len(), "an object pattern holds at most 65535 fields")?;
-                for (key, pattern) in fields {
-                    self.arena.push_pattern_field(key, pattern);
-                }
-
-                Ok(self.arena.alloc_pattern(Pattern::Object {
-                    fields_start,
-                    fields_count,
-                }))
-            }
-
-            _ => Err(self.error("Expected pattern")),
-        }
+    /// Runs `parse` under the context that `change` makes, then restores it.
+    fn within<T>(
+        &mut self,
+        change: impl FnOnce(&mut Context),
+        parse: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let outer = self.context;
+        change(&mut self.context);
+        let result = parse(self);
+        self.context = outer;
+        result
     }
 
-    /// Parse: perform EffectName!(args)
-    fn parse_perform_expr(&mut self) -> Result<ExprId> {
-        let effect = match &self.current {
-            Token::Identifier(s) => {
-                let id = self.strings.intern(s);
-                self.advance()?;
-                id
+    /// Statements up to and including `close`, which ends a block or the
+    /// program.
+    fn contents(&mut self, close: &Token) -> Result<Block> {
+        let mut stmts = Vec::new();
+        let mut value = None;
+        loop {
+            while self.eat(&Token::Semicolon)? {}
+            // Advancing past the end of the program finds the end again.
+            if self.eat(close)? {
+                break;
             }
-            _ => {
-                return Err(self.error("Expected effect name after 'perform'"));
+            if self.check(&Token::Eof) {
+                return Err(self.expected("`}`"));
             }
-        };
-
-        self.consume(Token::Bang)?;
-
-        self.consume(Token::LParen)?;
-
-        // Collect args in temp vec to avoid nested exprs corrupting expr_lists
-        let mut args = Vec::new();
-        if !self.check(&Token::RParen) {
-            loop {
-                let arg = self.parse_expression()?;
-                args.push(arg);
-                if !self.check(&Token::Comma) {
+            match self.statement(close)? {
+                StatementOrValue::Statement(stmt) => stmts.push(stmt),
+                StatementOrValue::Value(expr) => {
+                    value = Some(expr);
+                    self.advance()?;
                     break;
                 }
-                self.advance()?;
             }
         }
-
-        self.consume(Token::RParen)?;
-
-        let args_start = self.arena.start_expr_list();
-        let args_count = self.list_len(args.len(), "a perform passes at most 65535 arguments")?;
-        for arg in args {
-            self.arena.push_expr_list(arg);
+        let stmts_start = self.arena.start_stmt_list();
+        let stmts_count = u32::try_from(stmts.len())
+            .map_err(|_| self.error("a block holds at most 4294967295 statements"))?;
+        for stmt in stmts {
+            self.arena.push_stmt_list(stmt);
         }
-
-        Ok(self.arena.alloc_expr(Expr::Perform {
-            effect,
-            args_start,
-            args_count,
-        }))
+        Ok(Block {
+            stmts_start,
+            stmts_count,
+            value,
+        })
     }
 
-    fn parse_handler_expr(&mut self) -> Result<ExprId> {
-        let (clauses_start, clauses_count, return_param, return_body) =
-            self.parse_handler_clauses()?;
-        Ok(self.arena.alloc_expr(Expr::Handler {
-            clauses_start,
-            clauses_count,
-            return_param,
-            return_body,
-        }))
-    }
-
-    fn parse_handler_clauses(&mut self) -> Result<(u32, u16, StrId, ExprId)> {
-        self.consume(Token::LBrace)?;
-
-        // Clause bodies can hold nested handlers that push their own clauses,
-        // so the outer clauses are collected first to keep their list contiguous.
-        let mut clauses = Vec::new();
-        let mut return_param = StrId::EMPTY;
-        let mut return_body = ExprId::NONE;
-
-        while !self.check(&Token::RBrace) {
-            if self.check(&Token::Return) {
-                self.advance()?;
-                self.consume(Token::LParen)?;
-
-                return_param = match &self.current {
-                    Token::Identifier(s) => {
-                        let id = self.strings.intern(s);
-                        self.advance()?;
-                        id
-                    }
-                    _ => {
-                        return Err(self.error("Expected parameter name in return clause"));
-                    }
-                };
-
-                self.consume(Token::RParen)?;
-                self.consume(Token::ThinArrow)?;
-                return_body = self.parse_expression()?;
-            } else {
-                let effect = match &self.current {
-                    Token::Identifier(s) => {
-                        let id = self.strings.intern(s);
-                        self.advance()?;
-                        id
-                    }
-                    _ => {
-                        return Err(self.error("Expected effect name"));
-                    }
-                };
-
-                self.consume(Token::Bang)?;
-
-                self.consume(Token::LParen)?;
-
-                let mut params = Vec::new();
-
-                if !self.check(&Token::RParen) {
-                    loop {
-                        let param = match &self.current {
-                            Token::Identifier(s) => {
-                                let id = self.strings.intern(s);
-                                self.advance()?;
-                                id
-                            }
-                            _ => {
-                                return Err(self.error("Expected parameter name"));
-                            }
-                        };
-                        params.push(param);
-                        if !self.check(&Token::Comma) {
-                            break;
-                        }
-                        self.advance()?;
-                    }
+    /// One statement, or the last expression when `close` comes after it.
+    fn statement(&mut self, close: &Token) -> Result<StatementOrValue> {
+        let start = self.here();
+        let stmt = match &self.current {
+            Token::Let => self.let_statement()?,
+            Token::Fn => self.fn_item()?,
+            Token::Struct => self.declaration(Self::struct_decl)?,
+            Token::Enum => self.declaration(Self::enum_decl)?,
+            Token::Effect => self.declaration(|parser| parser.effect_decl(false))?,
+            Token::Identifier("host") if self.peek()? == Token::Effect => {
+                self.declaration(|parser| {
+                    parser.advance()?;
+                    parser.effect_decl(true)
+                })?
+            }
+            _ => {
+                let (expr, ends_in_block) = self.statement_expr()?;
+                if self.check(close) {
+                    return Ok(StatementOrValue::Value(expr));
                 }
-
-                self.consume(Token::RParen)?;
-                let (params_start, params_count) =
-                    self.push_params(&params, "an effect clause takes at most 65535 parameters")?;
-                self.consume(Token::ThinArrow)?;
-
-                let clause_body = if self.check(&Token::LBrace) {
-                    self.parse_block_expr()?
-                } else {
-                    self.parse_expression()?
-                };
-
-                clauses.push((effect, params_start, params_count, clause_body));
+                let ended = self.eat(&Token::Semicolon)?;
+                if !ended && !ends_in_block {
+                    return Err(match close {
+                        Token::RBrace => self.expected("`;` or `}`"),
+                        _ => self.expected("`;`"),
+                    });
+                }
+                self.add_stmt(start, Stmt::Expr(expr), StmtDetail::None)
             }
-
-            if self.check(&Token::Comma) {
-                self.advance()?;
-            }
-        }
-
-        self.consume(Token::RBrace)?;
-
-        let clauses_count =
-            self.list_len(clauses.len(), "a handler holds at most 65535 clauses")?;
-        let clauses_start = self.arena.start_effect_clause_list();
-        for (effect, params_start, params_count, clause_body) in clauses {
-            self.arena
-                .push_effect_clause(effect, params_start, params_count, clause_body);
-        }
-
-        Ok((clauses_start, clauses_count, return_param, return_body))
+        };
+        Ok(StatementOrValue::Statement(stmt))
     }
 
-    /// Parse: handle { body } with { effect_clauses }
-    fn parse_handle_expr(&mut self) -> Result<ExprId> {
-        let body = self.parse_block_expr()?;
-
-        self.consume(Token::With)?;
-
-        if self.check(&Token::LBrace) {
-            let (clauses_start, clauses_count, return_param, return_body) =
-                self.parse_handler_clauses()?;
-            Ok(self.arena.alloc_expr(Expr::Handle {
-                body,
-                clauses_start,
-                clauses_count,
-                return_param,
-                return_body,
-            }))
-        } else {
-            // Use parse_call to avoid consuming binary operators like ==
-            let handler = self.parse_call()?;
-            Ok(self.arena.alloc_expr(Expr::HandleWith { body, handler }))
+    fn let_statement(&mut self) -> Result<StmtId> {
+        let start = self.here();
+        self.expect(&Token::Let, "let")?;
+        let mutable = self.eat(&Token::Mut)?;
+        if matches!(
+            self.current,
+            Token::LParen | Token::LBracket | Token::LBrace
+        ) {
+            return Err(self.error("a `let` binds one name, take the value apart with `match`"));
         }
+        let name = self.name("a name")?;
+        let ty = self.optional_type()?;
+        if !self.check(&Token::Eq) {
+            return Err(self.expected("`=`, because `let` needs an initial value"));
+        }
+        self.advance()?;
+        let init = self.expression()?;
+        self.expect(&Token::Semicolon, ";")?;
+        Ok(self.add_stmt(
+            start,
+            Stmt::Let {
+                name: name.id,
+                init,
+            },
+            StmtDetail::Let(Binding {
+                name: name.span,
+                mutable,
+                ty,
+            }),
+        ))
+    }
+
+    fn declaration(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<Declaration>,
+    ) -> Result<StmtId> {
+        let start = self.here();
+        if !self.context.top_level {
+            return Err(self.error("a declaration is allowed only at the top level"));
+        }
+        let declaration = parse(self)?;
+        Ok(self.add_stmt(
+            start,
+            Stmt::Declaration,
+            StmtDetail::Declaration(declaration),
+        ))
     }
 }

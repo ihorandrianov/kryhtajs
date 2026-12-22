@@ -289,13 +289,18 @@ impl GC {
             }
 
             Kont::IfK { env, k, .. }
-            | Kont::CondK { env, k, .. }
             | Kont::WhileK { env, k, .. }
             | Kont::WhileBodyK { env, k, .. }
-            | Kont::ForTestK { env, k, .. }
-            | Kont::ForTestResultK { env, k, .. }
-            | Kont::ForBodyK { env, k, .. }
-            | Kont::ForUpdateK { env, k, .. } => {
+            | Kont::ForInK { env, k, .. }
+            | Kont::RangeStartK { env, k, .. }
+            | Kont::RangeEndK { env, k, .. }
+            | Kont::RangeBodyK { env, k, .. } => {
+                self.work_list.push(WorkItem::Env(env));
+                self.work_list.push(WorkItem::Cont(k));
+            }
+
+            Kont::ForInBodyK { array, env, k, .. } => {
+                self.work_list.push(WorkItem::Value(JSValue::Array(array)));
                 self.work_list.push(WorkItem::Env(env));
                 self.work_list.push(WorkItem::Cont(k));
             }
@@ -349,17 +354,8 @@ impl GC {
                 self.work_list.push(WorkItem::Cont(k));
             }
 
-            Kont::LetK { env, k, .. } | Kont::ConstK { env, k, .. } => {
+            Kont::LetK { env, k, .. } => {
                 self.work_list.push(WorkItem::Env(env));
-                self.work_list.push(WorkItem::Cont(k));
-            }
-
-            Kont::SeqK { env, k, .. } => {
-                self.work_list.push(WorkItem::Env(env));
-                self.work_list.push(WorkItem::Cont(k));
-            }
-
-            Kont::ExprStmtK { k } => {
                 self.work_list.push(WorkItem::Cont(k));
             }
 

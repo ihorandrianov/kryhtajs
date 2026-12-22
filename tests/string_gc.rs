@@ -4,7 +4,7 @@ use vuzol::runtime::Runtime;
 /// The churn loops use it to build a distinct string per iteration, since
 /// `+` no longer turns a number into a string.
 const DECIMAL: &str = "let digits = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\"];\n\
-    function decimal(n) { return n < 10 ? digits[n] : decimal(n / 10) + digits[n % 10]; }\n";
+    fn decimal(n: i64) -> str { if n < 10 { digits[n] } else { decimal(n / 10) + digits[n % 10] } }\n";
 
 #[test]
 fn garbage_strings_are_swept_and_slots_reused() {
@@ -13,8 +13,8 @@ fn garbage_strings_are_swept_and_slots_reused() {
     // iteration. Cont/env churn trips the GC threshold repeatedly, so the
     // pool must stay far below the ~20k distinct strings created.
     rt.eval(&format!(
-        "{DECIMAL}let i = 0;\n\
-         while (i < 20000) {{ let s = \"x\" + decimal(i); i = i + 1; }}"
+        "{DECIMAL}let mut i = 0;\n\
+         while i < 20000 {{ let s = \"x\" + decimal(i); i = i + 1; }}"
     ))
     .unwrap();
     assert!(
@@ -29,8 +29,8 @@ fn string_gc_is_deterministic_across_runs() {
     let mk = || {
         let mut rt = Runtime::new();
         rt.eval(&format!(
-            "{DECIMAL}let i = 0;\n\
-             while (i < 5000) {{ let s = \"x\" + decimal(i); i = i + 1; }}"
+            "{DECIMAL}let mut i = 0;\n\
+             while i < 5000 {{ let s = \"x\" + decimal(i); i = i + 1; }}"
         ))
         .unwrap();
         rt.interpreter.strings.len()
@@ -45,12 +45,12 @@ fn dynamic_object_keys_survive_gc() {
     // property key. Alloc churn forces GCs; the key must not be swept.
     let v = rt
         .eval(
-            "let o = {};\n\
+            "let o = { a: 1 };\n\
              let key = \"k\" + \"123\";\n\
              o[key] = 42;\n\
-             let i = 0;\n\
-             while (i < 5000) { let t = { a: 1 }; i = i + 1; }\n\
-             o[\"k\" + \"123\"];",
+             let mut i = 0;\n\
+             while i < 5000 { let t = { a: 1 }; i = i + 1; }\n\
+             o[\"k\" + \"123\"]",
         )
         .unwrap();
     assert_eq!(v, vuzol::value::JSValue::Int(42));
@@ -62,9 +62,9 @@ fn runtime_string_values_survive_gc() {
     let v = rt
         .eval(
             "let s = \"a\" + \"b\" + \"c\";\n\
-             let i = 0;\n\
-             while (i < 5000) { let t = { a: 1 }; i = i + 1; }\n\
-             s;",
+             let mut i = 0;\n\
+             while i < 5000 { let t = { a: 1 }; i = i + 1; }\n\
+             s",
         )
         .unwrap();
     let vuzol::value::JSValue::String(id) = v else {
@@ -78,8 +78,8 @@ fn gc_rebaselines_the_heap_estimate_to_the_exact_live_total() {
     let mut rt = Runtime::new();
     rt.eval(
         "let keep = [1, 2, 3];\n\
-         let i = 0;\n\
-         while (i < 5000) { let t = { a: 1 }; i = i + 1; }",
+         let mut i = 0;\n\
+         while i < 5000 { let t = { a: 1 }; i = i + 1; }",
     )
     .unwrap();
     assert!(rt.gc_stats().collections > 0);
@@ -102,7 +102,7 @@ fn kept_array_costs_exactly_its_cost_model_value_across_gc() {
     let live_after = |src: &str| {
         let mut rt = Runtime::new();
         rt.eval(src).unwrap();
-        rt.eval("perform Gc!();").unwrap();
+        rt.eval("perform Gc!()").unwrap();
         rt.interpreter.heap.live_at_gc
     };
     let base = live_after("let x = 0;");

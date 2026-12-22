@@ -366,7 +366,11 @@ fn a_brace_opens_an_object_only_before_a_key_and_a_colon() {
         ("let o = if true { { a: 8 } } else { { a: 9 } }; o.a", 8),
         ("match { a: 1 } { {a} => a }", 1),
     ]);
-    assert_true(&["{} == ()", "{ \"text\" } == \"text\"", "(|| {})() == ()"]);
+    assert_true(&[
+        "let empty = {}; empty == ()",
+        "let text = { \"text\" }; text == \"text\"",
+        "(|| {})() == ()",
+    ]);
 }
 
 #[test]
@@ -396,7 +400,7 @@ fn a_range_is_not_a_value() {
         ("(1..5)", "only in the head of a `for`"),
         ("for i in (1..5) {}", "only in the head of a `for`"),
         ("for i in 0..=5 {}", "`..=`"),
-        ("for i in 0.. {}", "expected an expression, found `{`"),
+        ("for i in 0.. {}", "expected `{`, found the end of the program"),
     ]);
 }
 
@@ -526,7 +530,7 @@ fn a_handler_has_at_most_one_return_clause() {
 #[test]
 fn a_word_from_javascript_names_its_replacement() {
     assert_syntax_errors(&[
-        ("function f() {}", "`fn`"),
+        ("function f() {}", "`fn name(x) { .. }`"),
         ("let f = function (x) { x };", "`|x| x + 1`"),
         ("const x = 1;", "`let`"),
         ("var x = 1;", "`let`"),

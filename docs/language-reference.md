@@ -4,42 +4,44 @@ Status: implementation reference for Vuzol `0.1`. This document describes
 the behavior of the current interpreter; it is not yet a frozen compatibility
 specification.
 
-Vuzol is a compact, JavaScript-shaped language for durable workflows. It uses
-familiar expressions, objects, functions, and control flow, but it is not an
-ECMAScript implementation. Its defining features are algebraic effects,
-cooperative fibers, serializable execution state, deterministic replay, and
-host-controlled capabilities.
+Vuzol is a compact language for durable workflows. Blocks, functions,
+closures, and `match` are written as in Rust. Its defining features are
+algebraic effects, cooperative fibers, serializable execution state,
+deterministic replay, and host-controlled capabilities.
 
 Vuzol code should orchestrate decisions, concurrency, external effects, and
 recovery. Networking, databases, AI inference, and heavy computation belong in
 the embedding host.
 
-The parser does not depend on a filename extension. Existing examples use
-`.js` for historical reasons; `.vzl` is recommended for new applications that
-want to make the compatibility boundary explicit.
+A source file ends in `.vzl` by convention. The CLI runs a file with any
+name.
+
+Programs are checked while they run. Types, `mut`, and effect rows are parsed
+and recorded, but nothing checks a program against them yet. See
+[Types](#types).
 
 ## First program
 
 ```vuzol
-function factorial(n) {
-    return match (n) {
+fn factorial(n: i64) -> i64 {
+    match n {
         0 => 1,
         1 => 1,
-        x => x * factorial(x - 1)
-    };
+        x => x * factorial(x - 1),
+    }
 }
 
 perform Print!("6! =", factorial(6));
 factorial(6)
 ```
 
-The value of a program is the value produced by its final statement. The CLI
-prints the final value unless it is `()`, the unit value.
+A program is a block without its braces, so its value is the value of its last
+expression. The CLI prints that value unless it is `()`, the unit value.
 
 ## Source text
 
-Identifiers are ASCII letters, digits, `_`, and `$`; the first character
-cannot be a digit. Both line and block comments are supported:
+Identifiers are ASCII letters, digits, and `_`; the first character cannot be
+a digit. Both line and block comments are supported:
 
 ```vuzol
 // A line comment
@@ -49,83 +51,113 @@ let answer = 40 + 2;
 answer
 ```
 
-Semicolons are optional in many statement positions, but Vuzol does not
-implement JavaScript's complete automatic-semicolon-insertion rules. Use
-semicolons when two adjacent constructs could be ambiguous.
+These words are reserved: `as`, `break`, `continue`, `effect`, `else`, `enum`,
+`false`, `fn`, `for`, `handle`, `handler`, `if`, `in`, `let`, `match`, `mut`,
+`perform`, `return`, `struct`, `true`, `while`, `with`.
 
-A number literal is decimal. `1` is an `i64`, a signed 64-bit integer, and
-`1.0` is an `f64`, a 64-bit float. A float literal needs a digit on both sides
-of the point, so `1.` and `.5` are syntax errors. A literal outside the range
-of its type is a syntax error too. The smallest `i64` is written
-`-9223372036854775808`. Exponent notation, hexadecimal, binary, numeric
-separators, and bigint literals are not supported.
+A number literal is decimal. `1` is an `i64`, a signed 64-bit integer.
+`1.0`, `1e16`, and `2.5e-3` are `f64`, a 64-bit float. A float literal has a
+fraction, an exponent, or both, and the point needs a digit on both sides, so
+`1.` and `.5` are syntax errors. A literal outside the range of its type is a
+syntax error too. The smallest `i64` is written `-9223372036854775808`.
 
-Strings use single or double quotes. Template literals and interpolation are
-not supported. Escape sequences are not decoded yet: backslashes remain part
-of the stored string.
+A string is written in double quotes on one line. Escape sequences are not
+decoded yet: backslashes remain part of the stored string. `\"` keeps the
+string going, and the backslash stays in the text.
 
 A list in source holds at most 65535 entries. That covers call and `perform`
-arguments, parameters, array and object literals, array and object patterns,
+arguments, parameters, array, tuple, and object literals, their patterns,
 match arms, and handler clauses. A longer list is a syntax error that names
-the limit.
+the limit. Every list takes a trailing comma.
+
+A syntax error gives the line and the column of the token that does not fit.
+Columns count characters and start at 1.
 
 ## Values
 
-The guest-visible value kinds are:
+The value kinds are:
 
 - unit, written `()`
 - booleans
 - `i64`, a signed 64-bit integer
 - `f64`, a 64-bit IEEE 754 float
 - strings
-- objects
+- tuples
 - arrays
+- objects
 - functions
 - handlers
-- captured continuations supplied to effect clauses
+- continuations, which effect clauses receive
 
 No value is truthy or falsy. A condition must be `true` or `false`, and any
-other value faults the fiber. For example, `if (1) {}` faults with
+other value faults the fiber. For example, `if 1 {}` faults with
 `condition must be a boolean, got i64`. Operators never convert a value to
 another kind.
 
 `i64` and `f64` are separate kinds, and a number never changes kind by
 itself. `1 + 1.0` faults with `cannot add i64 and f64`, and `1 == 1.0` faults
 with `cannot compare i64 with f64`. A cast converts explicitly, as in
-`1 as f64 + 1.0`. An array index, `Fork!` fuel, and a `Join!` fiber id must be
-an `i64`, so `scores[2.0]` faults.
+`1 as f64 + 1.0`. An array index, a range bound, `Fork!` fuel, and a `Join!`
+fiber id must be an `i64`, so `scores[2.0]` faults.
 
-`()` is the only unit value. Statements, `return;`, a function that ends
-without `return`, `Print!`, and `Gc!` produce it. There is no `undefined` and
-no `null`. Each is a syntax error whose message points to `()`. The `??`
-operator is a syntax error too. Nothing produces `()` to stand for a missing
-value: reading a missing property or an index out of range faults instead.
+`()` is the only unit value. A block without a last expression, `return`
+without a value, a loop, `Print!`, and `Gc!` produce it. Nothing produces `()`
+to stand for a missing value: reading a missing property or an index out of
+range faults instead.
 
-There is no `typeof` operator and no `this`. Both are syntax errors.
+## Blocks and statements
+
+A block is an expression. It runs its statements in order, and its value is
+its last expression when no `;` follows it. Otherwise the value is `()`:
+
+```vuzol
+let area = {
+    let width = 6;
+    let height = 7;
+    width * height
+};
+let nothing = { area; };
+
+area == 42 && nothing == ()
+```
+
+The body of a function, of a closure, and of a `handle` is a block with the
+same rule. So is the whole program: `1 + 1` has the value `2`, and `1 + 1;`
+has the value `()`.
+
+A statement ends with `;`. A statement that is an `if`, `match`, `while`,
+`for`, `handle`, or a plain block needs none, and neither does a function
+declaration. Such a statement ends at its closing brace, so a line after it
+that starts with `-` or `(` is a new statement. Only a `.` goes on with the
+expression. To use one of these as the left operand of a statement, put it in
+parentheses, as in `(match n { 0 => 1, _ => 2 }) + 3`. Anywhere else, such as
+after `let x =`, no parentheses are needed.
 
 ## Bindings and scope
 
 ```vuzol
-let mutable = 1;
-mutable = mutable + 1;
+let mut total = 1;
+total = total + 1;
 
-const named = 40;
+let named: i64 = 40;
 
 {
     let local = 2;
-    mutable = mutable + local;
+    total = total + local;
 }
 
-mutable + named
+total + named
 ```
 
-- `let` creates a lexical binding and requires an initializer, so `let x;`
-  is a syntax error.
-- `const` creates a lexical binding and requires an initializer.
-- `var` is a syntax error. Use `let`.
-- A function declaration binds its name in the enclosing block or function
-  when execution reaches it. Declarations are not hoisted, and a function
-  declared inside another function is not visible outside it.
+- `let` creates a binding and requires an initializer, so `let x;` is a
+  syntax error. It binds one name.
+- `let mut` marks a binding that the program assigns to. The interpreter does
+  not check it yet, so an assignment to a binding without `mut` still runs. Do
+  not rely on that.
+- The type after the name is optional.
+- A function declaration binds its name in the enclosing block when execution
+  reaches it, so a function is not visible above its declaration or outside
+  its block.
 - Blocks create lexical scopes, and closures capture their surrounding
   environment.
 - Assignment updates the nearest enclosing binding. Assigning to a name with
@@ -134,18 +166,31 @@ mutable + named
 - Top-level bindings live in the runtime's global scope, so later evaluations
   in the same runtime, such as REPL lines, still see them.
 
-Important current limitation: `const` is not immutable yet. It behaves like
-an initialized `let` after declaration. Do not rely on reassignment being
-rejected until the binding representation tracks mutability.
+## Tuples
 
-Declaration destructuring and comma-separated declarations are not supported.
+A tuple groups a fixed number of values. `(1, "a")` is a pair, `(1,)` is a
+tuple of one, and `(1)` is just `1`. `()` is the unit value.
 
-## Objects and arrays
+```vuzol
+fn divide(a: i64, b: i64) -> (i64, i64) {
+    (a / b, a % b)
+}
+
+match divide(17, 5) {
+    (quotient, rest) => quotient == 3 && rest == 2,
+}
+```
+
+A tuple cannot change. A pattern reads its elements; `pair.0` is a syntax
+error. `==` compares two tuples element by element, with the rules that `==`
+has for each element, and tuples of different lengths fault.
+
+## Arrays and objects
 
 ```vuzol
 let route = {
     name: "Borealis",
-    metrics: { distance: 23, risk: 2 }
+    metrics: { distance: 23, risk: 2 },
 };
 route.selected = true;
 
@@ -156,9 +201,11 @@ scores[3] = 90;
 route.metrics.distance + scores[1] + scores.length
 ```
 
-Object literal keys may be identifiers or quoted strings and always require a
-colon and value. Object shorthand, computed literal keys, methods, getters,
-setters, and spread syntax are not supported.
+An object literal writes a key, a colon, and a value for each entry. A key is
+an identifier or a string. A brace opens an object only when a key and a colon
+follow it. Any other brace opens a block, so `{ x }` is a block with the value
+of `x`, and `{}` is an empty block with the value `()`. There is no literal for
+an empty object.
 
 Properties can be read and written with `object.name` or `object[key]`. The
 key must be a string, and any other key faults. Reading a missing property
@@ -168,14 +215,12 @@ is `.length` on a string, which counts its characters.
 
 An array index must be an `i64`. Reads take an index from `0` to the length
 minus one, and anything else faults, as in
-`index 5 is out of range for an array of length 3`. A string or `f64` key such
-as `scores["length"]` or `scores[2.0]` faults. Writing at the length
+`index 5 is out of range for an array of length 3`. Writing at the length
 appends one element, and writing further out faults, so an array has no
-holes. `.length` reads the element count. An array has no named properties.
-Writing one faults, as in `` cannot set property `label` of an array ``, and
-so does writing `.length`. Reading any named property other than `.length`
-faults with `` array has no property `label` ``. Standard JavaScript array
-methods are not provided.
+holes. `.length` reads the element count. An array has no other named
+property. Reading one faults with `` array has no property `label` ``, and
+writing any, `.length` included, faults with
+`` cannot set property `label` of an array ``.
 
 Functions have no properties. Writing one faults, as in
 `` cannot set property `label` of a function ``.
@@ -184,102 +229,146 @@ To ask whether an object has a key, match it against an object pattern:
 
 ```vuzol
 let config = { retries: 3 };
-let timeout = match (config) {
+let timeout = match config {
     {timeout} => timeout,
-    _ => 30
+    _ => 30,
 };
 
 timeout
 ```
 
 Objects and arrays have identity: equality compares references, not their
-contents. Prototype mutation exists internally for serialization but the
-language currently has no `new`, class, or prototype API.
+contents.
 
 ## Functions
 
-Declarations, expressions, and arrow functions are supported:
+`fn` declares a function with a name. A closure is a function value: its
+parameters stand between bars, and its body is one expression.
 
 ```vuzol
-function makeCounter(start) {
-    let value = start;
-    return function() {
-        value++;
-        return value;
-    };
+fn make_counter(start: i64) -> fn() -> i64 {
+    let mut value = start;
+    || {
+        value = value + 1;
+        value
+    }
 }
 
-let square = (x) => x * x;
-let counter = makeCounter(10);
+let square = |x| x * x;
+let halve = |x: i64| -> i64 { x / 2 };
+let counter = make_counter(10);
 
-counter() + square(4)
+counter() + square(4) + halve(6)
 ```
 
-Functions are lexical closures. A function can declare any number of
-parameters, and a call must pass exactly that many arguments. Too few or too
-many arguments fault the fiber, and the message names the function and both
-counts. For example, `makeCounter()` faults with
-`` `makeCounter` takes 1 argument, got 0 ``. Arrow functions and unnamed
-function expressions appear as `function` in the message. There is no
-`arguments` object, rest parameter, default parameter, generator, or async
-function.
+The body of a function is a block, and so is the body of a closure that
+declares its return type. A function returns the value of its body, so
+`fn f() { 5; }` returns `()`. `return value` leaves the function early, and
+`return` alone returns `()`.
 
-Parameter names must be distinct, so `function f(a, a) {}` is a syntax error.
-The one exception is `_`, which marks a parameter the body ignores and may
-repeat, as in `(_, _) => 1`. Reading `_` is a syntax error.
+A function can declare any number of parameters, and a call must pass exactly
+that many arguments. Too few or too many arguments fault the fiber, and the
+message names the function and both counts. For example, `make_counter()`
+faults with `` `make_counter` takes 1 argument, got 0 ``. A closure appears as
+`function` in the message.
 
-Named function declarations and expressions support recursion. A function
-expression's name is bound only inside its own body, so
-`let f = function g(n) { return n == 0 ? 0 : g(n - 1) }` recurses through
-`g`, while `g` is unknown outside it. Arrow bodies
-may be expressions or blocks. An expression body returns its value. A block
-body returns a value only through `return value`. `return;` and reaching the
-end of the block both return `()`, so `function f() { 5; }` returns `()`.
+Parameter names must be distinct, so `fn f(a, a) {}` is a syntax error. The
+one exception is `_`, which marks a parameter the body ignores and may repeat,
+as in `|_, _| 1`. Reading `_` is a syntax error.
 
-## Control flow and block expressions
+Functions capture their lexical environment. A function can call itself by its
+name. A closure has no name of its own.
 
-Vuzol supports `if`/`else`, `while`, classic three-part `for`, `break`,
-`continue`, `return`, and the conditional expression `test ? yes : no`.
-Each test must be a boolean. Any part of a `for` header may be empty, and an
-empty test means `true`, so `for (;;)` runs until `break` or `return`.
-`for...in` and `for...of` are not supported.
+`||` is a closure without parameters where an expression starts, and the
+logical OR operator after an operand, so `a || b` and `f(|| b)` both read as
+they look.
 
-`do` turns a block into an expression. Its final unterminated expression is
-the block's value, and a block without one produces `()`:
+## Control flow
 
 ```vuzol
-let total = do {
-    let sum = 0;
-    for (let i = 1; i <= 5; i++) {
-        sum = sum + i;
+fn sign(n: i64) -> str {
+    if n > 0 {
+        "positive"
+    } else if n < 0 {
+        "negative"
+    } else {
+        "zero"
     }
-    sum
-};
+}
 
-total
+let mut countdown = 3;
+while countdown > 0 {
+    countdown = countdown - 1;
+}
+
+let mut sum = 0;
+for i in 1..5 {
+    if i == 3 { continue; }
+    sum = sum + i;
+}
+for item in [10, 20] {
+    sum = sum + item;
+}
+
+sign(-4) == "negative" && countdown == 0 && sum == 37
 ```
 
-Ordinary `{ ... }` blocks are statements. Effect-handler bodies and clauses
-also use block-expression behavior.
+- `if` is an expression with the value of the block it runs. Without `else`,
+  a false condition gives `()`.
+- `while` runs its block as long as its condition is `true`.
+- `for x in xs` walks an array. It visits the elements that the array had when
+  the loop started.
+- `for i in a..b` counts from `a` up to `b`, without `b` itself. Both bounds
+  are evaluated once and must be `i64`. When `a` is not less than `b`, the
+  body does not run. A range is not a value, so it appears only here.
+- Each turn of a `for` binds a new variable, so a closure that captures it
+  keeps the value of its own turn.
+- A loop has the value `()`.
+
+Every condition must be a boolean.
+
+In the head of an `if`, `while`, `match`, or `for`, a name followed by a brace
+is not a struct literal, so `if ready { .. }` reads `ready` as the condition.
+
+`return`, `break`, and `continue` are expressions. They can stand anywhere a
+value can, and they leave the unfinished work around them behind:
+
+```vuzol
+fn first_even(numbers: Vec<i64>) -> i64 {
+    for n in numbers {
+        let even = if n % 2 == 0 { n } else { continue };
+        return even;
+    }
+    -1
+}
+
+first_even([3, 5, 8, 10])
+```
+
+`break` and `continue` act on the innermost loop of the function they are
+written in. Outside of a loop they are syntax errors.
 
 ## Operators
 
-Supported operators, from lower to higher precedence, are:
+Operators, from lower to higher precedence:
 
 | Group | Operators |
 |---|---|
 | Assignment | `=` |
-| Conditional | `? :` |
 | Logical OR | `||` |
 | Logical AND | `&&` |
 | Equality | `==`, `!=` |
 | Comparison | `<`, `<=`, `>`, `>=` |
 | Additive | `+`, `-` |
-| Multiplicative | `*`, `/`, `%`, `**` |
+| Multiplicative | `*`, `/`, `%` |
 | Cast | `as` |
-| Prefix | `-`, `!`, `++`, `--` |
-| Postfix | `++`, `--` |
+| Prefix | `-`, `!` |
 | Access and call | `.`, `[]`, `()` |
+
+Assignment groups to the right and has the assigned value as its value. The
+other binary operators group to the left. A cast binds looser than a sign, so
+`-1 as f64` is `-1.0`. The left side of an assignment is a variable, a
+property, or an index.
 
 Operators never convert their operands. An operand of the wrong kind faults
 the fiber, and the message names the operator or the kinds involved:
@@ -295,7 +384,6 @@ the fiber, and the message names the operator or the kinds involved:
   For example, `2.0 * 3` faults with
   `` `*` takes two i64 or two f64, got f64 and i64 ``. Unary `-` takes either
   kind.
-- `**` takes two `f64`. `++` and `--` take a variable that holds an `i64`.
 - `x as i64` and `x as f64` convert a number. A cast to `i64` drops the
   fraction. It faults when the value is NaN, infinite, or outside the `i64`
   range, as in `NaN does not fit i64`. A cast to `f64` rounds to the nearest
@@ -303,14 +391,12 @@ the fiber, and the message names the operator or the kinds involved:
   `-1`, and `a * b as f64` casts only `b`.
 - `<`, `<=`, `>`, and `>=` take two `i64`, two `f64`, or two strings. Strings
   compare by Unicode code point, so `"10" < "9"` is `true`.
-- `==` and `!=` take two values of the same kind. Numbers compare by value and
-  strings by content. Objects, arrays,
+- `==` and `!=` take two values of the same kind. Numbers compare by value,
+  strings by content, and tuples element by element. Objects, arrays,
   functions, handlers, and continuations compare by identity. Values of
   different kinds fault instead of comparing unequal: `1 == "1"` faults with
   `cannot compare i64 with string`. `() == ()` is `true`, and `() == 0`
   faults with `cannot compare unit with i64`.
-
-`===`, `!==`, unary `+`, and `~` are syntax errors. Use `==` and `!=`.
 
 ```vuzol
 let total = 2 + 3;
@@ -336,60 +422,67 @@ let average = items as f64 / 2.0;
 batches == 3 && average == 3.5 && average as i64 == batches
 ```
 
-Unlike JavaScript, `**` currently shares precedence and left associativity
-with `*`, `/`, and `%`. Use parentheses when chaining exponentiation.
-
-Compound assignments, bitwise operators, shifts, nullish coalescing, optional
-chaining, and the comma operator are not currently parsed. Applying `++` or
-`--` to anything but a variable name, such as `point.x++`, is a syntax error.
+There are no compound assignments such as `+=`, no increment operator, and no
+bitwise operators. `Math::pow(x, y)` raises to a power.
 
 ## Pattern matching
 
 `match` is an expression:
 
 ```vuzol
-function outcome(value) {
-    return match (value) {
+fn outcome(value) -> i64 {
+    match value {
         {ok: [first, second]} => first + second,
-        {err} => "failed: " + err,
-        _ => "unknown"
-    };
+        {err} => {
+            perform Print!("failed:", err);
+            0
+        }
+        _ => -1,
+    }
 }
 
-outcome({ok: [20, 22]})
+outcome({ ok: [20, 22] })
 ```
+
+A comma ends an arm. An arm whose body ends in a brace needs none, and neither
+does the last arm.
 
 Patterns may be:
 
 - `_`, which matches anything without binding it
 - an identifier, which matches anything and binds the value
-- a `()`, boolean, number, or string literal
+- a `()`, boolean, number, or string literal, and a number may have a minus
+  sign
+- a tuple pattern such as `(x, y)` or `(x,)`
 - an exact-length array pattern such as `[head, tail]`
 - a structural object pattern such as `{ok}` or `{point: {x, y}}`
 
 A literal pattern matches a value of the same kind that `==` finds equal. A
 value of another kind does not fault. It fails to match, and the next arm is
-tried, so `match (1) { 1.0 => "float", 1 => "integer" }` is `"integer"`.
+tried, so `match 1 { 1.0 => "float", 1 => "integer" }` is `"integer"`.
 
 Object patterns require every named property to exist but allow additional
 properties. This makes `{ok}` and `{err}` useful discriminators, and an object
-pattern is how a program asks whether a key exists. Array patterns
-must have exactly the same length as the value. Arms are tried from left to
-right. Failure to match any arm faults the current fiber and names the
-value's kind, as in `no match arm matched i64`.
+pattern is how a program asks whether a key exists. Array and tuple patterns
+must have exactly the same length as the value. Arms are tried in order.
+Failure to match any arm faults the current fiber and names the value's kind,
+as in `no match arm matched i64`.
 
 A guard is a condition after the pattern. It sees the names that the pattern
-binds. When it is false, matching goes on with the next arm:
+binds. When it is false, matching goes on with the next arm. A guard may
+perform effects:
 
 ```vuzol
-let reading = -4;
-let label = match (reading) {
-    0 => "zero",
-    n if n > 0 => "positive",
-    _ => "negative"
-};
+fn label(reading: i64) -> str {
+    match reading {
+        0 => "zero",
+        n if n > 0 => "positive",
+        -1 => "minus one",
+        _ => "negative",
+    }
+}
 
-label == "negative"
+label(-1) == "minus one" && label(-4) == "negative"
 ```
 
 ## Algebraic effects
@@ -397,6 +490,9 @@ label == "negative"
 An effect requests an operation without choosing its implementation:
 
 ```vuzol
+effect Read() -> i64;
+effect Write(value: i64);
+
 let result = handle {
     let x = perform Read!();
     perform Write!(x + 1);
@@ -415,6 +511,11 @@ result
 The syntax is `perform EffectName!(arguments...)`. The `!` makes effects
 visually distinct from ordinary function calls.
 
+`effect` declares the parameters and the result of an effect, and
+`host effect` declares one that the host answers. Declarations stand at the top
+level of a program. They have no effect at run time, and an effect without a
+declaration still works.
+
 A handler clause names the effect arguments followed by its continuation
 parameter, conventionally `resume`. The clause declares one parameter for each
 `perform` argument, plus the continuation. A different count faults at the
@@ -423,16 +524,18 @@ parameter, conventionally `resume`. The clause declares one parameter for each
 expression had produced `value`. The continuation takes exactly one argument,
 so `resume()` faults. To resume without a meaningful value, pass `()`.
 Not calling `resume` aborts the handled block and makes the clause body's value
-the result of the entire `handle` expression.
+the result of the entire `handle` expression. Calling it more than once runs
+the rest of the block once for each call.
 
-An optional return clause transforms normal completion:
+A comma ends a clause, unless its body ends in a brace. A handler has at most
+one `return` clause, which transforms normal completion:
 
 ```vuzol
 let doubled = handle {
     perform Read!()
 } with {
     Read!(resume) -> resume(21),
-    return(value) -> value * 2
+    return(value) -> value * 2,
 };
 
 doubled
@@ -441,13 +544,13 @@ doubled
 Handlers can also be first-class values that capture lexical state:
 
 ```vuzol
-function constantReader(value) {
-    return handler {
-        Read!(resume) -> resume(value)
-    };
+fn constant_reader(value: i64) -> Handler<i64, i64, {Read}, {}> {
+    handler {
+        Read!(resume) -> resume(value),
+    }
 }
 
-let reader = constantReader(42);
+let reader = constant_reader(42);
 handle { perform Read!() } with reader
 ```
 
@@ -463,7 +566,7 @@ first-class handler value to it.
 
 ## Failure model
 
-Vuzol intentionally has no `try`, `catch`, or `throw`:
+A failure is a value, an effect, or a fault. There are no exceptions:
 
 - Expected failures are ordinary values, typically `{ok: value}` or
   `{err: reason}`, inspected with `match`.
@@ -482,15 +585,15 @@ as `{err: reason}` when joined.
 Fibers are cooperative tasks managed by the runtime scheduler:
 
 ```vuzol
-let left = perform Fork!(() => 20);
-let right = perform Fork!(() => 22);
+let left = perform Fork!(|| 20);
+let right = perform Fork!(|| 22);
 
 let a = perform Join!(left);
 let b = perform Join!(right);
 
-match ([a, b]) {
-    [{ok: x}, {ok: y}] => x + y,
-    _ => 0
+match (a, b) {
+    ({ok: x}, {ok: y}) => x + y,
+    _ => 0,
 }
 ```
 
@@ -505,13 +608,13 @@ starving sibling fibers and garbage collection.
 A child can receive an isolated fuel carve:
 
 ```vuzol
-let bounded = perform Fork!(function() {
-    let total = 0;
-    for (let i = 0; i < 10; i++) {
+let bounded = perform Fork!(|| {
+    let mut total = 0;
+    for i in 0..10 {
         total = total + i;
     }
-    return total;
-}, {fuel: 5000});
+    total
+}, { fuel: 5000 });
 
 perform Join!(bounded)
 ```
@@ -534,7 +637,7 @@ them:
 | `Snapshot!(key)` | string | Store the whole runtime and return `"saved"`; restoration sees `"restored"`. |
 
 A printed `f64` always has a point or an exponent, so `2.0` prints as `2.0` and
-`10.0 ** 16.0` as `1e16`. The special values print as `NaN`, `Infinity`, and
+`10000000000000000.0` as `1e16`. The special values print as `NaN`, `Infinity`, and
 `-Infinity`. The CLI prints a program result with the same rules.
 
 Each runtime effect takes the arguments that its row shows. A different count
@@ -553,7 +656,7 @@ and pending host calls.
 ```vuzol,no_run
 let timeline = perform Snapshot!("runs/job-42/checkpoint");
 
-if (timeline == "restored") {
+if timeline == "restored" {
     perform Print!("recovered at the checkpoint");
 }
 ```
@@ -575,14 +678,15 @@ host receives a pending call. Other ready fibers continue.
 
 ```vuzol,no_run
 let approval = perform AskHuman!("Deploy release 42?");
-match (approval) {
+match approval {
     "approved" => perform Print!("deploying"),
-    _ => perform Print!("cancelled")
+    _ => perform Print!("cancelled"),
 }
 ```
 
 Values crossing the host boundary may contain `()`, booleans, numbers,
-strings, arrays, and objects. An `i64` crosses as `HostValue::Int` and an `f64`
+strings, tuples, arrays, and objects. A tuple crosses as `HostValue::Tuple`,
+in both directions. An `i64` crosses as `HostValue::Int` and an `f64`
 as `HostValue::Float`, in both directions and without conversion. JSON does
 not separate the two, so a host that decodes JSON decides which one the
 program sees. `()` crosses as `HostValue::Unit`. Vuzol has no
@@ -604,7 +708,8 @@ These paths name builtin constants and functions:
 
 A call with a different number of arguments faults the fiber. Every argument
 must be an `f64`, and every result is an `f64`. `round` takes a half up, so
-`Math::round(2.5)` is `3.0` and `Math::round(-2.5)` is `-2.0`. `Math::floor(3)` faults with
+`Math::round(2.5)` is `3.0` and `Math::round(-2.5)` is `-2.0`.
+`Math::floor(3)` faults with
 `` `Math::floor` takes f64 arguments, got i64 ``. To get an integer, cast the
 result, as in `Math::floor(x) as i64`.
 
@@ -612,43 +717,62 @@ There is no ambient clock, randomness, filesystem, network, or process API.
 Those operations must be explicit host effects, which keeps execution
 deterministic and auditable.
 
-## JavaScript compatibility boundary
+## Types
 
-The following table is a product boundary, not merely a missing-feature list:
+A program can state its types, and the interpreter parses them, records them,
+and then ignores them. A wrong annotation changes nothing yet.
 
-| Area | Current status |
-|---|---|
-| Primitive expressions and familiar control flow | Supported subset |
-| Objects, arrays, closures, recursion | Supported subset |
-| Pattern matching, algebraic effects, handlers | Vuzol extensions |
-| Fibers, snapshots, host capabilities | Vuzol runtime extensions |
-| Exceptions | Intentionally replaced by values, effects, and fiber faults |
-| Modules and imports | Not supported |
-| npm and JavaScript standard library compatibility | Not supported |
-| Promises and `async`/`await` | Not supported |
-| Classes, constructors, prototypes | Not supported |
-| `var`, `this`, `typeof` | Removed; each is a syntax error |
-| `undefined`, `null`, `??` | Removed; each is a syntax error, and `()` is the unit value |
-| `let` without an initializer | Removed; a syntax error |
-| Reading a missing property or an index out of range | Removed; each faults the fiber |
-| Array holes and non-integer array keys | Removed; writing past the end or using such a key faults |
-| Named properties on arrays, writing `.length` | Removed; each faults the fiber |
-| Implicit globals and reading undeclared names | Removed; each faults the fiber |
-| Missing and extra call arguments | Removed; a count mismatch faults the fiber |
-| Truthiness | Removed; conditions, `!`, `&&`, and `||` take booleans |
-| Implicit conversion in operators | Removed; an operand of the wrong kind faults the fiber |
-| One `number` type | Replaced by `i64` and `f64`, which only a cast converts |
-| `===`, `!==`, unary `+`, `~` | Removed; each is a syntax error |
-| Properties on functions | Removed; writing one faults the fiber |
-| Destructuring declarations, spread, rest | Not supported |
-| Template strings, regex literals, symbols, bigint | Not supported |
-| Optional chaining and nullish coalescing | Not supported |
-| `switch`, `for...in`, `for...of` | Not supported |
-| Browser and Node APIs | Not supported |
+```vuzol
+fn twice<T, effect E>(value: T, f: fn(T) -> T / E) -> T / E {
+    f(f(value))
+}
 
-New features should earn their place by improving durable orchestration,
-determinism, sandboxing, or auditability. Vuzol does not aim to grow into a
-general-purpose JavaScript engine.
+fn report(label: str, reading: (i64, f64)) / {Print} {
+    perform Print!(label, reading);
+}
+
+let limit: i64 = 40;
+report("limit", (limit, 0.5));
+twice(limit, |n: i64| -> i64 { n + 1 })
+```
+
+A type is one of:
+
+- a name, such as `i64`, `f64`, `bool`, `str`, or a type parameter
+- a name with type arguments, such as `Vec<Vec<i64>>`
+- `()`, the unit type, and `!`, the type of an expression that never has a
+  value
+- a tuple type such as `(i64, str)` or `(i64,)`
+- a function type such as `fn(i64, str) -> bool / {Print}`
+- `Handler<In, Out, {Handled}, Residual>`, the type of a handler
+
+An effect row follows the `/` after a result type. `{Print, Read}` lists
+effects, `{Print, ..E}` adds the effects of a parameter `E`, and `E` alone is
+short for `{..E}`. In `fn() -> fn() -> i64 / E` the row belongs to the inner
+function type; parentheses move it, as in `fn() -> (fn() -> i64) / E`.
+
+A function can have type parameters and effect parameters, as in
+`<T, effect E>`. A closure can state the types of its parameters and its
+result, but not a row.
+
+`struct` and `enum` declarations are parsed too:
+
+```vuzol,no_run
+struct Job {
+    id: str,
+    mut attempts: i64,
+}
+
+enum Event {
+    Started(Job),
+    Failed { reason: str },
+    Done,
+}
+```
+
+Running a program that declares one is a syntax error that says so, and
+nothing of that program runs. Struct literals, and patterns for structs and
+enums, are not built yet either.
 
 ## Current stability caveats
 
@@ -657,11 +781,11 @@ for these `0.1` limitations:
 
 - Source semantics and public Rust APIs are not frozen.
 - Snapshot and replay formats are versioned but do not yet have migrations.
-- `const` immutability is not enforced.
-- There is no `Option` type yet. Model an absent value with object keys, such
-  as `{ok}` against `{err}`, and match on them. Do not use `()` for it.
+- Types, effect rows, and `mut` are not checked.
+- `struct` and `enum` are not built. Until then an absent value is modeled
+  with object keys, such as `{ok}` against `{err}`. Do not use `()` for it.
 - String escapes are retained rather than decoded.
-- Full ECMAScript numeric and operator syntax is not supported.
+- There are no modules, imports, methods, or string interpolation.
 
 These behaviors are documented so programs can avoid depending on accidental
 compatibility. Tightening them may be intentionally breaking before `1.0`.

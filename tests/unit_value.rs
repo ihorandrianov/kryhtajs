@@ -17,13 +17,13 @@ fn unit_literal_evaluates_to_unit() {
 #[test]
 fn functions_without_a_return_value_return_unit() {
     for source in [
-        "function f() { let x = 1; } f()",
-        "function e() {} e()",
-        "function r() { return; } r()",
-        "let h = () => { let y = 2; }; h()",
-        "function v() { 5; } v()",
-        "function b() { if (true) { 7; } } b()",
-        "let a = () => { 9; }; a()",
+        "fn f() { let x = 1; } f()",
+        "fn e() {} e()",
+        "fn r() { return; } r()",
+        "let h = || { let y = 2; }; h()",
+        "fn v() { 5; } v()",
+        "fn b() { if true { 7; } } b()",
+        "let a = || { 9; }; a()",
     ] {
         assert_eq!(eval(source), JSValue::Unit, "{source}");
     }
@@ -31,8 +31,8 @@ fn functions_without_a_return_value_return_unit() {
 
 #[test]
 fn a_forked_function_without_a_return_value_joins_with_unit() {
-    let source = "let f = perform Fork!(() => { 5; });\n\
-                  match (perform Join!(f)) { {ok} => ok, {err} => err }";
+    let source = "let f = perform Fork!(|| { 5; });\n\
+                  match perform Join!(f) { {ok} => ok, {err} => err }";
     assert_eq!(eval(source), JSValue::Unit);
 }
 
@@ -40,11 +40,11 @@ fn a_forked_function_without_a_return_value_joins_with_unit() {
 fn statements_runtime_effects_and_empty_do_blocks_produce_unit() {
     for source in [
         "let x = 1;",
-        "if (false) { 1 }",
-        "while (false) {}",
+        "if false { 1; }",
+        "while false {}",
         "perform Print!(\"unit test\")",
         "perform Gc!()",
-        "do { let x = 1; }",
+        "{ let x = 1; }",
     ] {
         assert_eq!(eval(source), JSValue::Unit, "{source}");
     }

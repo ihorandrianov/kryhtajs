@@ -87,29 +87,29 @@ fn tuples_compare_element_by_element() {
 
 #[test]
 fn comparing_deeply_nested_tuples_does_not_overflow_the_stack() {
-    assert_true(&["let a = (0, 0); let b = (0, 0); let i = 0;
-         while (i < 20000) { a = (a, i); b = (b, i); i = i + 1; }
+    assert_true(&["let mut a = (0, 0); let mut b = (0, 0); let mut i = 0;
+         while i < 20000 { a = (a, i); b = (b, i); i = i + 1; }
          a == b"]);
 }
 
 #[test]
 fn a_tuple_pattern_matches_by_length_and_elements() {
     for (source, expected) in [
-        ("match ((1, 2)) { (1, x) => x, _ => 0 }", 2),
-        ("match ((1, 2)) { (2, x) => x, _ => 0 }", 0),
-        ("match ((1, 2)) { (a, b, c) => 1, (a, b) => a + b }", 3),
-        ("match ((7,)) { (x,) => x }", 7),
-        ("match (7) { (x) => x }", 7),
-        ("match (((1, 2), [3, 4])) { ((a, _), [_, d]) => a + d }", 5),
-        ("match ([1, 2]) { (a, b) => 1, [a, b] => 2 }", 2),
-        ("match ((1, 2)) { () => 1, _ => 2 }", 2),
-        ("match ({ at: (3, 4) }) { {at: (x, y)} => x * y }", 12),
-        ("match ((-1, 2)) { (-1, y) => y }", 2),
+        ("match (1, 2) { (1, x) => x, _ => 0 }", 2),
+        ("match (1, 2) { (2, x) => x, _ => 0 }", 0),
+        ("match (1, 2) { (a, b, c) => 1, (a, b) => a + b }", 3),
+        ("match (7,) { (x,) => x }", 7),
+        ("match 7 { (x) => x }", 7),
+        ("match ((1, 2), [3, 4]) { ((a, _), [_, d]) => a + d }", 5),
+        ("match [1, 2] { (a, b) => 1, [a, b] => 2 }", 2),
+        ("match (1, 2) { () => 1, _ => 2 }", 2),
+        ("match { at: (3, 4) } { {at: (x, y)} => x * y }", 12),
+        ("match (-1, 2) { (-1, y) => y }", 2),
     ] {
         assert_eq!(eval(source), JSValue::Int(expected), "{source}");
     }
     assert_eq!(
-        fault("match ((1, 2)) { (a,) => a }"),
+        fault("match (1, 2) { (a,) => a }"),
         "no match arm matched tuple"
     );
 }
@@ -124,7 +124,7 @@ fn a_tuple_has_no_properties_and_no_index() {
 fn a_tuple_and_a_half_built_tuple_survive_collection() {
     assert_true(&[
         "let t = (\"a\" + \"b\", [\"c\" + \"d\"]); perform Gc!();
-         match (t) { (s, xs) => s + xs[0] == \"abcd\" }",
+         match t { (s, xs) => s + xs[0] == \"abcd\" }",
         "let t = (\"a\" + \"b\", perform Gc!(), \"c\" + \"d\");
          t == (\"ab\", (), \"cd\")",
     ]);

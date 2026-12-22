@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn function_cannot_cross() {
         let mut rt = Runtime::new();
-        let v = rt.eval("let f = (x) => x; f").unwrap();
+        let v = rt.eval("let f = |x| x; f").unwrap();
         let err = to_host_value(&rt.interpreter, v).unwrap_err();
         assert!(err.to_string().contains("cannot convert"), "{err}");
     }
@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn cyclic_object_errors_instead_of_hanging() {
         let mut rt = Runtime::new();
-        let v = rt.eval("let o = {}; o.me = o; o").unwrap();
+        let v = rt.eval("let o = { me: 0 }; o.me = o; o").unwrap();
         let err = to_host_value(&rt.interpreter, v).unwrap_err();
         assert!(err.to_string().contains("cyclic"), "{err}");
     }

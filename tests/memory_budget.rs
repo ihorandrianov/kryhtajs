@@ -5,7 +5,7 @@ use vuzol::runtime::Runtime;
 /// The churn loops use it to build a distinct string per iteration, since
 /// `+` no longer turns a number into a string.
 const DECIMAL: &str = "let digits = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\"];\n\
-    function decimal(n) { return n < 10 ? digits[n] : decimal(n / 10) + digits[n % 10]; }\n";
+    fn decimal(n: i64) -> str { if n < 10 { digits[n] } else { decimal(n / 10) + digits[n % 10] } }\n";
 
 const MB: u64 = 1024 * 1024;
 
@@ -14,7 +14,7 @@ fn string_doubling_pauses_at_the_budget() {
     let mut rt = Runtime::new();
     rt.set_memory_limit(Some(MB)).unwrap();
     let outcome = rt
-        .eval_hosted("let s = \"x\"; while (true) { s = s + s; }")
+        .eval_hosted("let mut s = \"x\"; while true { s = s + s; }")
         .unwrap();
     let RunOutcome::OutOfMemory { live, limit } = outcome else {
         panic!("expected OutOfMemory, got {outcome:?}");
@@ -31,7 +31,7 @@ fn array_push_loop_pauses_at_the_budget() {
     let mut rt = Runtime::new();
     rt.set_memory_limit(Some(MB)).unwrap();
     let outcome = rt
-        .eval_hosted("let a = []; let i = 0; while (true) { a[i] = i; i = i + 1; }")
+        .eval_hosted("let a = []; let mut i = 0; while true { a[i] = i; i = i + 1; }")
         .unwrap();
     assert!(matches!(outcome, RunOutcome::OutOfMemory { .. }));
 }
@@ -44,9 +44,9 @@ fn garbage_churn_runs_indefinitely_under_a_modest_limit() {
     rt.set_memory_limit(Some(4 * MB)).unwrap();
     let outcome = rt
         .eval_hosted(&format!(
-            "{DECIMAL}let i = 0;\n\
-             while (i < 30000) {{ let s = \"x\" + decimal(i); let t = {{ a: s }}; i = i + 1; }}\n\
-             i;"
+            "{DECIMAL}let mut i = 0;\n\
+             while i < 30000 {{ let s = \"x\" + decimal(i); let t = {{ a: s }}; i = i + 1; }}\n\
+             i"
         ))
         .unwrap();
     let RunOutcome::Done(v) = outcome else {
@@ -61,9 +61,9 @@ fn raise_and_resume_completes_a_bounded_program() {
     rt.set_memory_limit(Some(MB)).unwrap();
     let outcome = rt
         .eval_hosted(
-            "let a = []; let i = 0;\n\
-             while (i < 100000) { a[i] = i; i = i + 1; }\n\
-             i;",
+            "let a = []; let mut i = 0;\n\
+             while i < 100000 { a[i] = i; i = i + 1; }\n\
+             i",
         )
         .unwrap();
     let RunOutcome::OutOfMemory { limit, .. } = outcome else {
@@ -91,7 +91,7 @@ fn raise_must_exceed_the_current_limit() {
     let mut rt = Runtime::new();
     rt.set_memory_limit(Some(MB)).unwrap();
     let _ = rt
-        .eval_hosted("let s = \"x\"; while (true) { s = s + s; }")
+        .eval_hosted("let mut s = \"x\"; while true { s = s + s; }")
         .unwrap();
     let err = rt.raise_memory_limit(MB).unwrap_err();
     assert!(err.to_string().contains("exceed"), "{err}");
@@ -100,7 +100,7 @@ fn raise_must_exceed_the_current_limit() {
 #[test]
 fn set_memory_limit_requires_a_fresh_runtime() {
     let mut rt = Runtime::new();
-    rt.eval("1;").unwrap();
+    rt.eval("1").unwrap();
     let err = rt.set_memory_limit(Some(MB)).unwrap_err();
     assert!(err.to_string().contains("fresh"), "{err}");
 }
@@ -110,7 +110,7 @@ fn plain_run_reports_out_of_memory_as_error() {
     let mut rt = Runtime::new();
     rt.set_memory_limit(Some(MB)).unwrap();
     let err = rt
-        .eval("let s = \"x\"; while (true) { s = s + s; }")
+        .eval("let mut s = \"x\"; while true { s = s + s; }")
         .unwrap_err();
     assert!(err.to_string().contains("out of memory"), "{err}");
     assert!(err.to_string().contains("raise_memory_limit"), "{err}");
@@ -120,7 +120,7 @@ fn plain_run_reports_out_of_memory_as_error() {
 fn no_limit_means_no_enforcement() {
     let mut rt = Runtime::new();
     let v = rt
-        .eval("let a = []; let i = 0; while (i < 1000) { a[i] = i; i = i + 1; } i;")
+        .eval("let a = []; let mut i = 0; while i < 1000 { a[i] = i; i = i + 1; } i")
         .unwrap();
     assert_eq!(v, vuzol::value::JSValue::Int(1000));
 }
@@ -131,9 +131,9 @@ fn oom_paused_run_survives_a_snapshot_round_trip() {
     rt.set_memory_limit(Some(MB)).unwrap();
     let outcome = rt
         .eval_hosted(
-            "let a = []; let i = 0;\n\
-             while (i < 100000) { a[i] = i; i = i + 1; }\n\
-             i;",
+            "let a = []; let mut i = 0;\n\
+             while i < 100000 { a[i] = i; i = i + 1; }\n\
+             i",
         )
         .unwrap();
     assert!(matches!(outcome, RunOutcome::OutOfMemory { .. }));
@@ -159,8 +159,8 @@ fn swept_string_pool_survives_a_snapshot_round_trip() {
     // there is a mid-run point to snapshot.
     let outcome = rt
         .eval_hosted(&format!(
-            "{DECIMAL}let i = 0;\n\
-             while (i < 20000) {{ let s = \"x\" + decimal(i); i = i + 1; }}\n\
+            "{DECIMAL}let mut i = 0;\n\
+             while i < 20000 {{ let s = \"x\" + decimal(i); i = i + 1; }}\n\
              let keep = \"kept-\" + \"42\";\n\
              perform Ask!(keep);"
         ))

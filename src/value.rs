@@ -1,4 +1,4 @@
-//! JavaScript value representation
+//! Value representation
 
 use std::fmt;
 

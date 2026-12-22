@@ -114,7 +114,7 @@ fn numbers_survive_a_snapshot() {
 #[test]
 fn number_literals_survive_a_snapshot() {
     let source = "let n = perform Ask!();
-                  match (n) { 9007199254740992 => 1, 9007199254740993 => 2.0, _ => 3 }";
+                  match n { 9007199254740992 => 1, 9007199254740993 => 2.0, _ => 3 }";
     let mut runtime = granted("Ask");
     runtime.eval_hosted(source).unwrap();
 
@@ -174,7 +174,7 @@ fn snapshots_and_logs_of_earlier_versions_are_unsupported() {
 
 #[test]
 fn a_fiber_id_past_u32_names_no_fiber() {
-    let source = "let id = perform Ask!(); perform Fork!(() => 7); perform Join!(id)";
+    let source = "let id = perform Ask!(); perform Fork!(|| 7); perform Join!(id)";
     // Both truncate to fiber 1, which is the forked child.
     for id in [1 + (1_i64 << 32), 1 - (1_i64 << 32)] {
         let mut runtime = granted("Ask");
@@ -189,7 +189,7 @@ fn a_fiber_id_past_u32_names_no_fiber() {
 fn fuel_past_u32_is_carved_whole() {
     let fuel = 1_i64 << 40;
     let source = "let fuel = perform Ask!();\n\
-                  let f = perform Fork!(() => 7, { fuel: fuel });\n\
+                  let f = perform Fork!(|| 7, { fuel: fuel });\n\
                   let r = perform Join!(f);\n\
                   r.ok";
     let run = |budget: u64| {
@@ -230,8 +230,8 @@ fn integer_literals_out_of_range_are_syntax_errors() {
         "-(9223372036854775808)",
         "-9223372036854775809",
         "99999999999999999999999999",
-        "match (1) { 9223372036854775808 => 1, _ => 0 }",
-        "match (1) { 99999999999999999999999999 => 1, _ => 0 }",
+        "match 1 { 9223372036854775808 => 1, _ => 0 }",
+        "match 1 { 99999999999999999999999999 => 1, _ => 0 }",
     ]);
 }
 
@@ -347,7 +347,7 @@ fn a_cast_binds_tighter_than_multiplication_and_looser_than_unary() {
     assert_eq!(eval("7.9 * 1.5 as i64 as f64"), JSValue::Float(7.9));
     assert_eq!(eval("-1.5 as i64"), JSValue::Int(-1));
     assert_eq!(eval("let a = [1.5]; a[0] as i64 + 1"), JSValue::Int(2));
-    assert_eq!(eval("let f = () => 3; f() as f64"), JSValue::Float(3.0));
+    assert_eq!(eval("let f = || 3; f() as f64"), JSValue::Float(3.0));
 }
 
 #[test]
@@ -416,8 +416,8 @@ fn i64_overflow_faults() {
             "-(-9223372036854775808)",
             "i64 overflow in -(-9223372036854775808)",
         ),
-        ("let n = 9223372036854775807; n++", "i64 overflow"),
-        ("let n = -9223372036854775808; --n", "i64 overflow"),
+        ("let mut n = 9223372036854775807; n = n + 1", "i64 overflow"),
+        ("let mut n = -9223372036854775808; n = n - 1", "i64 overflow"),
     ]);
 }
 
@@ -438,7 +438,7 @@ fn f64_arithmetic_stays_f64() {
         ("0.5 * 4.0", 2.0),
         ("4.0 / 2.0", 2.0),
         ("6.0 % 4.0", 2.0),
-        ("2.0 ** 10.0", 1024.0),
+        ("Math::pow(2.0, 10.0)", 1024.0),
         ("-(2.0)", -2.0),
     ] {
         assert_eq!(eval(source), JSValue::Float(expected), "{source}");
@@ -491,21 +491,9 @@ fn i64_and_f64_operands_do_not_mix() {
 #[test]
 fn power_takes_f64_only() {
     assert_faults(&[
-        ("2 ** 3", "`**` takes two f64, got i64 and i64"),
-        ("2.0 ** 3", "`**` takes two f64, got f64 and i64"),
-        ("2 ** 3.0", "`**` takes two f64, got i64 and f64"),
-    ]);
-}
-
-#[test]
-fn increment_and_decrement_take_i64_only() {
-    assert_eq!(
-        eval("let n = 9007199254740992; n++; n"),
-        JSValue::Int(PAST_F64)
-    );
-    assert_faults(&[
-        ("let x = 1.0; x++", "`++` takes an i64, got f64"),
-        ("let x = 1.0; --x", "`--` takes an i64, got f64"),
+        ("Math::pow(2, 3)", "`Math::pow` takes f64 arguments, got i64"),
+        ("Math::pow(2.0, 3)", "`Math::pow` takes f64 arguments, got i64"),
+        ("Math::pow(2, 3.0)", "`Math::pow` takes f64 arguments, got i64"),
     ]);
 }
 
@@ -543,11 +531,11 @@ fn math_functions_take_and_return_f64() {
 #[test]
 fn a_number_pattern_matches_only_its_own_kind() {
     for (source, expected) in [
-        ("match (1) { 1.0 => 10, 1 => 20 }", 20),
-        ("match (1.0) { 1 => 10, 1.0 => 20 }", 20),
-        ("match (1.0) { 1 => 10, _ => 30 }", 30),
+        ("match 1 { 1.0 => 10, 1 => 20 }", 20),
+        ("match 1.0 { 1 => 10, 1.0 => 20 }", 20),
+        ("match 1.0 { 1 => 10, _ => 30 }", 30),
         (
-            "match (9007199254740993) { 9007199254740992 => 10, _ => 30 }",
+            "match 9007199254740993 { 9007199254740992 => 10, _ => 30 }",
             30,
         ),
     ] {
@@ -579,11 +567,11 @@ fn an_array_index_is_an_i64_in_range() {
 fn fuel_and_fiber_ids_are_i64() {
     assert_faults(&[
         (
-            "perform Fork!(() => 1, { fuel: 5000.0 })",
+            "perform Fork!(|| 1, { fuel: 5000.0 })",
             "fuel must be a non-negative i64",
         ),
         (
-            "perform Fork!(() => 1, { fuel: -1 })",
+            "perform Fork!(|| 1, { fuel: -1 })",
             "fuel must be a non-negative i64",
         ),
         ("perform Join!(1.0)", "expected fiber id"),

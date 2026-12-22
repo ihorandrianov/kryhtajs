@@ -30,6 +30,7 @@ pub mod snapshot;
 pub mod span;
 pub mod storage;
 pub mod string_pool;
+pub mod surface;
 pub mod value;
 
 pub use arena::{Arena, ArenaId};

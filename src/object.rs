@@ -1,9 +1,9 @@
-//! JavaScript object representation
+//! Object representation
 
 use std::collections::HashMap;
 
 use crate::arity::Arity;
-use crate::ast::{ExprId, StmtId};
+use crate::ast::ExprId;
 use crate::env::EnvId;
 use crate::string_pool::StrId;
 use crate::value::{JSValue, ObjId};
@@ -149,58 +149,11 @@ pub struct FunctionData {
     pub params_start: u32,
     /// Number of parameters
     pub params_count: u16,
-    /// Function body (statement)
-    pub body: StmtId,
-    /// For arrow functions with expression body (implicit return)
-    pub expr_body: Option<ExprId>,
+    pub body: ExprId,
     /// Captured environment (closure!)
     pub env: EnvId,
-    /// Function name (for named functions)
+    /// `None` for a closure.
     pub name: Option<StrId>,
-}
-
-impl FunctionData {
-    /// Create a new function (regular function declaration/expression)
-    pub fn new(
-        params_start: u32,
-        params_count: u16,
-        body: StmtId,
-        env: EnvId,
-        name: Option<StrId>,
-    ) -> Self {
-        Self {
-            params_start,
-            params_count,
-            body,
-            expr_body: None,
-            env,
-            name,
-        }
-    }
-
-    /// Create an arrow function with expression body
-    pub fn arrow_expr(params_start: u32, params_count: u16, expr_body: ExprId, env: EnvId) -> Self {
-        Self {
-            params_start,
-            params_count,
-            body: StmtId::NONE,
-            expr_body: Some(expr_body),
-            env,
-            name: None,
-        }
-    }
-
-    /// Create an arrow function with block body
-    pub fn arrow_block(params_start: u32, params_count: u16, body: StmtId, env: EnvId) -> Self {
-        Self {
-            params_start,
-            params_count,
-            body,
-            expr_body: None,
-            env,
-            name: None,
-        }
-    }
 }
 
 #[derive(Clone)]
