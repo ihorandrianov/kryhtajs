@@ -1026,6 +1026,19 @@ mod effects {
     }
 
     #[test]
+    #[ignore = "the next commit"]
+    fn a_snapshot_says_whether_it_was_restored() {
+        accepts("perform Snapshot!(\"key\")", "SnapshotState / {Snapshot}");
+        accepts(
+            "match perform Snapshot!(\"key\") {
+                 SnapshotState::Saved => 1,
+                 SnapshotState::Restored => 2,
+             }",
+            "i64 / {Snapshot}",
+        );
+    }
+
+    #[test]
     fn a_function_performs_only_what_it_declares() {
         accepts(
             "fn log(s: str) / {Print} { perform Print!(s); } log(\"a\")",
@@ -1238,8 +1251,55 @@ mod sessions {
     }
 
     #[test]
+    #[ignore = "the next commit"]
+    fn later_programs_use_the_types_of_earlier_ones() {
+        let mut repl = Repl::new();
+        repl.accepts(
+            "struct Cell<T> { mut v: T } enum E { A, B(Cell<i64>) } let c = Cell { v: 1 };",
+            "()",
+        );
+        repl.accepts("c.v = 2; E::B(c)", "E");
+        repl.accepts("struct Two { a: E, b: Cell<str> }", "()");
+        repl.rejects(
+            "Two { a: E::A, b: c }",
+            &["E0308 ‹c› expected `Cell<str>`, found `Cell<i64>`"],
+        );
+        repl.rejects("c.w", &["E0599 ‹w› `Cell<i64>` has no field `w`"]);
+        repl.rejects(
+            "enum E { A }",
+            &["E0428 ‹E› an earlier program already declares `E`"],
+        );
+        repl.rejects(
+            "struct New { x: i64 } New { x: true }",
+            &["E0308 ‹true› expected `i64`, found `bool`"],
+        );
+        repl.rejects("|n: New| n", &["E0412 ‹New› unknown type `New`"]);
+        repl.accepts("struct New { x: bool } New { x: true }", "New");
+    }
+
+    #[test]
     fn every_expression_of_an_accepted_program_has_a_known_type() {
-        let source = "let xs = []; let f = |x| { xs.push(x); xs.len() }; f(1)";
+        every_expression_has_a_known_type(
+            "let xs = []; let f = |x| { xs.push(x); xs.len() }; f(1)",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn every_part_of_a_struct_an_enum_and_a_map_has_a_known_type() {
+        every_expression_has_a_known_type(
+            "struct Job { mut run: fn(i64) -> i64, state: State }
+             enum State { New, Done(i64), Failed { why: str } }
+             let job = Job { run: |x| x, state: State::Failed { why: \"a\" } };
+             job.run = |x| x + 1;
+             let m = Map::new();
+             m.insert(\"a\", State::Done(job.run(1)));
+             match m.get(\"b\") { Option::Some(state) => state, Option::None => State::New }",
+        );
+    }
+
+    #[track_caller]
+    fn every_expression_has_a_known_type(source: &str) {
         let mut repl = Repl::new();
         let program = Parser::with_strings(source, repl.strings.clone())
             .and_then(Parser::parse_program)
@@ -1364,6 +1424,1011 @@ mod reports {
         assert!(error.contains("`1.0`"), "{error}");
         let error = rendered("let n = 1; let x: f64 = n;");
         assert!(error.contains("`as f64`"), "{error}");
+    }
+}
+
+mod declarations {
+    use super::*;
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_type_can_refer_to_itself_and_to_later_ones() {
+        accepts(
+            "let t = Tree::Node(Forest { trees: [Tree::Leaf(1)] });
+             struct Forest { trees: Vec<Tree> }
+             enum Tree { Leaf(i64), Node(Forest) }
+             t",
+            "Tree",
+        );
+        accepts(
+            "enum List<T> { Nil, Cons(T, List<T>) }
+             List::Cons(1, List::Cons(2, List::Nil))",
+            "List<i64>",
+        );
+        accepts(
+            "enum Tree<T> { Leaf(T), Node(Forest<T>) }
+             struct Forest<T> { trees: Vec<Tree<T>> }
+             Forest { trees: [Tree::Leaf(\"a\")] }",
+            "Forest<str>",
+        );
+        accepts("fn f() { struct Inner { x: i64 } } Inner { x: 1 }", "Inner");
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn the_types_in_a_declaration_must_exist() {
+        rejects("struct P { x: Foo }", &["E0412 ‹Foo› unknown type `Foo`"]);
+        rejects("enum E { A(i64, T) }", &["E0412 ‹T› unknown type `T`"]);
+        rejects(
+            "fn f<T>() { struct Inner { x: T } }",
+            &["E0412 ‹T› unknown type `T`"],
+        );
+        rejects(
+            "struct P<T> { x: T } struct Q { p: P }",
+            &["E0107 ‹P› `P` takes 1 type argument, got 0"],
+        );
+        rejects(
+            "enum E { A } fn f(e: E<i64>) {}",
+            &["E0107 ‹E<i64>› `E` takes 0 type arguments, got 1"],
+        );
+        rejects(
+            "struct S { run: fn() / {Nope} }",
+            &["E0405 ‹Nope› unknown effect `Nope`"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn names_are_declared_once() {
+        rejects(
+            "struct A { x: i64 } enum A { B }",
+            &["E0428 ‹A› the type `A` is already declared"],
+        );
+        rejects(
+            "enum Option { Some, None }",
+            &["E0428 ‹Option› every program has the type `Option`"],
+        );
+        rejects(
+            "struct P { x: i64, x: str }",
+            &["E0124 ‹x› the field `x` is already declared"],
+        );
+        rejects(
+            "enum E { A { x: i64, x: str } }",
+            &["E0124 ‹x› the field `x` is already declared"],
+        );
+        rejects(
+            "enum E { A, B, A(i64) }",
+            &["E0428 ‹A› the variant `A` is already declared"],
+        );
+        rejects(
+            "struct P<T, T> { x: T }",
+            &["E0403 ‹T› `T` is already a parameter of this type"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn some_names_are_reserved() {
+        for name in [
+            "i64", "f64", "bool", "str", "Vec", "Map", "Fiber", "Handler", "Math",
+        ] {
+            rejects(
+                &format!("struct {name} {{ x: i64 }} Math::PI"),
+                &[&format!("E0410 ‹{name}› `{name}` is a built-in name")],
+            );
+        }
+        rejects(
+            "enum _ { A }",
+            &["E0410 ‹_› `_` cannot name a type, a variant or a field"],
+        );
+        rejects(
+            "enum E { _ }",
+            &["E0410 ‹_› `_` cannot name a type, a variant or a field"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_type_has_only_type_parameters_and_an_enum_has_no_mutable_fields() {
+        rejects(
+            "struct Job<effect E> { run: fn() / E }",
+            &["E0406 ‹E› a `struct` or `enum` takes no effect row"],
+        );
+        rejects(
+            "enum E { A { mut x: i64 } }",
+            &["E0406 ‹x› the field `x` of an enum variant cannot be `mut`"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_recursive_type_keeps_its_parameters() {
+        rejects(
+            "enum Nest<T> { Flat(T), Deep(Nest<Vec<T>>) }",
+            &["E0320 ‹Nest<Vec<T>>› `Nest` contains itself here, so this must be `Nest<T>`"],
+        );
+        rejects(
+            "struct Pair<A, B> { a: A, b: B, swapped: Option<Pair<B, A>> }",
+            &["E0320 ‹Pair<B, A>› `Pair` contains itself here, so this must be `Pair<A, B>`"],
+        );
+        rejects(
+            "struct A<T> { b: Vec<B<(T, T)>> } struct B<U> { a: Option<A<U>> }",
+            &["E0320 ‹B<(T, T)>› `A` contains itself here, so this must be `B<T>`"],
+        );
+        rejects(
+            "struct A<T> { b: B } struct B { a: Vec<A<i64>> }",
+            &["E0320 ‹B› `A` contains itself here, so `B` must have the same type parameters"],
+        );
+        // Another type can take anything.
+        accepts(
+            "struct Wrap<T> { x: T } struct W<T> { a: Wrap<Vec<T>>, next: Option<W<T>> }
+             W { a: Wrap { x: [1] }, next: Option::None }",
+            "W<i64>",
+        );
+    }
+
+    /// Every question about such a type must end, also after the report.
+    #[test]
+    #[ignore = "the next commit"]
+    fn an_irregular_type_does_not_hang_the_checker() {
+        rejects(
+            "enum Nest<T> { Flat(T), Deep(Nest<(T, T)>) }
+             fn same(a: Nest<i64>, b: Nest<i64>) -> bool { a == b }
+             fn f(n: Nest<i64>) -> i64 { match n { Nest::Deep(Nest::Deep(d)) => 1, _ => 2 } }
+             let n = Nest::Deep(Nest::Flat((1, 2)));
+             n == n",
+            &["E0320 ‹Nest<(T, T)>› `Nest` contains itself here, so this must be `Nest<T>`"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_wrong_declaration_is_reported_once() {
+        rejects(
+            "struct P { x: Foo } let p = P { x: 1 }; p.x + 1; p == p",
+            &["E0412 ‹Foo› unknown type `Foo`"],
+        );
+        rejects(
+            "struct A { x: i64 } struct A { y: i64 } A { y: 1 }.y",
+            &["E0428 ‹A› the type `A` is already declared"],
+        );
+    }
+}
+
+mod structs {
+    use super::*;
+
+    const POINT: &str = "struct Point { mut x: i64, y: i64 } ";
+
+    #[track_caller]
+    fn point_accepts(source: &str, expected: &str) {
+        accepts(&format!("{POINT}{source}"), expected);
+    }
+
+    #[track_caller]
+    fn point_rejects(source: &str, expected: &[&str]) {
+        rejects(&format!("{POINT}{source}"), expected);
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_literal_gives_every_field_once() {
+        point_accepts("Point { x: 1, y: 2 }", "Point");
+        point_accepts("Point { y: 2, x: 1 }", "Point");
+        point_accepts("let x = 1; let y = 2; Point { x, y }", "Point");
+        accepts("struct Empty {} Empty {}", "Empty");
+        point_rejects(
+            "Point { x: 1.0, y: 2 }",
+            &["E0308 ‹1.0› expected `i64`, found `f64`"],
+        );
+        point_rejects("Point { x: 1 }", &["E0063 ‹Point› missing field `y`"]);
+        point_rejects("Point {}", &["E0063 ‹Point› missing fields `x` and `y`"]);
+        point_rejects(
+            "Point { x: 1, z: 3, y: 2 }",
+            &["E0560 ‹z› `Point` has no field `z`"],
+        );
+        point_rejects(
+            "Point { x: 1, y: 2, x: 3 }",
+            &["E0062 ‹x› `x` is given twice"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_literal_names_a_struct() {
+        rejects("Nope { x: 1 }", &["E0412 ‹Nope› unknown type `Nope`"]);
+        rejects(
+            "enum E { A } E { x: 1 }",
+            &["E0574 ‹E› `E` is an enum, not a struct"],
+        );
+        rejects("i64 { x: 1 }", &["E0574 ‹i64› `i64` is not a struct"]);
+        rejects(
+            "fn f<T>() { T { x: 1 }; }",
+            &["E0574 ‹T› `T` is not a struct"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_field_has_its_declared_type() {
+        point_accepts("Point { x: 1, y: 2 }.x", "i64");
+        accepts(
+            "struct Line { from: P } struct P { name: str } |l: Line| l.from.name.len()",
+            "fn(Line) -> i64",
+        );
+        point_rejects(
+            "Point { x: 1, y: 2 }.z",
+            &["E0599 ‹z› `Point` has no field `z`"],
+        );
+        point_rejects(
+            "Point { x: 1, y: 2 }.z()",
+            &["E0599 ‹z› `Point` has no field `z`"],
+        );
+        rejects(
+            "Option::Some(1).x",
+            &["E0599 ‹x› `Option<i64>` has no field `x`"],
+        );
+        rejects("|p| p.x", &["E0282 ‹p› the type must be known here"]);
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_generic_struct_takes_the_types_of_its_fields() {
+        let pair = "struct Pair<A, B> { a: A, b: B } ";
+        accepts(
+            &format!("{pair} Pair {{ a: 1, b: \"x\" }}"),
+            "Pair<i64, str>",
+        );
+        accepts(&format!("{pair} Pair {{ a: 1, b: \"x\" }}.b"), "str");
+        accepts(
+            &format!(
+                "{pair} fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {{ Pair {{ a: p.b, b: p.a }} }} swap(Pair {{ a: 1, b: \"x\" }})"
+            ),
+            "Pair<str, i64>",
+        );
+        rejects(
+            &format!("{pair} let p: Pair<i64, i64> = Pair {{ a: 1, b: \"x\" }};"),
+            &["E0308 ‹\"x\"› expected `i64`, found `str`"],
+        );
+        rejects(
+            &format!("{pair} let p = Pair {{ a: 1, b: \"x\" }}; let q: Pair<i64, i64> = p;"),
+            &["E0308 ‹p› expected `Pair<i64, i64>`, found `Pair<i64, str>`"],
+        );
+        rejects(
+            "struct Tag<T> { id: i64 } let mut t = Tag { id: 1 };",
+            &["E0282 ‹Tag { id: 1 }› cannot tell what `T` is"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn only_a_mutable_field_can_be_assigned() {
+        point_accepts("let p = Point { x: 1, y: 2 }; p.x = 3;", "()");
+        point_accepts("fn f(p: Point) { p.x = 3; }", "()");
+        point_rejects(
+            "let mut p = Point { x: 1, y: 2 }; p.y = 3;",
+            &["E0384 ‹y› the field `y` is not mutable"],
+        );
+        point_rejects(
+            "let p = Point { x: 1, y: 2 }; p.x = \"a\";",
+            &["E0308 ‹\"a\"› expected `i64`, found `str`"],
+        );
+        point_rejects(
+            "let p = Point { x: 1, y: 2 }; p.z = 1;",
+            &["E0599 ‹z› `Point` has no field `z`"],
+        );
+        rejects(
+            "|p| { p.x = 1; }",
+            &["E0282 ‹p› the type must be known here"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_function_in_a_field_has_the_effects_that_the_field_says() {
+        let job = "struct Job { mut run: fn(i64) -> i64 / {Print} } ";
+        accepts(
+            &format!("{job} let job = Job {{ run: |x| x + 1 }}; job.run(1)"),
+            "i64 / {Print}",
+        );
+        accepts(
+            &format!(
+                "{job} let add = |x: i64| x + 1; let job = Job {{ run: add }}; job.run = add; (job.run)(1)"
+            ),
+            "i64 / {Print}",
+        );
+        rejects(
+            &format!("{job} Job {{ run: |x| {{ perform Gc!(); x }} }}"),
+            &["E0401 ‹perform Gc!()› this closure must not perform `Gc`"],
+        );
+        rejects(
+            &format!("{job} fn f(job: Job) -> i64 {{ job.run(1) }}"),
+            &["E0401 ‹job.run(1)› `f` does not declare `Print`"],
+        );
+        rejects(
+            &format!("{job} |job: Job| job.run()"),
+            &["E0061 ‹job.run()› `run` takes 1 argument, got 0"],
+        );
+        point_rejects(
+            "Point { x: 1, y: 2 }.x()",
+            &["E0618 ‹Point { x: 1, y: 2 }.x› `i64` is not a function"],
+        );
+        rejects(
+            "struct Job { run: fn() / E }",
+            &["E0412 ‹E› unknown effect row `E`"],
+        );
+    }
+
+    /// Two uses of a cell must agree, because one can write what the other reads.
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_struct_with_a_mutable_field_is_not_generic() {
+        let cell = "struct Cell<T> { mut v: Option<T> } struct Fixed<T> { v: Option<T> } ";
+        rejects(
+            &format!(
+                "{cell} let c = Cell {{ v: Option::None }};
+                 c.v = Option::Some(1);
+                 match c.v {{ Option::Some(s) => {{ let t: str = s; }} Option::None => {{}} }}"
+            ),
+            &["E0308 ‹s› expected `str`, found `i64`"],
+        );
+        rejects(
+            &format!(
+                "{cell} let c = Cell {{ v: Option::None }};
+                 let a: Cell<i64> = c;
+                 let b: Cell<str> = c;"
+            ),
+            &["E0308 ‹c› expected `Cell<str>`, found `Cell<i64>`"],
+        );
+        for (hidden, ty) in [
+            ("Option::Some(Cell { v: Option::None })", "Option<Cell<_>>"),
+            (
+                "Fixed { v: Option::Some(Cell { v: Option::None }) }",
+                "Fixed<Cell<_>>",
+            ),
+            ("(Cell { v: Option::None }, 1)", "(Cell<_>, i64)"),
+        ] {
+            let [ints, strs] = ["i64", "str"].map(|arg| ty.replace('_', arg));
+            rejects(
+                &format!("{cell} let c = {hidden}; let a: {ints} = c; let b: {strs} = c;"),
+                &[&format!("E0308 ‹c› expected `{strs}`, found `{ints}`")],
+            );
+        }
+        accepts(
+            &format!(
+                "{cell} let c = Fixed {{ v: Option::None }};
+                 let a: Fixed<i64> = c;
+                 let b: Fixed<str> = c;"
+            ),
+            "()",
+        );
+        accepts(
+            &format!(
+                "{cell} let new = || Cell {{ v: Option::None }};
+                 let a: Cell<i64> = new();
+                 let b: Cell<str> = new();"
+            ),
+            "()",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_missing_field_is_explained() {
+        assert_eq!(
+            rendered("struct P { x: i64, y: i64 }\nlet p = P { x: 1 };\n"),
+            r#"error[E0063]: missing field `y`
+ --> job.vzl:2:9
+  |
+2 | let p = P { x: 1 };
+  |         ^ missing field `y`
+  |
+  = help: add `y: ..`
+"#
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_field_explains_the_type_it_expects() {
+        assert_eq!(
+            rendered("struct P { x: i64 }\nlet p = P { x: \"a\" };\n"),
+            r#"error[E0308]: mismatched types
+ --> job.vzl:2:16
+  |
+1 | struct P { x: i64 }
+  |               --- expected because of this field
+2 | let p = P { x: "a" };
+  |                ^^^ expected `i64`, found `str`
+"#
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn an_assignment_to_a_field_is_explained() {
+        assert_eq!(
+            rendered("struct P { x: i64 }\nfn f(p: P) { p.x = 1; }\n"),
+            r#"error[E0384]: cannot assign to `x`
+ --> job.vzl:2:16
+  |
+1 | struct P { x: i64 }
+  |            - declared here
+2 | fn f(p: P) { p.x = 1; }
+  |                ^ the field `x` is not mutable
+  |
+  = help: declare it as `mut x`
+"#
+        );
+    }
+}
+
+mod enums {
+    use super::*;
+
+    const SHAPE: &str = "enum Shape { Dot, Circle(i64), Rect { w: i64, h: i64 } } ";
+
+    #[track_caller]
+    fn shape_accepts(source: &str, expected: &str) {
+        accepts(&format!("{SHAPE}{source}"), expected);
+    }
+
+    #[track_caller]
+    fn shape_rejects(source: &str, expected: &[&str]) {
+        rejects(&format!("{SHAPE}{source}"), expected);
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_variant_is_built_in_the_form_it_declares() {
+        shape_accepts("Shape::Dot", "Shape");
+        shape_accepts("Shape::Circle(1)", "Shape");
+        shape_accepts("Shape::Rect { w: 1, h: 2 }", "Shape");
+        shape_rejects(
+            "Shape::Circle(\"a\")",
+            &["E0308 ‹\"a\"› expected `i64`, found `str`"],
+        );
+        shape_rejects(
+            "Shape::Circle(1, 2)",
+            &["E0061 ‹Shape::Circle(1, 2)› `Shape::Circle` takes 1 argument, got 2"],
+        );
+        shape_rejects(
+            "Shape::Rect { w: 1 }",
+            &["E0063 ‹Shape::Rect› missing field `h`"],
+        );
+        shape_rejects(
+            "Shape::Dot()",
+            &["E0533 ‹Shape::Dot› `Shape::Dot` has no payload"],
+        );
+        shape_rejects(
+            "Shape::Dot { w: 1 }",
+            &["E0533 ‹Shape::Dot› `Shape::Dot` has no payload"],
+        );
+        shape_rejects(
+            "Shape::Rect(1, 2)",
+            &["E0533 ‹Shape::Rect› `Shape::Rect` has named fields"],
+        );
+        shape_rejects(
+            "Shape::Circle { w: 1 }",
+            &["E0533 ‹Shape::Circle› `Shape::Circle` has a payload in parentheses"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_variant_must_exist() {
+        shape_rejects(
+            "Shape::Line",
+            &["E0599 ‹Line› `Shape` has no variant `Line`"],
+        );
+        shape_rejects(
+            "Shape::Line(1)",
+            &["E0599 ‹Line› `Shape` has no variant `Line`"],
+        );
+        rejects("Nope::A", &["E0425 ‹Nope::A› unknown name `Nope::A`"]);
+        rejects(
+            "struct P {} P::new()",
+            &["E0599 ‹P::new› `P` is a struct, so it has no variants"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_variant_with_a_payload_is_no_function() {
+        shape_rejects(
+            "Shape::Rect",
+            &["E0533 ‹Shape::Rect› `Shape::Rect` has named fields"],
+        );
+        assert_eq!(
+            rendered("fn f(g: fn(i64) -> Option<i64>) {}\nf(Option::Some);\n"),
+            r#"error[E0533]: `Option::Some` is not a value
+ --> job.vzl:2:3
+  |
+2 | f(Option::Some);
+  |   ^^^^^^^^^^^^ `Option::Some` has a payload in parentheses
+  |
+  = help: write `Option::Some(..)`, or `|a| Option::Some(a)` for a function
+"#
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn an_unqualified_variant_comes_with_its_full_name() {
+        assert_eq!(
+            rendered("let x = None;\n"),
+            r#"error[E0425]: unknown name `None`
+ --> job.vzl:1:9
+  |
+1 | let x = None;
+  |         ^^^^ unknown name `None`
+  |
+  = help: write `Option::None`
+"#
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_generic_enum_takes_the_types_of_its_payload() {
+        accepts("Option::Some(1)", "Option<i64>");
+        accepts("[Option::None, Option::Some(1)]", "Vec<Option<i64>>");
+        accepts(
+            "let r: Result<i64, str> = Result::Ok(1); r",
+            "Result<i64, str>",
+        );
+        accepts(
+            "fn f(ok: bool) -> Result<i64, str> { if ok { Result::Ok(1) } else { Result::Err(\"no\") } } f(true)",
+            "Result<i64, str>",
+        );
+        accepts(
+            "let job: Option<fn() / {Print}> = Option::Some(|| ()); job",
+            "Option<fn() -> () / {Print}>",
+        );
+        rejects(
+            "let mut x = Option::None;",
+            &["E0282 ‹Option::None› cannot tell what `T` is"],
+        );
+        accepts(
+            "let mut x = Option::None; x = Option::Some(\"a\"); x",
+            "Option<str>",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_variant_of_values_is_generic() {
+        accepts(
+            "let none = Option::None;
+             let a: Option<i64> = none;
+             let b: Option<str> = none;",
+            "()",
+        );
+        accepts(
+            "let id = Option::Some(|x| x);
+             match id { Option::Some(f) => (f(1), 2), Option::None => (0, 0) }",
+            "(i64, i64)",
+        );
+        accepts(
+            "enum List<T> { Nil, Cons { head: T, tail: List<T> } }
+             let ids = List::Cons { head: |x| x, tail: List::Nil };
+             let a: List<fn(i64) -> i64> = ids;
+             let b: List<fn(str) -> str> = ids;",
+            "()",
+        );
+        rejects(
+            "let xs = Option::Some([]);
+             let a: Option<Vec<i64>> = xs;
+             let b: Option<Vec<str>> = xs;",
+            &["E0308 ‹xs› expected `Option<Vec<str>>`, found `Option<Vec<i64>>`"],
+        );
+        rejects(
+            "fn make<T>() -> Option<T> { Option::None }
+             let x = Option::Some(make());
+             let a: Option<Option<i64>> = x;
+             let b: Option<Option<str>> = x;",
+            &["E0308 ‹x› expected `Option<Option<str>>`, found `Option<Option<i64>>`"],
+        );
+    }
+}
+
+mod nominal_equality {
+    use super::*;
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn structs_and_enums_of_comparable_parts_have_equality() {
+        accepts("Option::Some(1) == Option::None", "bool");
+        accepts(
+            "struct P { x: i64, name: Option<(str, bool)> }
+             P { x: 1, name: Option::None } != P { x: 2, name: Option::None }",
+            "bool",
+        );
+        accepts(
+            "enum List<T> { Nil, Cons(T, List<T>) } List::Cons(1, List::Nil) == List::Nil",
+            "bool",
+        );
+        accepts(
+            "struct Node { mut next: Option<Node> } |a: Node, b: Node| a == b",
+            "fn(Node, Node) -> bool",
+        );
+        // No value of this type holds a `T`.
+        accepts(
+            "struct Tag<T> { id: i64 } |a: Tag<Vec<i64>>| a == a",
+            "fn(Tag<Vec<i64>>) -> bool",
+        );
+        rejects(
+            "Option::Some(1) == Option::Some(\"a\")",
+            &["E0308 ‹Option::Some(\"a\")› expected `Option<i64>`, found `Option<str>`"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_part_without_equality_takes_it_from_the_whole() {
+        for (ty, part) in [
+            ("Vec<i64>", "Vec<i64>"),
+            ("Map<str, i64>", "Map<str, i64>"),
+            ("fn(i64)", "fn(i64) -> ()"),
+            ("Option<Vec<i64>>", "Vec<i64>"),
+        ] {
+            let source =
+                format!("struct S {{ x: i64, part: {ty} }}\nfn f(a: S, b: S) -> bool {{ a == b }}");
+            assert_eq!(
+                rendered(&source).lines().last(),
+                Some(&*format!(
+                    "  = help: `S` contains `{part}`, which has no `==`"
+                ))
+            );
+        }
+        rejects(
+            "|a: Option<Vec<i64>>| a == Option::None",
+            &["E0369 ‹a› `==` does not take `Option<Vec<i64>>`"],
+        );
+        rejects(
+            "fn f<T>(a: Option<T>) -> bool { a == a }",
+            &["E0369 ‹a› `==` does not take `Option<T>`"],
+        );
+        rejects(
+            "enum List<T> { Nil, Cons(T, List<T>) } |a: List<fn()>| a == a",
+            &["E0369 ‹a› `==` does not take `List<fn() -> ()>`"],
+        );
+        rejects(
+            "Option::Some(1) < Option::Some(2)",
+            &["E0369 ‹Option::Some(1)› `<` does not take `Option<i64>`"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_comparison_waits_until_the_parts_are_known() {
+        accepts(
+            "let f = |a, b| { let same = Option::Some(a) == b; a + 1; same }; f(1, Option::None)",
+            "bool",
+        );
+        rejects(
+            "Option::None == Option::None",
+            &["E0282 ‹Option::None› cannot tell the type of this operand"],
+        );
+    }
+}
+
+mod nominal_matches {
+    use super::*;
+
+    const SHAPE: &str = "enum Shape { Dot, Circle(i64), Rect { w: i64, h: bool } } ";
+
+    #[track_caller]
+    fn on_shape(arms: &str, expected: &[&str]) {
+        let source = format!("{SHAPE}fn f(s: Shape) -> i64 {{ match s {{ {arms} }} }}");
+        match expected {
+            [] => accepts(&source, "()"),
+            expected => rejects(&source, expected),
+        }
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_pattern_binds_the_parts() {
+        on_shape(
+            "Shape::Dot => 0, Shape::Circle(r) => r, Shape::Rect { w, h } => if h { w } else { 0 }",
+            &[],
+        );
+        on_shape(
+            "Shape::Rect { h: true, .. } => 1, Shape::Rect { w: size, h: _ } => size, _ => 0",
+            &[],
+        );
+        accepts(
+            "struct P<T> { x: T, y: str } match P { x: 1, y: \"a\" } { P { x, y } => (y, x) }",
+            "(str, i64)",
+        );
+        accepts(
+            "|o| match o { Option::Some(x) => x + 1, Option::None => 0 }",
+            "fn(Option<i64>) -> i64",
+        );
+        on_shape(
+            "Shape::Circle(\"a\") => 1, _ => 0",
+            &["E0308 ‹\"a\"› expected `i64`, found `str`"],
+        );
+        rejects(
+            "match 1 { Option::Some(x) => x, _ => 0 }",
+            &["E0308 ‹Option::Some(x)› expected `i64`, found `Option<_>`"],
+        );
+        rejects(
+            "struct P { x: i64 } match (P { x: 1 }) { P { x: a } => a, P { x: a, x: b } => a }",
+            &["E0025 ‹x› `x` is given twice"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_pattern_has_the_form_of_its_variant() {
+        on_shape(
+            "Shape::Dot(x) => 1, _ => 0",
+            &["E0532 ‹Shape::Dot(x)› `Shape::Dot` has no payload"],
+        );
+        on_shape(
+            "Shape::Circle => 1, _ => 0",
+            &["E0532 ‹Shape::Circle› `Shape::Circle` has a payload in parentheses"],
+        );
+        on_shape(
+            "Shape::Rect(w, h) => w, _ => 0",
+            &["E0532 ‹Shape::Rect(w, h)› `Shape::Rect` has named fields"],
+        );
+        on_shape(
+            "Shape::Circle(a, b) => a, _ => 0",
+            &["E0023 ‹Shape::Circle(a, b)› `Shape::Circle` holds 1 value, got 2"],
+        );
+        on_shape(
+            "Shape::Line => 1, _ => 0",
+            &["E0599 ‹Line› `Shape` has no variant `Line`"],
+        );
+        rejects(
+            "match 1 { Nope::A => 1, Nope { x } => x, _ => 0 }",
+            &[
+                "E0425 ‹Nope::A› unknown name `Nope::A`",
+                "E0412 ‹Nope› unknown type `Nope`",
+            ],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_struct_pattern_names_every_field_or_says_that_it_does_not() {
+        on_shape(
+            "Shape::Rect { w } => w, _ => 0",
+            &["E0027 ‹Shape::Rect { w }› missing field `h`"],
+        );
+        on_shape(
+            "Shape::Rect { z, .. } => z, _ => 0",
+            &["E0026 ‹z› `Shape::Rect` has no field `z`"],
+        );
+        assert_eq!(
+            rendered("struct P { x: i64, y: i64 }\n|p| match p { P { x } => x }\n"),
+            r#"error[E0027]: missing field `y`
+ --> job.vzl:2:15
+  |
+2 | |p| match p { P { x } => x }
+  |               ^^^^^^^ missing field `y`
+  |
+  = help: name it, or end the pattern with `..`
+"#
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_name_that_looks_like_a_variant_is_refused() {
+        assert_eq!(
+            rendered(
+                "fn f(o: Option<i64>) -> i64 {\n    match o { None => 0, Option::Some(x) => x }\n}\n"
+            ),
+            r#"error[E0170]: `None` names a variant, but this pattern binds it
+ --> job.vzl:2:15
+  |
+2 |     match o { None => 0, Option::Some(x) => x }
+  |               ^^^^ this matches every value
+  |
+  = help: write `Option::None` to match the variant, or pick another name
+"#
+        );
+        on_shape(
+            "Shape::Circle(Dot) => 1, _ => 0",
+            &["E0170 ‹Dot› this matches every value"],
+        );
+        // The type of the value picks the enum.
+        assert_eq!(
+            rendered("enum Mine { None, Other }\n|m: Mine| match m { None => 1, _ => 2 }")
+                .lines()
+                .last(),
+            Some("  = help: write `Mine::None` to match the variant, or pick another name")
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_match_covers_every_variant() {
+        on_shape("Shape::Dot => 0, _ => 1", &[]);
+        on_shape(
+            "Shape::Dot => 0, Shape::Circle(1) => 1",
+            &["E0004 ‹s› `Shape::Circle(_)` and `Shape::Rect { w: _, h: _ }` are not covered"],
+        );
+        on_shape(
+            "Shape::Dot => 0, Shape::Circle(_) => 1, Shape::Rect { h: true, .. } => 2",
+            &["E0004 ‹s› `Shape::Rect { w: _, h: false }` is not covered"],
+        );
+        on_shape(
+            "Shape::Dot => 0, Shape::Circle(r) if r > 0 => 1, Shape::Rect { .. } => 2",
+            &["E0004 ‹s› `Shape::Circle(_)` is not covered"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn coverage_looks_into_nested_generic_enums() {
+        let nested = |arms: &str| {
+            format!(
+                "fn f(r: Result<Option<Result<i64, str>>, Option<bool>>) -> i64 {{ match r {{ {arms} }} }}"
+            )
+        };
+        accepts(
+            &nested(
+                "Result::Ok(Option::Some(Result::Ok(n))) => n,
+                 Result::Ok(Option::Some(Result::Err(_))) => 1,
+                 Result::Ok(Option::None) => 2,
+                 Result::Err(Option::Some(true)) => 3,
+                 Result::Err(Option::Some(false)) => 4,
+                 Result::Err(Option::None) => 5",
+            ),
+            "()",
+        );
+        rejects(
+            &nested(
+                "Result::Ok(Option::Some(Result::Ok(n))) => n,
+                 Result::Ok(Option::None) => 2,
+                 Result::Err(Option::Some(true)) => 3,
+                 Result::Err(Option::None) => 5",
+            ),
+            &[
+                "E0004 ‹r› `Result::Ok(Option::Some(Result::Err(_)))` and `Result::Err(Option::Some(false))` are not covered",
+            ],
+        );
+        accepts(
+            "enum List<T> { Nil, Cons(T, List<T>) }
+             fn f(l: List<Option<i64>>) -> i64 {
+                 match l {
+                     List::Nil => 0,
+                     List::Cons(Option::Some(x), _) => x,
+                     List::Cons(Option::None, List::Nil) => 1,
+                     List::Cons(Option::None, List::Cons(_, rest)) => f(rest),
+                 }
+             }",
+            "()",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn an_arm_below_its_variant_is_never_reached() {
+        let source =
+            "|o| match o { Option::Some(_) => 1, Option::Some(2) => 2, Option::None => 3 }";
+        let checked = Repl::new().check(source).expect("a warning is no error");
+        assert_eq!(
+            summaries(&checked.warnings, source),
+            ["W0001 ‹Option::Some(2)› the arms above match every value that this one does"]
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_type_without_values_needs_no_arm() {
+        accepts("enum Never {} fn f(n: Never) -> i64 { match n {} }", "()");
+        accepts(
+            "enum Never {} fn f(r: Result<i64, Never>) -> i64 { match r { Result::Ok(n) => n, Result::Err(e) => match e {} } }",
+            "()",
+        );
+        accepts("enum Never {} |n: Never| match n {}", "fn(Never) -> !");
+        rejects(
+            "|o: Option<i64>| match o {}",
+            &["E0004 ‹o› `Option::Some(_)` and `Option::None` are not covered"],
+        );
+        rejects("match 1 {}", &["E0004 ‹1› `_` is not covered"]);
+        rejects("|x| match x {}", &["E0282 ‹x› the type must be known here"]);
+    }
+}
+
+mod maps {
+    use super::*;
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_map_has_one_type_of_keys_and_one_of_values() {
+        accepts("let m = Map::new(); m.insert(\"a\", 1); m", "Map<str, i64>");
+        accepts("let m: Map<i64, str> = Map::new(); m", "Map<i64, str>");
+        accepts(
+            "|m: Map<str, i64>| (m.insert(\"a\", 1), m.get(\"a\"), m.remove(\"a\"))",
+            "fn(Map<str, i64>) -> (Option<i64>, Option<i64>, Option<i64>)",
+        );
+        accepts(
+            "|m: Map<bool, i64>| (m.contains_key(true), m.len(), m.keys())",
+            "fn(Map<bool, i64>) -> (bool, i64, Vec<bool>)",
+        );
+        rejects(
+            "let m = Map::new(); m.insert(\"a\", 1); m.insert(2, 1);",
+            &["E0308 ‹2› expected `str`, found `i64`"],
+        );
+        rejects(
+            "let m = Map::new(); m.insert(\"a\", 1); m.get(\"a\") + 1",
+            &["E0369 ‹m.get(\"a\")› `+` does not take `Option<i64>`"],
+        );
+        rejects(
+            "let m = Map::new();",
+            &["E0282 ‹Map::new()› cannot tell the types of the keys and the values"],
+        );
+        rejects(
+            "|m: Map<str, i64>| m.push(1)",
+            &["E0599 ‹push› `Map<str, i64>` has no method `push`"],
+        );
+        rejects(
+            "|m: Map<str, i64>| m[\"a\"]",
+            &["E0608 ‹m› `Map<str, i64>` has no index"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_key_is_a_bool_an_integer_or_a_string() {
+        rejects(
+            "fn f(m: Map<f64, i64>) {}",
+            &["E0277 ‹f64› `f64` cannot be the key of a `Map`"],
+        );
+        rejects(
+            "struct Index<K> { places: Map<K, i64> }",
+            &["E0277 ‹K› `K` cannot be the key of a `Map`"],
+        );
+        rejects(
+            "let m = Map::new(); m.insert((1, 2), 3);",
+            &["E0277 ‹Map::new()› `(i64, i64)` cannot be the key of a `Map`"],
+        );
+        rejects(
+            "fn f<T>(x: T) { let m = Map::new(); m.insert(x, 1); }",
+            &["E0277 ‹Map::new()› `T` cannot be the key of a `Map`"],
+        );
+        rejects(
+            "let m: Map<f64, i64> = Map::new();",
+            &["E0277 ‹f64› `f64` cannot be the key of a `Map`"],
+        );
+    }
+
+    /// A generic function could be used with keys that a map does not take.
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_key_is_not_generic() {
+        rejects(
+            "let one = |k| { let m = Map::new(); m.insert(k, 1); m }; one(1); one(\"a\");",
+            &["E0308 ‹\"a\"› expected `i64`, found `str`"],
+        );
+        accepts(
+            "let new = || Map::new();
+             let a: Map<str, i64> = new();
+             let b: Map<str, bool> = new();",
+            "()",
+        );
+        rejects(
+            "let m = Map::new(); let a: Map<str, i64> = m; let b: Map<str, bool> = m;",
+            &["E0308 ‹m› expected `Map<str, bool>`, found `Map<str, i64>`"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_new_map_is_a_call() {
+        rejects(
+            "Map::new(1)",
+            &["E0061 ‹Map::new(1)› `Map::new` takes 0 arguments, got 1"],
+        );
+        rejects("Map::new", &["E0533 ‹Map::new› `Map::new` is not a value"]);
+        rejects("Map::of()", &["E0425 ‹Map::of› unknown name `Map::of`"]);
     }
 }
 
