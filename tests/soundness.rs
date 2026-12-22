@@ -334,7 +334,8 @@ impl Generator {
     fn expr(&mut self, ty: &Ty, depth: usize) -> String {
         if self.mistakes > 0 && self.random.below(1000) < self.mistakes {
             let other = self.ty(1);
-            return self.right_expr(&other, depth);
+            // An operator after a closure would belong to the body of the closure.
+            return format!("({})", self.right_expr(&other, depth));
         }
         self.right_expr(ty, depth)
     }
