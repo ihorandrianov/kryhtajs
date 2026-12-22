@@ -1623,19 +1623,6 @@ impl CEKH {
                     l || r
                 }))
             }
-
-            BinaryOp::BitAnd => int_operands(op, left, right).map(|(l, r)| JSValue::Int(l & r)),
-            BinaryOp::BitOr => int_operands(op, left, right).map(|(l, r)| JSValue::Int(l | r)),
-            BinaryOp::BitXor => int_operands(op, left, right).map(|(l, r)| JSValue::Int(l ^ r)),
-            BinaryOp::Shl => {
-                int_operands(op, left, right).map(|(l, r)| JSValue::Int(l << (r as u32 & 0x1f)))
-            }
-            BinaryOp::Shr => {
-                int_operands(op, left, right).map(|(l, r)| JSValue::Int(l >> (r as u32 & 0x1f)))
-            }
-            BinaryOp::UShr => int_operands(op, left, right)
-                .map(|(l, r)| JSValue::Int(((l as u32) >> (r as u32 & 0x1f)) as i32)),
-
         }
     }
 
@@ -2468,10 +2455,6 @@ fn number_operands(op: BinaryOp, left: JSValue, right: JSValue) -> Result<(f64, 
             right.kind()
         ))),
     }
-}
-
-fn int_operands(op: BinaryOp, left: JSValue, right: JSValue) -> Result<(i32, i32)> {
-    number_operands(op, left, right).map(|(l, r)| (l as i32, r as i32))
 }
 
 /// The array slot that `key` names, if it lies in `0..limit`. Reads pass the

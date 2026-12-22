@@ -697,12 +697,6 @@ fn read_binary_op(r: &mut ByteReader) -> Result<BinaryOp> {
         11 => BinaryOp::Ge,
         12 => BinaryOp::And,
         13 => BinaryOp::Or,
-        14 => BinaryOp::BitAnd,
-        15 => BinaryOp::BitOr,
-        16 => BinaryOp::BitXor,
-        17 => BinaryOp::Shl,
-        18 => BinaryOp::Shr,
-        19 => BinaryOp::UShr,
         tag => {
             return Err(JSError::Message(format!(
                 "snapshot: bad binary op tag {tag}"
@@ -2702,12 +2696,6 @@ mod tests {
             BinaryOp::Ge,
             BinaryOp::And,
             BinaryOp::Or,
-            BinaryOp::BitAnd,
-            BinaryOp::BitOr,
-            BinaryOp::BitXor,
-            BinaryOp::Shl,
-            BinaryOp::Shr,
-            BinaryOp::UShr,
         ];
         let mut w = ByteWriter::new();
         for op in bin_ops {
