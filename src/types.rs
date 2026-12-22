@@ -237,8 +237,73 @@ impl Type {
         })
     }
 
+    /// Replaces generic parameters. Parameters without an entry stay as they are.
     pub fn substitute(&self, substitution: &Substitution) -> Type {
-        todo!()
+        match self {
+            Type::Param(param) => match substitution.types.get(param) {
+                Some(ty) => ty.clone(),
+                None => self.clone(),
+            },
+            _ => self.map_children(&|child| child.substitute(substitution), &|row| {
+                row.substitute(substitution)
+            }),
+        }
+    }
+
+    pub(crate) fn children(&self) -> Vec<&Type> {
+        match self {
+            Type::Unit
+            | Type::Bool
+            | Type::I64
+            | Type::F64
+            | Type::Str
+            | Type::Never
+            | Type::Param(_)
+            | Type::Var(_)
+            | Type::Error => vec![],
+            Type::Tuple(items) | Type::Nominal(_, items) => items.iter().collect(),
+            Type::Vec(item) | Type::Fiber(item) => vec![item],
+            Type::Map(key, value) => vec![key, value],
+            Type::Fn(function) => function.params.iter().chain([&*function.ret]).collect(),
+            Type::Handler(handler) => vec![&handler.input, &handler.output],
+        }
+    }
+
+    /// Rebuilds this type from its transformed child types and rows.
+    pub(crate) fn map_children(
+        &self,
+        on_type: &dyn Fn(&Type) -> Type,
+        on_row: &dyn Fn(&EffectRow) -> EffectRow,
+    ) -> Type {
+        let boxed = |ty: &Type| Box::new(on_type(ty));
+        let all = |types: &[Type]| types.iter().map(on_type).collect();
+        match self {
+            Type::Unit
+            | Type::Bool
+            | Type::I64
+            | Type::F64
+            | Type::Str
+            | Type::Never
+            | Type::Param(_)
+            | Type::Var(_)
+            | Type::Error => self.clone(),
+            Type::Tuple(items) => Type::Tuple(all(items)),
+            Type::Vec(item) => Type::Vec(boxed(item)),
+            Type::Map(key, value) => Type::Map(boxed(key), boxed(value)),
+            Type::Fiber(output) => Type::Fiber(boxed(output)),
+            Type::Nominal(id, args) => Type::Nominal(*id, all(args)),
+            Type::Fn(function) => Type::Fn(FnType {
+                params: all(&function.params),
+                ret: boxed(&function.ret),
+                effects: on_row(&function.effects),
+            }),
+            Type::Handler(handler) => Type::Handler(HandlerType {
+                input: boxed(&handler.input),
+                output: boxed(&handler.output),
+                handled: handler.handled.clone(),
+                residual: on_row(&handler.residual),
+            }),
+        }
     }
 }
 
@@ -269,6 +334,18 @@ impl EffectRow {
     pub fn with_effects(&self, effects: impl IntoIterator<Item = EffectDefId>) -> Self {
         Self::new(self.effects.iter().copied().chain(effects), self.tail)
     }
+
+    /// Splices the row that replaces a row parameter into this one:
+    /// `{A, ..E}` with `E = {B, ..F}` becomes `{A, B, ..F}`.
+    pub fn substitute(&self, substitution: &Substitution) -> Self {
+        match self.tail {
+            RowTail::Param(param) => match substitution.rows.get(&param) {
+                Some(row) => row.with_effects(self.effects.iter().copied()),
+                None => self.clone(),
+            },
+            RowTail::Closed | RowTail::Var(_) => self.clone(),
+        }
+    }
 }
 
 impl Scheme {
@@ -280,69 +357,321 @@ impl Scheme {
     }
 
     pub fn instantiate(&self, types: Vec<Type>, rows: Vec<EffectRow>) -> Type {
-        todo!()
+        self.ty
+            .substitute(&Substitution::new(&self.generics, types, rows))
+    }
+}
+
+impl Substitution {
+    pub fn new(generics: &Generics, types: Vec<Type>, rows: Vec<EffectRow>) -> Self {
+        debug_assert_eq!(generics.types.len(), types.len(), "type argument count");
+        debug_assert_eq!(generics.rows.len(), rows.len(), "row argument count");
+        Self {
+            types: generics.types.iter().copied().zip(types).collect(),
+            rows: generics.rows.iter().copied().zip(rows).collect(),
+        }
     }
 }
 
 impl TypeDef {
+    /// Panics between `declare_type` and `define_type`, when only the name and
+    /// the parameters are known.
     pub fn body(&self) -> &TypeBody {
-        todo!()
+        self.body
+            .as_ref()
+            .expect("a type body is read only after define_type")
     }
 
+    /// Turns field and payload types into their types at `args`.
     pub fn substitution(&self, args: &[Type]) -> Substitution {
-        todo!()
+        let generics = Generics {
+            types: self.type_params.clone(),
+            rows: vec![],
+        };
+        Substitution::new(&generics, args.to_vec(), vec![])
+    }
+}
+
+impl TypeBody {
+    fn component_types(&self) -> Vec<&Type> {
+        match self {
+            TypeBody::Struct(fields) => fields.iter().map(|field| &field.ty).collect(),
+            TypeBody::Enum(variants) => variants
+                .iter()
+                .flat_map(|variant| variant.payload.types())
+                .collect(),
+        }
+    }
+}
+
+impl Payload {
+    pub fn types(&self) -> Vec<&Type> {
+        match self {
+            Payload::Unit => vec![],
+            Payload::Tuple(types) => types.iter().collect(),
+            Payload::Named(fields) => fields.iter().map(|field| &field.ty).collect(),
+        }
+    }
+}
+
+impl Signature {
+    pub fn substitute(&self, substitution: &Substitution) -> Signature {
+        Signature {
+            params: self
+                .params
+                .iter()
+                .map(|param| param.substitute(substitution))
+                .collect(),
+            ret: self.ret.substitute(substitution),
+        }
     }
 }
 
 impl EffectDef {
+    /// The signature a user `handle` clause must follow. `None` for built-ins
+    /// that are generic or variadic, which user code cannot handle.
     pub fn handler_signature(&self) -> Option<&Signature> {
-        todo!()
+        match &self.origin {
+            EffectOrigin::User(signature)
+            | EffectOrigin::Host(signature)
+            | EffectOrigin::BuiltIn(BuiltInSignature::Monomorphic(signature)) => Some(signature),
+            EffectOrigin::BuiltIn(
+                BuiltInSignature::Generic { .. } | BuiltInSignature::Variadic { .. },
+            ) => None,
+        }
     }
 
+    /// Whether the runtime handles this effect when no `handle` does. A forked
+    /// fiber may perform only such effects.
     pub fn runs_at_root(&self) -> bool {
-        todo!()
+        match self.origin {
+            EffectOrigin::User(_) => false,
+            EffectOrigin::Host(_) | EffectOrigin::BuiltIn(_) => true,
+        }
     }
 }
 
 impl Declarations {
     pub fn declare_type_param(&mut self, name: StrId) -> TypeParamId {
-        todo!()
+        let id = TypeParamId(next_index(&self.type_params));
+        self.type_params.push(name);
+        id
     }
 
     pub fn declare_row_param(&mut self, name: StrId) -> RowParamId {
-        todo!()
+        let id = RowParamId(next_index(&self.row_params));
+        self.row_params.push(name);
+        id
     }
 
+    /// Reserves an id, so that bodies can refer to types declared later and to
+    /// themselves. Follow with [`Declarations::define_type`].
     pub fn declare_type(&mut self, name: StrId, type_params: Vec<TypeParamId>) -> TypeDefId {
-        todo!()
+        let id = TypeDefId(next_index(&self.types));
+        self.types.push(TypeDef {
+            name,
+            type_params,
+            body: None,
+        });
+        id
     }
 
     pub fn define_type(&mut self, id: TypeDefId, body: TypeBody) {
-        todo!()
+        let previous = self.types[id.0 as usize].body.replace(body);
+        debug_assert!(previous.is_none(), "a type is defined once");
     }
 
     pub fn declare_effect(&mut self, effect: EffectDef) -> EffectDefId {
-        todo!()
+        let id = EffectDefId(next_index(&self.effects));
+        self.effects.push(effect);
+        id
     }
 
     pub fn type_def(&self, id: TypeDefId) -> &TypeDef {
-        todo!()
+        &self.types[id.0 as usize]
     }
 
-    pub fn check_host_data(&self, ty: &Type) -> Result<(), NotHostData> {
-        todo!()
+    pub fn effect_def(&self, id: EffectDefId) -> &EffectDef {
+        &self.effects[id.0 as usize]
     }
+
+    /// Checks that values of `ty` can cross the host boundary.
+    ///
+    /// `!` is not host data, and neither is a type that is not known yet: an
+    /// inference variable or a rigid parameter. [`Type::Error`] passes, because
+    /// it was already reported.
+    pub fn check_host_data(&self, ty: &Type) -> Result<(), NotHostData> {
+        match self.find_non_host_data(ty, &[], &mut HashSet::new()) {
+            None => Ok(()),
+            Some(offending) => Err(NotHostData {
+                offending: offending.clone(),
+            }),
+        }
+    }
+
+    /// Checks each definition once with its own parameters assumed fine, and
+    /// each argument where it is written. Expanding definitions at their
+    /// arguments would not terminate for `enum Nest<T> { Deep(Nest<Vec<T>>) }`.
+    /// An argument therefore counts even if the definition never stores it.
+    fn find_non_host_data<'a>(
+        &'a self,
+        ty: &'a Type,
+        assumed: &[TypeParamId],
+        checked: &mut HashSet<TypeDefId>,
+    ) -> Option<&'a Type> {
+        match ty {
+            Type::Unit | Type::Bool | Type::I64 | Type::F64 | Type::Str | Type::Error => None,
+            Type::Param(param) if assumed.contains(param) => None,
+            Type::Never
+            | Type::Fn(_)
+            | Type::Handler(_)
+            | Type::Fiber(_)
+            | Type::Param(_)
+            | Type::Var(_) => Some(ty),
+            Type::Tuple(_) | Type::Vec(_) | Type::Map(..) => ty
+                .children()
+                .into_iter()
+                .find_map(|child| self.find_non_host_data(child, assumed, checked)),
+            Type::Nominal(id, args) => {
+                let in_args = args
+                    .iter()
+                    .find_map(|arg| self.find_non_host_data(arg, assumed, checked));
+                if in_args.is_some() || !checked.insert(*id) {
+                    return in_args;
+                }
+                let def = self.type_def(*id);
+                def.body()
+                    .component_types()
+                    .into_iter()
+                    .find_map(|ty| self.find_non_host_data(ty, &def.type_params, checked))
+            }
+        }
+    }
+}
+
+fn next_index<T>(items: &[T]) -> u32 {
+    u32::try_from(items.len()).expect("fewer than 2^32 declarations")
 }
 
 impl<'a> Names<'a> {
     pub fn of<T: ?Sized>(self, item: &'a T) -> Named<'a, T> {
         Named { names: self, item }
     }
+
+    pub(crate) fn resolve(self, name: StrId) -> &'a str {
+        self.strings
+            .get(name)
+            .expect("declared names are interned and never freed")
+    }
 }
 
 impl fmt::Display for Named<'_, Type> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        let names = self.names;
+        match self.item {
+            Type::Unit => f.write_str("()"),
+            Type::Bool => f.write_str("bool"),
+            Type::I64 => f.write_str("i64"),
+            Type::F64 => f.write_str("f64"),
+            Type::Str => f.write_str("str"),
+            Type::Never => f.write_str("!"),
+            Type::Tuple(items) => match items.as_slice() {
+                [only] => write!(f, "({},)", names.of(only)),
+                items => write!(f, "({})", names.of(items)),
+            },
+            Type::Vec(item) => write!(f, "Vec<{}>", names.of(&**item)),
+            Type::Map(key, value) => {
+                write!(f, "Map<{}, {}>", names.of(&**key), names.of(&**value))
+            }
+            Type::Fiber(output) => write!(f, "Fiber<{}>", names.of(&**output)),
+            Type::Nominal(id, args) => {
+                f.write_str(names.resolve(names.declarations.type_def(*id).name))?;
+                match args.as_slice() {
+                    [] => Ok(()),
+                    args => write!(f, "<{}>", names.of(args)),
+                }
+            }
+            Type::Fn(function) => names.of(function).fmt(f),
+            Type::Handler(handler) => write!(
+                f,
+                "Handler<{}, {}, {}, {}>",
+                names.of(&*handler.input),
+                names.of(&*handler.output),
+                names.of(&EffectRow::closed(handler.handled.iter().copied())),
+                names.of(&handler.residual),
+            ),
+            Type::Param(id) => {
+                f.write_str(names.resolve(names.declarations.type_params[id.0 as usize]))
+            }
+            Type::Var(_) => f.write_str("_"),
+            Type::Error => f.write_str("<error>"),
+        }
+    }
+}
+
+impl fmt::Display for Named<'_, [Type]> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, ty) in self.item.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            self.names.of(ty).fmt(f)?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Named<'_, FnType> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let FnType {
+            params,
+            ret,
+            effects,
+        } = self.item;
+        write!(f, "fn({}) -> ", self.names.of(params.as_slice()))?;
+        let ret_name = self.names.of(&**ret);
+        if *effects == EffectRow::pure() {
+            return ret_name.fmt(f);
+        }
+        // Without parentheses the row would read as the returned function's.
+        if matches!(**ret, Type::Fn(_)) {
+            write!(f, "({ret_name})")?;
+        } else {
+            ret_name.fmt(f)?;
+        }
+        write!(f, " / {}", self.names.of(effects))
+    }
+}
+
+impl fmt::Display for Named<'_, EffectRow> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let declarations = self.names.declarations;
+        let tail = match self.item.tail {
+            RowTail::Closed => None,
+            RowTail::Param(id) => Some(self.names.resolve(declarations.row_params[id.0 as usize])),
+            RowTail::Var(_) => Some("_"),
+        };
+        let mut entries: Vec<String> = self
+            .item
+            .effects
+            .iter()
+            .map(|id| self.names.of(id).to_string())
+            .collect();
+        match tail {
+            Some(tail) if entries.is_empty() => return f.write_str(tail),
+            Some(tail) => entries.push(format!("..{tail}")),
+            None => {}
+        }
+        write!(f, "{{{}}}", entries.join(", "))
+    }
+}
+
+impl fmt::Display for Named<'_, EffectDefId> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            self.names
+                .resolve(self.names.declarations.effect_def(*self.item).name),
+        )
     }
 }
 
