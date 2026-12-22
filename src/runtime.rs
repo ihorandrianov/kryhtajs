@@ -956,7 +956,7 @@ impl Runtime {
                     None => parent_meter,
                     Some(fuel) => {
                         let amount = fuel.as_int().and_then(|n| u64::try_from(n).ok()).ok_or(
-                            JSError::type_error("Fork: fuel must be a non-negative integer"),
+                            JSError::type_error("Fork: fuel must be a non-negative i64"),
                         )?;
                         self.meters.carve(parent_meter, amount)?
                     }

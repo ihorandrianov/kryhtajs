@@ -239,13 +239,14 @@ impl CEKH {
                     return Err(self.name_fault("unknown name", name));
                 };
                 let symbol = if is_inc { "++" } else { "--" };
-                let Some(n) = old.as_float() else {
+                if !matches!(old, JSValue::Int(_)) {
                     return Err(JSError::Message(format!(
-                        "`{symbol}` takes a number, got {}",
+                        "`{symbol}` takes an i64, got {}",
                         old.kind()
                     )));
-                };
-                let new = self.number_value(if is_inc { n + 1.0 } else { n - 1.0 });
+                }
+                let op = if is_inc { BinaryOp::Add } else { BinaryOp::Sub };
+                let new = self.apply_binary(op, old, JSValue::Int(1))?;
                 let assigned = self.envs.assign(self.env, name, new);
                 debug_assert!(assigned, "lookup found the name, so assign finds it too");
                 self.control = Control::Value(if is_pre { new } else { old });
@@ -1536,7 +1537,14 @@ impl CEKH {
 
     fn apply_unary(&mut self, op: UnaryOp, val: JSValue) -> Result<JSValue> {
         match op {
-            UnaryOp::Neg => Ok(JSValue::Float(-number_operand(op, val)?)),
+            UnaryOp::Neg => match val {
+                JSValue::Int(n) => n
+                    .checked_neg()
+                    .map(JSValue::Int)
+                    .ok_or_else(|| JSError::Message(format!("i64 overflow in -({n})"))),
+                JSValue::Float(f) => Ok(JSValue::Float(-f)),
+                _ => Err(number_fault(op, val)),
+            },
             UnaryOp::Not => match val {
                 JSValue::Bool(b) => Ok(JSValue::Bool(!b)),
                 _ => Err(JSError::Message(format!(
@@ -1587,26 +1595,20 @@ impl CEKH {
                     let joined = self.to_string(left) + &self.to_string(right);
                     return Ok(JSValue::String(self.strings.intern(&joined)));
                 }
-                match (left.as_float(), right.as_float()) {
-                    (Some(l), Some(r)) => Ok(self.number_value(l + r)),
-                    _ => Err(JSError::Message(format!(
-                        "cannot add {} and {}",
-                        left.kind(),
-                        right.kind()
-                    ))),
-                }
+                arithmetic(op, left, right, i64::checked_add, |l, r| l + r)
             }
-            BinaryOp::Sub => {
-                number_operands(op, left, right).map(|(l, r)| self.number_value(l - r))
-            }
-            BinaryOp::Mul => {
-                number_operands(op, left, right).map(|(l, r)| self.number_value(l * r))
-            }
-            BinaryOp::Div => number_operands(op, left, right).map(|(l, r)| JSValue::Float(l / r)),
-            BinaryOp::Mod => number_operands(op, left, right).map(|(l, r)| JSValue::Float(l % r)),
-            BinaryOp::Pow => {
-                number_operands(op, left, right).map(|(l, r)| JSValue::Float(l.powf(r)))
-            }
+            BinaryOp::Sub => arithmetic(op, left, right, i64::checked_sub, |l, r| l - r),
+            BinaryOp::Mul => arithmetic(op, left, right, i64::checked_mul, |l, r| l * r),
+            BinaryOp::Div => arithmetic(op, left, right, i64::checked_div, |l, r| l / r),
+            BinaryOp::Mod => arithmetic(op, left, right, i64::checked_rem, |l, r| l % r),
+            BinaryOp::Pow => match (left, right) {
+                (JSValue::Float(l), JSValue::Float(r)) => Ok(JSValue::Float(l.powf(r))),
+                _ => Err(JSError::Message(format!(
+                    "`**` takes two f64, got {} and {}",
+                    left.kind(),
+                    right.kind()
+                ))),
+            },
 
             BinaryOp::Eq => self.equals(left, right).map(JSValue::Bool),
             BinaryOp::Ne => self.equals(left, right).map(|equal| JSValue::Bool(!equal)),
@@ -1644,15 +1646,16 @@ impl CEKH {
         Ok(self.strict_equals(left, right))
     }
 
-    /// `<`, `<=`, `>`, `>=` order two numbers or two strings. `None` is
+    /// `<`, `<=`, `>`, `>=` order two i64, two f64, or two strings. `None` is
     /// an unordered pair, one with NaN, for which all four are false.
     fn compare(&self, left: JSValue, right: JSValue) -> Result<Option<Ordering>> {
         if let (JSValue::String(l), JSValue::String(r)) = (left, right) {
             let text = |id| self.strings.get(id).unwrap_or("");
             return Ok(Some(text(l).cmp(text(r))));
         }
-        match (left.as_float(), right.as_float()) {
-            (Some(l), Some(r)) => Ok(l.partial_cmp(&r)),
+        match (left, right) {
+            (JSValue::Int(l), JSValue::Int(r)) => Ok(Some(l.cmp(&r))),
+            (JSValue::Float(l), JSValue::Float(r)) => Ok(l.partial_cmp(&r)),
             _ => Err(compare_fault(left, right)),
         }
     }
@@ -1812,8 +1815,6 @@ impl CEKH {
             (JSValue::Bool(a), JSValue::Bool(b)) => a == b,
             (JSValue::Int(a), JSValue::Int(b)) => a == b,
             (JSValue::Float(a), JSValue::Float(b)) => a == b,
-            (JSValue::Int(a), JSValue::Float(b)) => (a as f64) == b,
-            (JSValue::Float(a), JSValue::Int(b)) => a == (b as f64),
             (JSValue::String(a), JSValue::String(b)) => a == b,
             (JSValue::Object(a), JSValue::Object(b)) => a == b,
             (JSValue::Array(a), JSValue::Array(b)) => a == b,
@@ -1821,14 +1822,6 @@ impl CEKH {
             (JSValue::Continuation(a, ..), JSValue::Continuation(b, ..)) => a == b,
             (JSValue::Handler(a), JSValue::Handler(b)) => a == b,
             _ => false,
-        }
-    }
-
-    fn number_value(&self, n: f64) -> JSValue {
-        if n.fract() == 0.0 && n >= i32::MIN as f64 && n <= i32::MAX as f64 {
-            JSValue::Int(i64::from(n as i32))
-        } else {
-            JSValue::Float(n)
         }
     }
 
@@ -2441,10 +2434,6 @@ fn boolean_operand(op: BinaryOp, val: JSValue) -> Result<bool> {
     }
 }
 
-fn number_operand(op: UnaryOp, val: JSValue) -> Result<f64> {
-    val.as_float().ok_or_else(|| number_fault(op, val))
-}
-
 fn number_fault(op: UnaryOp, val: JSValue) -> JSError {
     JSError::Message(format!(
         "`{}` takes a number, got {}",
@@ -2464,11 +2453,35 @@ fn truncate(f: f64) -> Result<i64> {
     }
 }
 
-fn number_operands(op: BinaryOp, left: JSValue, right: JSValue) -> Result<(f64, f64)> {
-    match (left.as_float(), right.as_float()) {
-        (Some(l), Some(r)) => Ok((l, r)),
+/// Applies `op` to two operands of one number kind. `on_i64` returns `None`
+/// for a result that does not exist or does not fit.
+fn arithmetic(
+    op: BinaryOp,
+    left: JSValue,
+    right: JSValue,
+    on_i64: fn(i64, i64) -> Option<i64>,
+    on_f64: fn(f64, f64) -> f64,
+) -> Result<JSValue> {
+    match (left, right) {
+        (JSValue::Int(l), JSValue::Int(r)) => {
+            on_i64(l, r).map(JSValue::Int).ok_or_else(|| {
+                let divides = matches!(op, BinaryOp::Div | BinaryOp::Mod);
+                let fault = if divides && r == 0 {
+                    "division by zero"
+                } else {
+                    "i64 overflow"
+                };
+                JSError::Message(format!("{fault} in {l} {} {r}", op.symbol()))
+            })
+        }
+        (JSValue::Float(l), JSValue::Float(r)) => Ok(JSValue::Float(on_f64(l, r))),
+        _ if op == BinaryOp::Add => Err(JSError::Message(format!(
+            "cannot add {} and {}",
+            left.kind(),
+            right.kind()
+        ))),
         _ => Err(JSError::Message(format!(
-            "`{}` takes numbers, got {} and {}",
+            "`{}` takes two i64 or two f64, got {} and {}",
             op.symbol(),
             left.kind(),
             right.kind()
@@ -2480,28 +2493,20 @@ fn number_operands(op: BinaryOp, left: JSValue, right: JSValue) -> Result<(f64, 
 /// length as the limit. Writes pass the length plus one, so writing at the
 /// length appends and there are no holes.
 fn array_slot(key: JSValue, len: usize, limit: usize) -> Result<usize> {
-    let index = match key {
-        JSValue::Int(n) => n as f64,
-        JSValue::Float(f) if f.fract() == 0.0 => f,
-        JSValue::Float(f) => {
-            return Err(JSError::Message(format!(
-                "array index must be an integer, got {f}"
-            )));
-        }
-        _ => {
-            return Err(JSError::Message(format!(
-                "array index must be an integer, got {}",
-                key.kind()
-            )));
-        }
+    let JSValue::Int(index) = key else {
+        return Err(JSError::Message(format!(
+            "array index must be an i64, got {}",
+            key.kind()
+        )));
     };
-    if index >= 0.0 && index < limit as f64 {
-        Ok(index as usize)
-    } else {
-        Err(JSError::Message(format!(
-            "index {index} is out of range for an array of length {len}"
-        )))
-    }
+    usize::try_from(index)
+        .ok()
+        .filter(|slot| *slot < limit)
+        .ok_or_else(|| {
+            JSError::Message(format!(
+                "index {index} is out of range for an array of length {len}"
+            ))
+        })
 }
 
 fn length_value(length: usize) -> Result<JSValue> {

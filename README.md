@@ -161,10 +161,11 @@ fn main() -> Result<()> {
   them back. A process can suspend on a tool call and exit. A later process
   restores the snapshot and gets the same pending call.
 - Effect arguments and host answers are `HostValue`s, and `HostValue::Unit`
-  is the unit value `()`. Vuzol has no null. When your data holds a JSON
-  `null`, choose what the script sees: `HostValue::Unit` when the null only
-  means "nothing", or an object without that key, which the script can test
-  with a pattern such as `{value}`.
+  is the unit value `()`. `HostValue::Int` is an `i64` and `HostValue::Float`
+  is an `f64`, and the script sees the kind you send. Vuzol has no null. When
+  your data holds a JSON `null`, choose what the script sees:
+  `HostValue::Unit` when the null only means "nothing", or an object without
+  that key, which the script can test with a pattern such as `{value}`.
 
 `cargo run --example host_effect` runs this loop end to end.
 

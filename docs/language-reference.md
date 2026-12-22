@@ -75,7 +75,8 @@ The guest-visible value kinds are:
 
 - unit, written `()`
 - booleans
-- numbers, stored as signed 32-bit integers or 64-bit floating-point values
+- `i64`, a signed 64-bit integer
+- `f64`, a 64-bit IEEE 754 float
 - strings
 - objects
 - arrays
@@ -85,12 +86,14 @@ The guest-visible value kinds are:
 
 No value is truthy or falsy. A condition must be `true` or `false`, and any
 other value faults the fiber. For example, `if (1) {}` faults with
-`condition must be a boolean, got number`. Operators never convert a value to
-another kind. Integers and floats share one kind, `number`. Equality,
-ordering, and arithmetic treat them alike, so `1 == 1.0` is `true`, and `/`
-always returns a float. An array index accepts an integral float, so
-`scores[4 / 2]` reads index 2. `Fork!` fuel and `Join!` fiber ids still need
-integer values, so `{fuel: 10000 / 2}` faults.
+`condition must be a boolean, got i64`. Operators never convert a value to
+another kind.
+
+`i64` and `f64` are separate kinds, and a number never changes kind by
+itself. `1 + 1.0` faults with `cannot add i64 and f64`, and `1 == 1.0` faults
+with `cannot compare i64 with f64`. A cast converts explicitly, as in
+`1 as f64 + 1.0`. An array index, `Fork!` fuel, and a `Join!` fiber id must be
+an `i64`, so `scores[2.0]` faults.
 
 `()` is the only unit value. Statements, `return;`, a function that ends
 without `return`, `Print!`, and `Gc!` produce it. There is no `undefined` and
@@ -163,10 +166,10 @@ faults and names it, as in `` object has no property `speed` ``. Reading a
 property of a number, boolean, string, or `()` faults too. The one exception
 is `.length` on a string, which counts its characters.
 
-An array index must be an integer number. Reads take an index from `0` to
-the length minus one, and anything else faults, as in
-`index 5 is out of range for an array of length 3`. A string or fractional
-key such as `scores["length"]` or `scores[0.5]` faults. Writing at the length
+An array index must be an `i64`. Reads take an index from `0` to the length
+minus one, and anything else faults, as in
+`index 5 is out of range for an array of length 3`. A string or `f64` key such
+as `scores["length"]` or `scores[2.0]` faults. Writing at the length
 appends one element, and writing further out faults, so an array has no
 holes. `.length` reads the element count. An array has no named properties.
 Writing one faults, as in `` cannot set property `label` of an array ``, and
@@ -284,42 +287,61 @@ the fiber, and the message names the operator or the kinds involved:
 - `!` takes a boolean. `&&` and `||` take booleans and return a boolean. They
   short-circuit, so `false && x` and `true || x` do not evaluate `x`. When
   the right operand is evaluated, it must be a boolean too.
-- `+` adds two numbers or joins two strings. Any other pair faults, so
-  `"total: " + 3` faults with `cannot add string and number`. To print text
-  next to a number, pass both to `Print!`, as in
+- `+` adds two `i64`, adds two `f64`, or joins two strings. Any other pair
+  faults, so `"total: " + 3` faults with `cannot add string and i64`. To print
+  text next to a number, pass both to `Print!`, as in
   `perform Print!("total:", 3)`.
-- `-`, `*`, `/`, `%`, `**`, and unary `-` take numbers. For example,
-  `"6" - 1` faults with `` `-` takes numbers, got string and number ``.
+- `-`, `*`, `/`, and `%` take two `i64` or two `f64` and return the same kind.
+  For example, `2.0 * 3` faults with
+  `` `*` takes two i64 or two f64, got f64 and i64 ``. Unary `-` takes either
+  kind.
+- `**` takes two `f64`. `++` and `--` take a variable that holds an `i64`.
 - `x as i64` and `x as f64` convert a number. A cast to `i64` drops the
   fraction. It faults when the value is NaN, infinite, or outside the `i64`
   range, as in `NaN does not fit i64`. A cast to `f64` rounds to the nearest
   `f64`, because integers past 2^53 may have no exact `f64`. `-1.5 as i64` is
   `-1`, and `a * b as f64` casts only `b`.
-- `<`, `<=`, `>`, and `>=` take two numbers or two strings. Strings compare
-  by Unicode code point, so `"10" < "9"` is `true`.
-- `==` and `!=` take two values of the same kind. Numbers compare by value,
-  so `1 == 1.0` is `true`. Strings compare by content. Objects, arrays,
+- `<`, `<=`, `>`, and `>=` take two `i64`, two `f64`, or two strings. Strings
+  compare by Unicode code point, so `"10" < "9"` is `true`.
+- `==` and `!=` take two values of the same kind. Numbers compare by value and
+  strings by content. Objects, arrays,
   functions, handlers, and continuations compare by identity. Values of
   different kinds fault instead of comparing unequal: `1 == "1"` faults with
-  `cannot compare number with string`. `() == ()` is `true`, and `() == 0`
-  faults with `cannot compare unit with number`.
+  `cannot compare i64 with string`. `() == ()` is `true`, and `() == 0`
+  faults with `cannot compare unit with i64`.
 
 `===`, `!==`, unary `+`, and `~` are syntax errors. Use `==` and `!=`.
 
 ```vuzol
 let total = 2 + 3;
 perform Print!("total:", total);
-"a" + "b" == "ab" && "10" < "9" && 1 == 1.0
+"a" + "b" == "ab" && "10" < "9" && 1 as f64 == 1.0
+```
+
+`i64` arithmetic is exact or it faults. A result outside the range faults, as
+in `i64 overflow in 9223372036854775807 + 1`. `/` drops the fraction, so
+`7 / 2` is `3` and `-7 / 2` is `-3`. `%` takes the sign of its left operand, so
+`-7 % 2` is `-1`. Dividing by zero faults, as in `division by zero in 1 / 0`.
+The smallest `i64` divided by `-1` does not fit, so `/` and `%` both fault on
+that pair.
+
+`f64` arithmetic follows IEEE 754 and never faults. `1.0 / 0.0` is infinity
+and `0.0 / 0.0` is NaN. NaN is not equal to any value, including itself, and
+every ordering against it is `false`.
+
+```vuzol
+let items = 7;
+let batches = items / 2;
+let average = items as f64 / 2.0;
+batches == 3 && average == 3.5 && average as i64 == batches
 ```
 
 Unlike JavaScript, `**` currently shares precedence and left associativity
 with `*`, `/`, and `%`. Use parentheses when chaining exponentiation.
 
 Compound assignments, bitwise operators, shifts, nullish coalescing, optional
-chaining, and the comma operator are not currently parsed. `++` and `--`
-update a variable that holds a number. Any other value in the variable faults,
-and applying them to anything but a variable name, such as `point.x++`, is a
-syntax error.
+chaining, and the comma operator are not currently parsed. Applying `++` or
+`--` to anything but a variable name, such as `point.x++`, is a syntax error.
 
 ## Pattern matching
 
@@ -347,14 +369,14 @@ Patterns may be:
 
 A literal pattern matches a value of the same kind that `==` finds equal. A
 value of another kind does not fault. It fails to match, and the next arm is
-tried, so `match (1) { "1" => "text", 1 => "number" }` is `"number"`.
+tried, so `match (1) { 1.0 => "float", 1 => "integer" }` is `"integer"`.
 
 Object patterns require every named property to exist but allow additional
 properties. This makes `{ok}` and `{err}` useful discriminators, and an object
 pattern is how a program asks whether a key exists. Array patterns
 must have exactly the same length as the value. Arms are tried from left to
 right. Failure to match any arm faults the current fiber and names the
-value's kind, as in `no match arm matched number`.
+value's kind, as in `no match arm matched i64`.
 
 An arm cannot carry a guard. `n if n > 0 => ...` is a syntax error. Test the
 condition inside the arm body instead:
@@ -471,7 +493,7 @@ match ([a, b]) {
 }
 ```
 
-`Fork!` returns an integer fiber id immediately. `Join!` waits if necessary,
+`Fork!` returns an `i64` fiber id immediately. `Join!` waits if necessary,
 then returns `{ok: result}` or `{err: reason}` and reaps that fiber. Fibers may
 share mutable objects through captured lexical environments.
 
@@ -505,7 +527,7 @@ them:
 | Effect | Result | Meaning |
 |---|---|---|
 | `Print!(...values)` | `()` | Convert and print values separated by spaces. |
-| `Fork!(function[, options])` | integer | Start a child fiber. `options.fuel` creates a fuel carve. |
+| `Fork!(function[, options])` | `i64` | Start a child fiber. `options.fuel` creates a fuel carve. |
 | `Join!(fiberId)` | object | Wait for and reap a child, returning `{ok}` or `{err}`. |
 | `Gc!()` | `()` | Request a full garbage collection. |
 | `Snapshot!(key)` | string | Store the whole runtime and return `"saved"`; restoration sees `"restored"`. |
@@ -555,7 +577,10 @@ match (approval) {
 ```
 
 Values crossing the host boundary may contain `()`, booleans, numbers,
-strings, arrays, and objects. `()` crosses as `HostValue::Unit`. Vuzol has no
+strings, arrays, and objects. An `i64` crosses as `HostValue::Int` and an `f64`
+as `HostValue::Float`, in both directions and without conversion. JSON does
+not separate the two, so a host that decodes JSON decides which one the
+program sees. `()` crosses as `HostValue::Unit`. Vuzol has no
 null, so a host whose data holds a JSON `null` decides what the program sees:
 `HostValue::Unit` when the null only means "nothing", or an object without
 that key, which the program can test with an object pattern. Functions,
@@ -576,8 +601,9 @@ These properties are read-only. Writing one faults, as in
 `` cannot set read-only property `PI` ``.
 
 A call with a different number of arguments faults the fiber. Every argument
-must be a number, so `Math.floor("3")` faults with
-`` `Math.floor` takes numbers, got string ``.
+must be an `f64`, and every result is an `f64`. `Math.floor(3)` faults with
+`` `Math.floor` takes f64 arguments, got i64 ``. To get an integer, cast the
+result, as in `Math.floor(x) as i64`.
 
 There is no ambient clock, randomness, filesystem, network, or process API.
 Those operations must be explicit host effects, which keeps execution
@@ -609,6 +635,7 @@ The following table is a product boundary, not merely a missing-feature list:
 | Missing and extra call arguments | Removed; a count mismatch faults the fiber |
 | Truthiness | Removed; conditions, `!`, `&&`, and `||` take booleans |
 | Implicit conversion in operators | Removed; an operand of the wrong kind faults the fiber |
+| One `number` type | Replaced by `i64` and `f64`, which only a cast converts |
 | `===`, `!==`, unary `+`, `~` | Removed; each is a syntax error |
 | Properties on functions | Removed; writing one faults the fiber |
 | Destructuring declarations, spread, rest | Not supported |

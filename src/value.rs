@@ -40,12 +40,13 @@ pub enum JSValue {
     Continuation(ContId, EnvId, ContId),
 }
 
-/// What the operators tell apart. `Int` and `Float` are one kind, `number`.
+/// What the operators tell apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Unit,
     Boolean,
-    Number,
+    I64,
+    F64,
     String,
     Object,
     Array,
@@ -59,7 +60,8 @@ impl fmt::Display for Kind {
         f.write_str(match self {
             Kind::Unit => "unit",
             Kind::Boolean => "boolean",
-            Kind::Number => "number",
+            Kind::I64 => "i64",
+            Kind::F64 => "f64",
             Kind::String => "string",
             Kind::Object => "object",
             Kind::Array => "array",
@@ -75,7 +77,8 @@ impl JSValue {
         match self {
             JSValue::Unit => Kind::Unit,
             JSValue::Bool(_) => Kind::Boolean,
-            JSValue::Int(_) | JSValue::Float(_) => Kind::Number,
+            JSValue::Int(_) => Kind::I64,
+            JSValue::Float(_) => Kind::F64,
             JSValue::String(_) => Kind::String,
             JSValue::Object(_) => Kind::Object,
             JSValue::Array(_) => Kind::Array,
@@ -102,7 +105,6 @@ impl JSValue {
     pub fn as_float(&self) -> Option<f64> {
         match self {
             JSValue::Float(f) => Some(*f),
-            JSValue::Int(n) => Some(*n as f64),
             _ => None,
         }
     }
@@ -129,10 +131,6 @@ impl From<i64> for JSValue {
 
 impl From<f64> for JSValue {
     fn from(f: f64) -> Self {
-        if f.fract() == 0.0 && f >= i32::MIN as f64 && f <= i32::MAX as f64 {
-            JSValue::Int(i64::from(f as i32))
-        } else {
-            JSValue::Float(f)
-        }
+        JSValue::Float(f)
     }
 }

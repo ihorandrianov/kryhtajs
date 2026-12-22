@@ -745,7 +745,7 @@ mod tests {
         // schedule-independent, not just GC-free-path independent.
         use crate::host::{HostValue, RunOutcome, to_host_value};
         let source = "let digits = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\"];\n\
-                      function decimal(n) { return n < 10 ? digits[n] : decimal(Math.floor(n / 10)) + digits[n % 10]; }\n\
+                      function decimal(n) { return n < 10 ? digits[n] : decimal(n / 10) + digits[n % 10]; }\n\
                       let w = 0; while (w < 5000) { let s = \"x\" + decimal(w); w = w + 1; }\n\
                       let a = perform Fork!(() => perform Ask!(\"first\"));\n\
                       let b = perform Fork!(() => perform Ask!(\"second\"));\n\

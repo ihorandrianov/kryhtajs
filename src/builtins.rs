@@ -7,15 +7,6 @@ use crate::error::{JSError, Result};
 use crate::object::NativeFn;
 use crate::value::JSValue;
 
-/// Helper to return a numeric result (Int or Float)
-fn num_result(n: f64) -> JSValue {
-    if n.fract() == 0.0 && n >= i32::MIN as f64 && n <= i32::MAX as f64 {
-        JSValue::Int(i64::from(n as i32))
-    } else {
-        JSValue::Float(n)
-    }
-}
-
 /// Call a native function. The caller has checked `args` against its arity.
 pub fn call_native(native_fn: &NativeFn, args: &[JSValue]) -> Result<JSValue> {
     debug_assert!(native_fn.arity().check(args.len(), String::new).is_ok());
@@ -27,7 +18,7 @@ pub fn call_native(native_fn: &NativeFn, args: &[JSValue]) -> Result<JSValue> {
     for (number, arg) in numbers.iter_mut().zip(args) {
         *number = arg.as_float().ok_or_else(|| {
             JSError::Message(format!(
-                "`Math.{}` takes numbers, got {}",
+                "`Math.{}` takes f64 arguments, got {}",
                 native_fn.name(),
                 arg.kind()
             ))
@@ -35,42 +26,24 @@ pub fn call_native(native_fn: &NativeFn, args: &[JSValue]) -> Result<JSValue> {
     }
     let [n0, n1] = numbers;
 
-    Ok(match native_fn {
-        NativeFn::MathFloor => num_result(n0.floor()),
-        NativeFn::MathCeil => num_result(n0.ceil()),
-        NativeFn::MathRound => num_result((n0 + 0.5).floor()),
-        NativeFn::MathAbs => num_result(n0.abs()),
-        NativeFn::MathSqrt => num_result(n0.sqrt()),
-        NativeFn::MathPow => num_result(n0.powf(n1)),
-        NativeFn::MathMin => {
-            if n0.is_nan() || n1.is_nan() {
-                JSValue::Float(f64::NAN)
-            } else {
-                num_result(n0.min(n1))
-            }
-        }
-        NativeFn::MathMax => {
-            if n0.is_nan() || n1.is_nan() {
-                JSValue::Float(f64::NAN)
-            } else {
-                num_result(n0.max(n1))
-            }
-        }
-        NativeFn::MathSin => num_result(n0.sin()),
-        NativeFn::MathCos => num_result(n0.cos()),
-        NativeFn::MathLog => num_result(n0.ln()),
-        NativeFn::MathExp => num_result(n0.exp()),
-        NativeFn::MathTrunc => num_result(n0.trunc()),
-        NativeFn::MathSign => {
-            if n0.is_nan() {
-                JSValue::Float(f64::NAN)
-            } else if n0 == 0.0 {
-                JSValue::Int(0)
-            } else if n0 > 0.0 {
-                JSValue::Int(1)
-            } else {
-                JSValue::Int(-1)
-            }
-        }
-    })
+    Ok(JSValue::Float(match native_fn {
+        NativeFn::MathFloor => n0.floor(),
+        NativeFn::MathCeil => n0.ceil(),
+        NativeFn::MathRound => (n0 + 0.5).floor(),
+        NativeFn::MathAbs => n0.abs(),
+        NativeFn::MathSqrt => n0.sqrt(),
+        NativeFn::MathPow => n0.powf(n1),
+        // f64::min and f64::max drop a NaN operand.
+        NativeFn::MathMin | NativeFn::MathMax if n0.is_nan() || n1.is_nan() => f64::NAN,
+        NativeFn::MathMin => n0.min(n1),
+        NativeFn::MathMax => n0.max(n1),
+        NativeFn::MathSin => n0.sin(),
+        NativeFn::MathCos => n0.cos(),
+        NativeFn::MathLog => n0.ln(),
+        NativeFn::MathExp => n0.exp(),
+        NativeFn::MathTrunc => n0.trunc(),
+        // f64::signum maps 0.0 to 1.0.
+        NativeFn::MathSign if n0 == 0.0 => n0,
+        NativeFn::MathSign => n0.signum(),
+    }))
 }
