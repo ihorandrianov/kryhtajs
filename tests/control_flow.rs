@@ -235,3 +235,35 @@ fn a_loop_goes_on_after_a_snapshot() {
         assert_eq!(value, JSValue::Int(123), "{source}");
     }
 }
+
+#[test]
+fn leaving_a_handled_block_takes_its_handler_away() {
+    for source in [
+        "fn f() -> i64 { handle { return 1; } with { A!(k) -> k(2) } } f(); perform A!()",
+        "while true { handle { break; } with { A!(k) -> k(2) } } perform A!()",
+        "for i in 0..3 { handle { continue; } with { A!(k) -> k(2) } } perform A!()",
+    ] {
+        let error = Runtime::new().eval(source).unwrap_err().to_string();
+        assert_eq!(error, "effect 'A' is not handled and not granted", "{source}");
+    }
+    // The `return` clause belongs to a block that ran to its end.
+    assert_ints(&[(
+        "fn f() -> i64 { handle { return 1; } with { return(x) -> 50 } } f()",
+        1,
+    )]);
+}
+
+#[test]
+fn return_ends_a_forked_function() {
+    let join = |function: &str| {
+        format!("match perform Join!(perform Fork!({function})) {{ {{ok}} => ok, {{err}} => -1 }}")
+    };
+    for function in [
+        "|| { if true { return 7; } 8 }",
+        "|| [1, return 7]",
+        "|| handle { return 7; } with { A!(k) -> k(1) }",
+        "{ fn work() -> i64 { return 7; } work }",
+    ] {
+        assert_ints(&[(&join(function), 7)]);
+    }
+}
