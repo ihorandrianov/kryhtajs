@@ -2,6 +2,7 @@
 //!
 //! Uses Runtime with CEKH machine for direct AST interpretation.
 
+use vuzol::object::ObjectKind;
 use vuzol::{JSError, JSValue, Result, RunOutcome, Runtime};
 
 use std::io::{self, BufRead, Write};
@@ -324,6 +325,19 @@ fn print_value(val: &JSValue, runtime: &Runtime) {
                 println!("[object Array]");
             }
         }
+        JSValue::Tuple(id) => {
+            let elements = match runtime.interpreter.objects.get(id.into_arena_id()) {
+                Some(obj) => match &obj.kind {
+                    ObjectKind::Tuple(elements) => &elements[..],
+                    _ => &[],
+                },
+                None => &[],
+            };
+            let parts: Vec<String> = elements.iter().map(|v| format_value(v, runtime)).collect();
+            // A tuple of one is written `(x,)`.
+            let comma = if parts.len() == 1 { "," } else { "" };
+            println!("({}{comma})", parts.join(", "));
+        }
         JSValue::Function(_) | JSValue::Native(_) | JSValue::Continuation(..) => println!("[Function]"),
         JSValue::Handler(_) => println!("[Handler]"),
     }
@@ -366,6 +380,7 @@ fn format_value(val: &JSValue, runtime: &Runtime) -> String {
         }
         JSValue::Object(_) => "[object Object]".to_string(),
         JSValue::Array(_) => "[Array]".to_string(),
+        JSValue::Tuple(_) => "[Tuple]".to_string(),
         JSValue::Function(_) | JSValue::Native(_) | JSValue::Continuation(..) => "[Function]".to_string(),
         JSValue::Handler(_) => "[Handler]".to_string(),
     }

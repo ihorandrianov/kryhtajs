@@ -265,7 +265,8 @@ pub(crate) fn host_value_bit_eq(a: &HostValue, b: &HostValue) -> bool {
         (HostValue::Int(x), HostValue::Int(y)) => x == y,
         (HostValue::Float(x), HostValue::Float(y)) => x.to_bits() == y.to_bits(),
         (HostValue::Str(x), HostValue::Str(y)) => x == y,
-        (HostValue::Array(xs), HostValue::Array(ys)) => {
+        (HostValue::Array(xs), HostValue::Array(ys))
+        | (HostValue::Tuple(xs), HostValue::Tuple(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| host_value_bit_eq(x, y))
         }
         (HostValue::Object(xs), HostValue::Object(ys)) => {

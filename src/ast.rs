@@ -70,6 +70,8 @@ pub enum Pattern {
     Var(StrId),
     /// Array destructuring: [a, b, c]
     Array { elems_start: u32, elems_count: u16 },
+    /// Tuple destructuring: (a, b)
+    Tuple { elems_start: u32, elems_count: u16 },
     /// Object destructuring: {x, y: pat}
     Object {
         fields_start: u32,
@@ -218,6 +220,11 @@ pub enum Expr {
         alternate: ExprId,
     },
     Array {
+        elems_start: u32,
+        elems_count: u16,
+    },
+    /// Never empty: `()` is `Unit`.
+    Tuple {
         elems_start: u32,
         elems_count: u16,
     },

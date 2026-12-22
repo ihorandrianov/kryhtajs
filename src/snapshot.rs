@@ -10,7 +10,7 @@ use crate::ast::{
     PropEntry, Stmt, StmtId, UnaryOp,
 };
 use crate::cekh::{CEKH, Control};
-use crate::cont::{ContArena, Kont};
+use crate::cont::{ContArena, Kont, SequenceKind};
 use crate::env::{Env, EnvArena, EnvId};
 use crate::error::{JSError, Result};
 use crate::fuel::Meters;
@@ -171,6 +171,10 @@ fn write_value(w: &mut ByteWriter, v: JSValue) {
             w.u8(8);
             w.u32(o.0);
         }
+        JSValue::Tuple(o) => {
+            w.u8(12);
+            w.u32(o.0);
+        }
         JSValue::Handler(h) => {
             w.u8(9);
             w.u32(h.index() as u32);
@@ -206,6 +210,7 @@ fn read_value(r: &mut ByteReader) -> Result<JSValue> {
             JSValue::Continuation(k, e, h)
         }
         11 => JSValue::Native(read_native_fn(r.u8()?)?),
+        12 => JSValue::Tuple(ObjId(r.u32()?)),
         tag => return Err(JSError::Message(format!("snapshot: bad value tag {tag}"))),
     })
 }
@@ -262,6 +267,13 @@ pub(crate) fn write_host_value(w: &mut ByteWriter, v: &HostValue) {
                 write_host_value(w, value);
             }
         }
+        HostValue::Tuple(items) => {
+            w.u8(8);
+            w.u32(items.len() as u32);
+            for item in items {
+                write_host_value(w, item);
+            }
+        }
     }
 }
 
@@ -287,13 +299,17 @@ fn read_host_value_at(r: &mut ByteReader, depth: u32) -> Result<HostValue> {
         3 => HostValue::Int(r.i64()?),
         4 => HostValue::Float(r.f64()?),
         5 => HostValue::Str(r.str_()?),
-        6 => {
+        tag @ (6 | 8) => {
             let n = r.u32()? as usize;
             let mut items = Vec::with_capacity(n.min(1 << 16));
             for _ in 0..n {
                 items.push(read_host_value_at(r, depth + 1)?);
             }
-            HostValue::Array(items)
+            if tag == 6 {
+                HostValue::Array(items)
+            } else {
+                HostValue::Tuple(items)
+            }
         }
         7 => {
             let n = r.u32()? as usize;
@@ -358,6 +374,10 @@ fn write_object(w: &mut ByteWriter, obj: &Object) {
         ObjectKind::Array(a) => {
             w.u8(1);
             write_seq_values(w, &a.elements);
+        }
+        ObjectKind::Tuple(elements) => {
+            w.u8(4);
+            write_seq_values(w, elements);
         }
         ObjectKind::Function(f) => {
             w.u8(2);
@@ -452,15 +472,22 @@ fn read_object(r: &mut ByteReader) -> Result<Object> {
                 bound_args,
             })
         }
+        4 => {
+            let elements = read_seq_values(r)?;
+            if elements.is_empty() {
+                return Err(JSError::Message("snapshot: empty tuple object".to_string()));
+            }
+            ObjectKind::Tuple(elements.into_boxed_slice())
+        }
         tag => {
             return Err(JSError::Message(format!(
                 "snapshot: bad object kind tag {tag}"
             )));
         }
     };
-    if matches!(kind, ObjectKind::Array(_)) && !properties.is_empty() {
+    if matches!(kind, ObjectKind::Array(_) | ObjectKind::Tuple(_)) && !properties.is_empty() {
         return Err(JSError::Message(
-            "snapshot: array with named properties".to_string(),
+            "snapshot: array or tuple with named properties".to_string(),
         ));
     }
     Ok(Object {
@@ -720,6 +747,18 @@ fn read_unary_op(r: &mut ByteReader) -> Result<UnaryOp> {
     })
 }
 
+fn read_sequence_kind(r: &mut ByteReader) -> Result<SequenceKind> {
+    Ok(match r.u8()? {
+        0 => SequenceKind::Array,
+        1 => SequenceKind::Tuple,
+        tag => {
+            return Err(JSError::Message(format!(
+                "snapshot: bad sequence kind tag {tag}"
+            )));
+        }
+    })
+}
+
 fn write_kont(w: &mut ByteWriter, k: &Kont) {
     match k {
         Kont::Halt => w.u8(0),
@@ -951,7 +990,8 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
             w.u8(28);
             w.u32(k.index() as u32);
         }
-        Kont::ArrayK {
+        Kont::SequenceK {
+            kind,
             done,
             elems_start,
             elems_idx,
@@ -960,6 +1000,7 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
             k,
         } => {
             w.u8(29);
+            w.u8(*kind as u8);
             write_seq_values(w, done);
             w.u32(*elems_start);
             w.u16(*elems_idx);
@@ -1238,7 +1279,8 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
         28 => Kont::ReturnExprK {
             k: ContId::new(r.u32()?),
         },
-        29 => Kont::ArrayK {
+        29 => Kont::SequenceK {
+            kind: read_sequence_kind(r)?,
             done: read_seq_values(r)?,
             elems_start: r.u32()?,
             elems_idx: r.u16()?,
@@ -1414,6 +1456,14 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
             elems_count,
         } => {
             w.u8(15);
+            w.u32(*elems_start);
+            w.u16(*elems_count);
+        }
+        Expr::Tuple {
+            elems_start,
+            elems_count,
+        } => {
+            w.u8(28);
             w.u32(*elems_start);
             w.u16(*elems_count);
         }
@@ -1605,6 +1655,10 @@ fn read_expr(r: &mut ByteReader) -> Result<Expr> {
             body: ExprId(r.u32()?),
             handler: ExprId(r.u32()?),
         },
+        28 => Expr::Tuple {
+            elems_start: r.u32()?,
+            elems_count: r.u16()?,
+        },
         27 => Expr::Path {
             scope: StrId(r.u32()?),
             name: StrId(r.u32()?),
@@ -1766,6 +1820,14 @@ fn write_pattern(w: &mut ByteWriter, p: &Pattern) {
             w.u32(*elems_start);
             w.u16(*elems_count);
         }
+        Pattern::Tuple {
+            elems_start,
+            elems_count,
+        } => {
+            w.u8(5);
+            w.u32(*elems_start);
+            w.u16(*elems_count);
+        }
         Pattern::Object {
             fields_start,
             fields_count,
@@ -1789,6 +1851,10 @@ fn read_pattern(r: &mut ByteReader) -> Result<Pattern> {
         4 => Pattern::Object {
             fields_start: r.u32()?,
             fields_count: r.u16()?,
+        },
+        5 => Pattern::Tuple {
+            elems_start: r.u32()?,
+            elems_count: r.u16()?,
         },
         tag => return Err(JSError::Message(format!("snapshot: bad pattern tag {tag}"))),
     })
@@ -2412,6 +2478,8 @@ mod tests {
             name: Some(StrId(8)),
         });
 
+        let tuple = Object::tuple(vec![JSValue::Int(4)]);
+
         let mut bound = Object::new();
         bound.kind = ObjectKind::BoundFunction(BoundFunctionData {
             target: ObjId(12),
@@ -2423,6 +2491,7 @@ mod tests {
         write_object(&mut w, &arr);
         write_object(&mut w, &func);
         write_object(&mut w, &bound);
+        write_object(&mut w, &tuple);
         let bytes = w.finish();
 
         let mut r = ByteReader::new(&bytes);
@@ -2451,6 +2520,10 @@ mod tests {
             }
             _ => panic!("expected BoundFunction"),
         }
+        match read_object(&mut r).unwrap().kind {
+            ObjectKind::Tuple(elements) => assert_eq!(*elements, [JSValue::Int(4)]),
+            _ => panic!("expected Tuple"),
+        }
         assert!(r.is_at_end());
 
         // Unknown object-kind tag must error, never panic.
@@ -2474,9 +2547,22 @@ mod tests {
             panic!("decoded an array that carries named properties");
         };
         assert!(
-            err.to_string().contains("array with named properties"),
+            err.to_string().contains("array or tuple with named properties"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn an_empty_tuple_object_is_rejected() {
+        let mut empty = Object::new();
+        empty.kind = ObjectKind::Tuple(Box::new([]));
+        let mut w = ByteWriter::new();
+        write_object(&mut w, &empty);
+        let bytes = w.finish();
+        let Err(err) = read_object(&mut ByteReader::new(&bytes)) else {
+            panic!("decoded a second spelling of the unit value");
+        };
+        assert!(err.to_string().contains("empty tuple"), "{err}");
     }
 
     #[test]
@@ -2851,7 +2937,8 @@ mod tests {
             },
             Kont::ReturnK { env, k },
             Kont::ReturnExprK { k },
-            Kont::ArrayK {
+            Kont::SequenceK {
+                kind: SequenceKind::Tuple,
                 done: vec![JSValue::Int(9)],
                 elems_start: 1,
                 elems_idx: 0,
@@ -2950,6 +3037,10 @@ mod tests {
                 scope: name,
                 name: StrId(2),
             },
+            Expr::Tuple {
+                elems_start: 1,
+                elems_count: 2,
+            },
             Expr::Binary {
                 op: BinaryOp::Add,
                 left: e,
@@ -3040,7 +3131,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(variants.len(), 26, "expected all 26 Expr variants covered");
+        assert_eq!(variants.len(), 27, "expected all 27 Expr variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -3134,13 +3225,17 @@ mod tests {
                 elems_start: 1,
                 elems_count: 2,
             },
+            Pattern::Tuple {
+                elems_start: 1,
+                elems_count: 2,
+            },
             Pattern::Object {
                 fields_start: 1,
                 fields_count: 2,
             },
         ];
 
-        assert_eq!(variants.len(), 5, "expected all 5 Pattern variants covered");
+        assert_eq!(variants.len(), 6, "expected all 6 Pattern variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();

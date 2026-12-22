@@ -803,9 +803,29 @@ impl<'a> Parser<'a> {
             return self.parse_arrow_body(params_start, params_count);
         }
         (self.lexer, self.current, self.current_span) = rewind;
-        let expr = self.parse_expression()?;
+        let first = self.parse_expression()?;
+        if !self.check(&Token::Comma) {
+            self.consume(Token::RParen)?;
+            return Ok(first);
+        }
+        let mut elems = vec![first];
+        while self.check(&Token::Comma) {
+            self.advance()?;
+            if self.check(&Token::RParen) {
+                break;
+            }
+            elems.push(self.parse_expression()?);
+        }
         self.consume(Token::RParen)?;
-        Ok(expr)
+        let elems_count = self.list_len(elems.len(), "a tuple holds at most 65535 elements")?;
+        let elems_start = self.arena.start_expr_list();
+        for elem in elems {
+            self.arena.push_expr_list(elem);
+        }
+        Ok(self.arena.alloc_expr(Expr::Tuple {
+            elems_start,
+            elems_count,
+        }))
     }
 
     /// Consumes `a, b) =>` and returns the names, or None at the first
@@ -918,9 +938,35 @@ impl<'a> Parser<'a> {
 
             Token::LParen => {
                 self.advance()?;
+                if self.check(&Token::RParen) {
+                    self.advance()?;
+                    let expr_id = self.arena.alloc_expr(Expr::Unit);
+                    return Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)));
+                }
+                let first = self.parse_pattern()?;
+                if !self.check(&Token::Comma) {
+                    self.consume(Token::RParen)?;
+                    return Ok(first);
+                }
+                let mut elems = vec![first];
+                while self.check(&Token::Comma) {
+                    self.advance()?;
+                    if self.check(&Token::RParen) {
+                        break;
+                    }
+                    elems.push(self.parse_pattern()?);
+                }
                 self.consume(Token::RParen)?;
-                let expr_id = self.arena.alloc_expr(Expr::Unit);
-                Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
+                let elems_count =
+                    self.list_len(elems.len(), "a tuple pattern holds at most 65535 elements")?;
+                let elems_start = self.arena.start_pattern_list();
+                for elem in elems {
+                    self.arena.push_pattern_list(elem);
+                }
+                Ok(self.arena.alloc_pattern(Pattern::Tuple {
+                    elems_start,
+                    elems_count,
+                }))
             }
             Token::True => {
                 self.advance()?;

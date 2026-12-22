@@ -16,7 +16,7 @@ use crate::arena::Arena;
 use crate::arity::Arity;
 use crate::ast::{AstArena, BinaryOp, Expr, ExprId, Pattern, PatternId, Stmt, StmtId, UnaryOp};
 use crate::builtins::{call_native, lookup_path};
-use crate::cont::{ContArena, ContId, Kont};
+use crate::cont::{ContArena, ContId, Kont, SequenceKind};
 use crate::env::{EnvArena, EnvId};
 use crate::error::{JSError, Result};
 use crate::object::{FunctionData, Object, ObjectKind, Property};
@@ -370,18 +370,14 @@ impl CEKH {
                     let arr_id = self.objects.alloc(arr_obj);
                     self.control = Control::Value(JSValue::Array(ObjId(arr_id.index() as u32)));
                 } else {
-                    let elems = ast.get_expr_list(elems_start, elems_count);
-                    self.control = Control::Expr(elems[0]);
-                    self.cont = self.conts.alloc(Kont::ArrayK {
-                        done: Vec::new(),
-                        elems_start,
-                        elems_idx: 1,
-                        elems_count,
-                        env: self.env,
-                        k: self.cont,
-                    });
+                    self.start_sequence(SequenceKind::Array, elems_start, elems_count, ast);
                 }
             }
+
+            Expr::Tuple {
+                elems_start,
+                elems_count,
+            } => self.start_sequence(SequenceKind::Tuple, elems_start, elems_count, ast),
 
             Expr::Object {
                 props_start,
@@ -567,6 +563,27 @@ impl CEKH {
         }
 
         Ok(())
+    }
+
+    /// Evaluates the elements of a literal that has at least one.
+    fn start_sequence(
+        &mut self,
+        kind: SequenceKind,
+        elems_start: u32,
+        elems_count: u16,
+        ast: &AstArena,
+    ) {
+        let elems = ast.get_expr_list(elems_start, elems_count);
+        self.control = Control::Expr(elems[0]);
+        self.cont = self.conts.alloc(Kont::SequenceK {
+            kind,
+            done: Vec::new(),
+            elems_start,
+            elems_idx: 1,
+            elems_count,
+            env: self.env,
+            k: self.cont,
+        });
     }
 
     fn step_stmt(&mut self, stmt_id: StmtId, ast: &AstArena) -> Result<()> {
@@ -1098,7 +1115,8 @@ impl CEKH {
                 self.control = Control::Returning(val);
             }
 
-            Kont::ArrayK {
+            Kont::SequenceK {
+                kind,
                 mut done,
                 elems_start,
                 elems_idx,
@@ -1110,18 +1128,27 @@ impl CEKH {
 
                 if elems_idx >= elems_count {
                     self.array_growth_bytes += crate::heap::PER_ENTRY * done.len() as u64;
-                    let mut arr_obj = Object::array();
-                    if let ObjectKind::Array(ref mut data) = arr_obj.kind {
-                        data.elements = done;
-                    }
-                    let arr_id = self.objects.alloc(arr_obj);
-                    self.control = Control::Value(JSValue::Array(ObjId(arr_id.index() as u32)));
+                    self.control = Control::Value(match kind {
+                        SequenceKind::Array => {
+                            let mut arr_obj = Object::array();
+                            if let ObjectKind::Array(ref mut data) = arr_obj.kind {
+                                data.elements = done;
+                            }
+                            let arr_id = self.objects.alloc(arr_obj);
+                            JSValue::Array(ObjId(arr_id.index() as u32))
+                        }
+                        SequenceKind::Tuple => {
+                            let id = self.objects.alloc(Object::tuple(done));
+                            JSValue::Tuple(ObjId(id.index() as u32))
+                        }
+                    });
                     self.cont = k;
                 } else {
                     let elems = ast.get_expr_list(elems_start, elems_count);
                     self.control = Control::Expr(elems[elems_idx as usize]);
                     self.env = env;
-                    self.cont = self.conts.alloc(Kont::ArrayK {
+                    self.cont = self.conts.alloc(Kont::SequenceK {
+                        kind,
                         done,
                         elems_start,
                         elems_idx: elems_idx + 1,
@@ -1646,12 +1673,38 @@ impl CEKH {
     }
 
     /// `==` and `!=`. Values of different kinds fault instead of comparing
-    /// unequal. Match patterns use `strict_equals`, which does not fault.
+    /// unequal, and so do tuples of different lengths. Match patterns use
+    /// `strict_equals`, which does not fault.
     fn equals(&self, left: JSValue, right: JSValue) -> Result<bool> {
-        if left.kind() != right.kind() {
-            return Err(compare_fault(left, right));
+        let mut equal = true;
+        // A program can nest tuples deeper than the native stack allows.
+        let mut pairs = vec![(left, right)];
+        while let Some((left, right)) = pairs.pop() {
+            if left.kind() != right.kind() {
+                return Err(compare_fault(left, right));
+            }
+            if let (JSValue::Tuple(l), JSValue::Tuple(r)) = (left, right) {
+                let (l, r) = (self.tuple_elements(l)?, self.tuple_elements(r)?);
+                if l.len() != r.len() {
+                    return Err(JSError::Message(format!(
+                        "cannot compare a tuple of {} with a tuple of {}",
+                        l.len(),
+                        r.len()
+                    )));
+                }
+                pairs.extend(l.iter().copied().zip(r.iter().copied()).rev());
+            } else {
+                equal &= self.strict_equals(left, right);
+            }
         }
-        Ok(self.strict_equals(left, right))
+        Ok(equal)
+    }
+
+    fn tuple_elements(&self, id: ObjId) -> Result<&[JSValue]> {
+        match self.objects.get(id.into_arena_id()).map(|obj| &obj.kind) {
+            Some(ObjectKind::Tuple(elements)) => Ok(elements),
+            _ => Err(JSError::InternalError("tuple value without tuple data")),
+        }
     }
 
     /// `<`, `<=`, `>`, `>=` order two i64, two f64, or two strings. `None` is
@@ -1799,6 +1852,7 @@ impl CEKH {
             JSValue::String(str_id) => self.strings.get(str_id).unwrap_or("").to_string(),
             JSValue::Object(_) => "[object Object]".to_string(),
             JSValue::Array(_) => "[object Array]".to_string(),
+            JSValue::Tuple(_) => "[object Tuple]".to_string(),
             JSValue::Function(_) | JSValue::Native(_) => "[object Function]".to_string(),
             JSValue::Continuation(..) => "[cont Continuation]".to_string(),
             JSValue::Handler(_) => "[handler Handler]".to_string(),
@@ -1806,6 +1860,10 @@ impl CEKH {
     }
 
     fn strict_equals(&self, a: JSValue, b: JSValue) -> bool {
+        debug_assert!(
+            !matches!((a, b), (JSValue::Tuple(_), JSValue::Tuple(_))),
+            "`equals` walks tuples, and no pattern literal is a tuple"
+        );
         match (a, b) {
             (JSValue::Unit, JSValue::Unit) => true,
             (JSValue::Bool(a), JSValue::Bool(b)) => a == b,
@@ -1900,20 +1958,18 @@ impl CEKH {
                 };
 
                 let patterns = ast.get_pattern_list(elems_start, elems_count);
+                self.match_elements(patterns, elements, ast)
+            }
 
-                if patterns.len() != elements.len() {
+            Pattern::Tuple {
+                elems_start,
+                elems_count,
+            } => {
+                let JSValue::Tuple(id) = val else {
                     return Ok(None);
-                }
-
-                let mut all_bindings = HashMap::new();
-                for (pat_id, elem) in patterns.iter().zip(elements.iter()) {
-                    match self.match_pattern(*pat_id, *elem, ast)? {
-                        Some(bindings) => all_bindings.extend(bindings),
-                        None => return Ok(None),
-                    }
-                }
-
-                Ok(Some(all_bindings))
+                };
+                let patterns = ast.get_pattern_list(elems_start, elems_count);
+                self.match_elements(patterns, self.tuple_elements(id)?, ast)
             }
 
             Pattern::Object {
@@ -1948,6 +2004,25 @@ impl CEKH {
                 Ok(Some(all_bindings))
             }
         }
+    }
+
+    fn match_elements(
+        &self,
+        patterns: &[PatternId],
+        elements: &[JSValue],
+        ast: &AstArena,
+    ) -> Result<Option<HashMap<StrId, JSValue>>> {
+        if patterns.len() != elements.len() {
+            return Ok(None);
+        }
+        let mut all_bindings = HashMap::new();
+        for (pattern, element) in patterns.iter().zip(elements) {
+            match self.match_pattern(*pattern, *element, ast)? {
+                Some(bindings) => all_bindings.extend(bindings),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(all_bindings))
     }
 
     fn eval_literal(&self, expr_id: ExprId, ast: &AstArena) -> Result<JSValue> {
@@ -2251,14 +2326,16 @@ impl CEKH {
             },
             Kont::ReturnK { env, .. } => Kont::ReturnK { env, k: new_k },
             Kont::ReturnExprK { .. } => Kont::ReturnExprK { k: new_k },
-            Kont::ArrayK {
+            Kont::SequenceK {
+                kind,
                 done,
                 elems_start,
                 elems_idx,
                 elems_count,
                 env,
                 ..
-            } => Kont::ArrayK {
+            } => Kont::SequenceK {
+                kind,
                 done,
                 elems_start,
                 elems_idx,

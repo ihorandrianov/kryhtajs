@@ -12,6 +12,14 @@ use crate::value::JSValue;
 /// Continuation ID - index into the continuation arena
 pub type ContId = ArenaId<Kont>;
 
+/// What a `SequenceK` frame builds from its elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SequenceKind {
+    Array,
+    Tuple,
+}
+
 /// Continuation frame - what to do when we have a value
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kont {
@@ -219,8 +227,9 @@ pub enum Kont {
     },
 
     // Literals
-    /// Array literal - evaluating elements
-    ArrayK {
+    /// Array or tuple literal - evaluating elements
+    SequenceK {
+        kind: SequenceKind,
         done: Vec<JSValue>,
         elems_start: u32,
         elems_idx: u16,
@@ -345,7 +354,7 @@ impl Kont {
             | Kont::ArgsK { k, .. }
             | Kont::ReturnK { k, .. }
             | Kont::ReturnExprK { k, .. }
-            | Kont::ArrayK { k, .. }
+            | Kont::SequenceK { k, .. }
             | Kont::ObjectK { k, .. }
             | Kont::LetK { k, .. }
             | Kont::ConstK { k, .. }

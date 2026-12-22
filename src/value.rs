@@ -36,6 +36,7 @@ pub enum JSValue {
     /// A builtin function, such as `Math::floor`.
     Native(NativeFn),
     Array(ObjId),
+    Tuple(ObjId),
     Handler(HandlerId),
     /// Captured stack, its environment, and the HandlerK that caught the
     /// effect. Resume rebuilds the stack up to and including that handler.
@@ -52,6 +53,7 @@ pub(crate) enum Kind {
     String,
     Object,
     Array,
+    Tuple,
     Function,
     Handler,
     Continuation,
@@ -67,6 +69,7 @@ impl fmt::Display for Kind {
             Kind::String => "string",
             Kind::Object => "object",
             Kind::Array => "array",
+            Kind::Tuple => "tuple",
             Kind::Function => "function",
             Kind::Handler => "handler",
             Kind::Continuation => "continuation",
@@ -84,6 +87,7 @@ impl JSValue {
             JSValue::String(_) => Kind::String,
             JSValue::Object(_) => Kind::Object,
             JSValue::Array(_) => Kind::Array,
+            JSValue::Tuple(_) => Kind::Tuple,
             JSValue::Function(_) | JSValue::Native(_) => Kind::Function,
             JSValue::Handler(_) => Kind::Handler,
             JSValue::Continuation(..) => Kind::Continuation,
@@ -92,7 +96,10 @@ impl JSValue {
 
     pub fn as_object(&self) -> Option<ObjId> {
         match self {
-            JSValue::Object(id) | JSValue::Array(id) | JSValue::Function(id) => Some(*id),
+            JSValue::Object(id)
+            | JSValue::Array(id)
+            | JSValue::Tuple(id)
+            | JSValue::Function(id) => Some(*id),
             _ => None,
         }
     }

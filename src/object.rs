@@ -125,6 +125,8 @@ impl NativeFn {
 pub enum ObjectKind {
     Ordinary,
     Array(ArrayData),
+    /// Never empty: `()` is `JSValue::Unit`.
+    Tuple(Box<[JSValue]>),
     Function(FunctionData),
     BoundFunction(BoundFunctionData),
 }
@@ -222,6 +224,15 @@ impl Object {
             properties: HashMap::new(),
             prototype: None,
             kind: ObjectKind::Array(ArrayData::default()),
+        }
+    }
+
+    pub fn tuple(elements: Vec<JSValue>) -> Self {
+        debug_assert!(!elements.is_empty(), "the empty tuple is the unit value");
+        Self {
+            properties: HashMap::new(),
+            prototype: None,
+            kind: ObjectKind::Tuple(elements.into_boxed_slice()),
         }
     }
 

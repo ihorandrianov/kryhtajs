@@ -164,7 +164,10 @@ impl GC {
             JSValue::String(str_id) => {
                 self.mark_string(str_id, interpreter);
             }
-            JSValue::Object(obj_id) | JSValue::Array(obj_id) | JSValue::Function(obj_id) => {
+            JSValue::Object(obj_id)
+            | JSValue::Array(obj_id)
+            | JSValue::Tuple(obj_id)
+            | JSValue::Function(obj_id) => {
                 self.trace_object(obj_id, interpreter);
             }
             JSValue::Handler(handler_id) => {
@@ -327,7 +330,7 @@ impl GC {
                 self.work_list.push(WorkItem::Cont(k));
             }
 
-            Kont::ArrayK { done, env, k, .. } => {
+            Kont::SequenceK { done, env, k, .. } => {
                 self.live_cost += crate::heap::PER_ENTRY * done.len() as u64;
                 for v in done {
                     self.work_list.push(WorkItem::Value(v));
@@ -412,12 +415,14 @@ impl GC {
         use crate::object::ObjectKind;
         self.live_cost += match &obj.kind {
             ObjectKind::Array(arr) => crate::heap::PER_ENTRY * arr.elements.len() as u64,
+            ObjectKind::Tuple(elements) => crate::heap::PER_ENTRY * elements.len() as u64,
             ObjectKind::BoundFunction(b) => crate::heap::PER_ENTRY * b.bound_args.len() as u64,
             _ => 0,
         };
         let kind_data: Vec<WorkItem> = match &obj.kind {
             ObjectKind::Ordinary => vec![],
             ObjectKind::Array(arr) => arr.elements.iter().map(|v| WorkItem::Value(*v)).collect(),
+            ObjectKind::Tuple(elements) => elements.iter().map(|v| WorkItem::Value(*v)).collect(),
             ObjectKind::Function(func) => {
                 vec![WorkItem::Env(func.env)]
             }

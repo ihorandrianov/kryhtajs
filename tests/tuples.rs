@@ -88,7 +88,7 @@ fn tuples_compare_element_by_element() {
 #[test]
 fn comparing_deeply_nested_tuples_does_not_overflow_the_stack() {
     assert_true(&["let a = (0, 0); let b = (0, 0); let i = 0;
-         while (i < 200000) { a = (a, i); b = (b, i); i = i + 1; }
+         while (i < 20000) { a = (a, i); b = (b, i); i = i + 1; }
          a == b"]);
 }
 

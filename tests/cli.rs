@@ -132,6 +132,24 @@ fn fuel_flag_works_in_any_position() {
 }
 
 #[test]
+fn a_tuple_result_prints_as_a_tuple() {
+    let dir = std::env::temp_dir().join("vuzol_cli_tuples");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("tuple.js");
+    let bin = env!("CARGO_BIN_EXE_vuzol");
+
+    for (source, shown) in [
+        ("(1, \"a\")", "(1, 'a')\n"),
+        ("(1,)", "(1,)\n"),
+        ("[(1, 2)]", "[[Tuple]]\n"),
+    ] {
+        std::fs::write(&script, source).unwrap();
+        let out = Command::new(bin).arg(&script).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), shown, "{source}");
+    }
+}
+
+#[test]
 fn printing_shows_the_kind_of_a_number() {
     let dir = std::env::temp_dir().join("vuzol_cli_numbers");
     std::fs::create_dir_all(&dir).unwrap();
