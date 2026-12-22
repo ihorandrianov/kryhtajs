@@ -12,8 +12,8 @@
 //! not a `Vec<i64>`. Only `coerce` lets `!` stand for any type.
 
 use crate::types::{
-    EffectDefId, EffectRow, FnType, Generics, RowParamId, RowTail, RowVarId, Scheme, Substitution,
-    TyVarId, Type,
+    EffectDefId, EffectRow, FnType, Generics, HandlerType, RowParamId, RowTail, RowVarId, Scheme,
+    Substitution, TyVarId, Type,
 };
 
 /// Two types that do not fit, as they were before the failed call.
@@ -64,45 +64,441 @@ pub struct RowPart {
     pub param: Option<RowParamId>,
 }
 
+/// Owns the inference variables and what is known about each.
 #[derive(Debug, Clone, Default)]
-pub struct Solver {}
+pub struct Solver {
+    types: Vec<Option<Type>>,
+    rows: Vec<RowVar>,
+    /// Variables solved by the current call. Empty between calls.
+    trail: Vec<Undo>,
+}
+
+#[derive(Debug, Clone)]
+enum RowVar {
+    /// `includes` is a rigid parameter that the solution must end in. Solving
+    /// the variable to `{..E}` at once would leave no room for more effects:
+    /// `f(); perform Print!()` would fail where `perform Print!(); f()` passes.
+    Unsolved {
+        includes: Option<RowParamId>,
+    },
+    Solved(EffectRow),
+}
+
+#[derive(Debug, Clone)]
+enum Undo {
+    Type(TyVarId),
+    Row {
+        var: RowVarId,
+        includes: Option<RowParamId>,
+    },
+}
+
+impl From<Box<RowError>> for Box<Cause> {
+    fn from(error: Box<RowError>) -> Self {
+        Box::new(Cause::Row(*error))
+    }
+}
+
+impl RowPart {
+    fn is_empty(&self) -> bool {
+        self.effects.is_empty() && self.param.is_none()
+    }
+}
 
 impl Solver {
     pub fn fresh_type(&mut self) -> Type {
-        todo!()
+        let id = u32::try_from(self.types.len()).expect("fewer than 2^32 type variables");
+        self.types.push(None);
+        Type::Var(TyVarId(id))
     }
 
+    /// A row with no effects yet and room for any.
     pub fn fresh_row(&mut self) -> EffectRow {
-        todo!()
+        EffectRow::new([], self.fresh_tail(None))
+    }
+
+    /// Fresh arguments for one use of an item generic over `generics`.
+    pub fn fresh_substitution(&mut self, generics: &Generics) -> Substitution {
+        let types = generics.types.iter().map(|_| self.fresh_type()).collect();
+        let rows = generics.rows.iter().map(|_| self.fresh_row()).collect();
+        Substitution::new(generics, types, rows)
     }
 
     pub fn instantiate(&mut self, scheme: &Scheme) -> Type {
-        todo!()
+        let substitution = self.fresh_substitution(&scheme.generics);
+        scheme.ty.substitute(&substitution)
     }
 
-    pub fn unify(&mut self, expected: &Type, found: &Type) -> Result<(), UnifyError> {
-        todo!()
+    /// Makes two types equal.
+    pub fn unify(&mut self, expected: &Type, found: &Type) -> Result<(), Box<UnifyError>> {
+        self.relate(expected, found, Self::unify_types)
     }
 
-    pub fn coerce(&mut self, expected: &Type, found: &Type) -> Result<(), UnifyError> {
-        todo!()
+    /// Checks a value of type `found` in a position that wants `expected`.
+    ///
+    /// `!` fits any type, and a function may have fewer effects than expected.
+    /// Everything else must be equal, including effects nested deeper.
+    ///
+    /// A `!` value does not solve an expected variable, so that
+    /// `if c { return } else { 1 }` is an `i64`. A variable that meets only `!`
+    /// stays unsolved.
+    pub fn coerce(&mut self, expected: &Type, found: &Type) -> Result<(), Box<UnifyError>> {
+        self.relate(expected, found, Self::coerce_types)
     }
 
-    pub fn unify_rows(&mut self, expected: &EffectRow, found: &EffectRow) -> Result<(), RowError> {
-        todo!()
+    /// Makes two rows equal.
+    pub fn unify_rows(
+        &mut self,
+        expected: &EffectRow,
+        found: &EffectRow,
+    ) -> Result<(), Box<RowError>> {
+        self.or_undo(|solver| solver.equate_rows(expected, found))
     }
 
-    pub fn include_row(&mut self, callee: &EffectRow, ambient: &EffectRow) -> Result<(), RowError> {
-        todo!()
+    /// Checks that every effect of `callee` is in `ambient`, one for one.
+    pub fn include_row(
+        &mut self,
+        callee: &EffectRow,
+        ambient: &EffectRow,
+    ) -> Result<(), Box<RowError>> {
+        self.or_undo(|solver| solver.include(callee, ambient))
     }
 
+    /// Follows a solved variable to its type, leaving inner types as they are.
+    pub fn resolve(&self, ty: &Type) -> Type {
+        let mut ty = ty;
+        while let Type::Var(var) = ty {
+            match &self.types[var.0 as usize] {
+                Some(solution) => ty = solution,
+                None => break,
+            }
+        }
+        ty.clone()
+    }
+
+    /// Replaces every solved variable in `ty`. Unsolved ones stay, except as
+    /// described at [`Solver::zonk_row`].
     pub fn zonk(&self, ty: &Type) -> Type {
-        todo!()
+        self.resolve(ty)
+            .map_children(&|child| self.zonk(child), &|row| self.zonk_row(row))
     }
 
+    /// Replaces the solved tail of `row`.
+    ///
+    /// An unsolved tail that must include `..E` becomes `..E`, the smallest row
+    /// that fits. More effects can still reach that tail during inference, so
+    /// use the result to report or record a type and not to infer further.
     pub fn zonk_row(&self, row: &EffectRow) -> EffectRow {
-        todo!()
+        let row = self.resolve_row(row);
+        match self.param_of(row.tail()) {
+            Some(param) => EffectRow::new(row.effects().iter().copied(), RowTail::Param(param)),
+            None => row,
+        }
     }
+
+    fn relate(
+        &mut self,
+        expected: &Type,
+        found: &Type,
+        rule: fn(&mut Self, &Type, &Type) -> Result<(), Box<Cause>>,
+    ) -> Result<(), Box<UnifyError>> {
+        let result = self.or_undo(|solver| rule(solver, expected, found));
+        result.map_err(|cause| {
+            Box::new(UnifyError {
+                expected: self.zonk(expected),
+                found: self.zonk(found),
+                cause: *cause,
+            })
+        })
+    }
+
+    fn or_undo<E>(&mut self, attempt: impl FnOnce(&mut Self) -> Result<(), E>) -> Result<(), E> {
+        debug_assert!(self.trail.is_empty(), "solver calls do not nest");
+        let result = attempt(self);
+        let trail = std::mem::take(&mut self.trail);
+        if result.is_err() {
+            for undo in trail.into_iter().rev() {
+                match undo {
+                    Undo::Type(var) => self.types[var.0 as usize] = None,
+                    Undo::Row { var, includes } => {
+                        self.rows[var.0 as usize] = RowVar::Unsolved { includes };
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn coerce_types(&mut self, expected: &Type, found: &Type) -> Result<(), Box<Cause>> {
+        match (self.resolve(expected), self.resolve(found)) {
+            (_, Type::Never) => Ok(()),
+            (Type::Fn(expected), Type::Fn(found))
+                if expected.params.len() == found.params.len() =>
+            {
+                // Inclusion solves an open row to all of the ambient row. Go
+                // last, because a parameter type may need that row smaller.
+                self.unify_params_and_ret(&expected, &found)?;
+                self.include(&found.effects, &expected.effects)?;
+                Ok(())
+            }
+            (expected, found) => self.unify_types(&expected, &found),
+        }
+    }
+
+    fn unify_types(&mut self, expected: &Type, found: &Type) -> Result<(), Box<Cause>> {
+        let (expected, found) = (self.resolve(expected), self.resolve(found));
+        match (&expected, &found) {
+            (Type::Var(left), Type::Var(right)) if left == right => Ok(()),
+            (Type::Var(var), ty) | (ty, Type::Var(var)) => self.solve_type(*var, ty),
+            (Type::Error, _) | (_, Type::Error) => Ok(()),
+            (Type::Unit, Type::Unit)
+            | (Type::Bool, Type::Bool)
+            | (Type::I64, Type::I64)
+            | (Type::F64, Type::F64)
+            | (Type::Str, Type::Str)
+            | (Type::Never, Type::Never) => Ok(()),
+            (Type::Param(left), Type::Param(right)) if left == right => Ok(()),
+            (Type::Tuple(left), Type::Tuple(right)) if left.len() == right.len() => {
+                self.unify_all(left, right)
+            }
+            (Type::Nominal(left_id, left), Type::Nominal(right_id, right))
+                if left_id == right_id =>
+            {
+                self.unify_all(left, right)
+            }
+            (Type::Vec(left), Type::Vec(right)) | (Type::Fiber(left), Type::Fiber(right)) => {
+                self.unify_types(left, right)
+            }
+            (Type::Map(left_key, left_value), Type::Map(right_key, right_value)) => {
+                self.unify_types(left_key, right_key)?;
+                self.unify_types(left_value, right_value)
+            }
+            (Type::Fn(left), Type::Fn(right)) if left.params.len() == right.params.len() => {
+                self.unify_params_and_ret(left, right)?;
+                self.equate_rows(&left.effects, &right.effects)?;
+                Ok(())
+            }
+            (Type::Handler(left), Type::Handler(right)) => {
+                self.unify_types(&left.input, &right.input)?;
+                self.unify_types(&left.output, &right.output)?;
+                let handled =
+                    |handler: &HandlerType| EffectRow::closed(handler.handled.iter().copied());
+                self.equate_rows(&handled(left), &handled(right))?;
+                self.equate_rows(&left.residual, &right.residual)?;
+                Ok(())
+            }
+            _ => Err(Box::new(Cause::Mismatch {
+                expected: self.zonk(&expected),
+                found: self.zonk(&found),
+            })),
+        }
+    }
+
+    fn unify_params_and_ret(
+        &mut self,
+        expected: &FnType,
+        found: &FnType,
+    ) -> Result<(), Box<Cause>> {
+        self.unify_all(&expected.params, &found.params)?;
+        self.unify_types(&expected.ret, &found.ret)
+    }
+
+    fn unify_all(&mut self, expected: &[Type], found: &[Type]) -> Result<(), Box<Cause>> {
+        debug_assert_eq!(expected.len(), found.len(), "callers compare lengths");
+        expected
+            .iter()
+            .zip(found)
+            .try_for_each(|(expected, found)| self.unify_types(expected, found))
+    }
+
+    fn solve_type(&mut self, var: TyVarId, ty: &Type) -> Result<(), Box<Cause>> {
+        if self.occurs(var, ty) {
+            return Err(Box::new(Cause::Infinite {
+                var,
+                ty: self.zonk(ty),
+            }));
+        }
+        let previous = self.types[var.0 as usize].replace(ty.clone());
+        debug_assert!(previous.is_none(), "a variable is solved once");
+        self.trail.push(Undo::Type(var));
+        Ok(())
+    }
+
+    /// Rows need no search, because they hold no types.
+    fn occurs(&self, var: TyVarId, ty: &Type) -> bool {
+        match self.resolve(ty) {
+            Type::Var(other) => other == var,
+            ty => ty
+                .children()
+                .into_iter()
+                .any(|child| self.occurs(var, child)),
+        }
+    }
+
+    fn equate_rows(
+        &mut self,
+        expected: &EffectRow,
+        found: &EffectRow,
+    ) -> Result<(), Box<RowError>> {
+        let (expected, found) = (self.resolve_row(expected), self.resolve_row(found));
+        let (expected_only, found_only) = unmatched(&expected, &found);
+        let missing = self.refused(&expected_only, expected.tail(), found.tail());
+        let extra = self.refused(&found_only, found.tail(), expected.tail());
+        if !missing.is_empty() || !extra.is_empty() {
+            return Err(Box::new(RowError::NotEqual {
+                expected: self.zonk_row(&expected),
+                found: self.zonk_row(&found),
+                missing,
+                extra,
+            }));
+        }
+
+        match (expected.tail(), found.tail()) {
+            (left, right) if left == right => {}
+            (RowTail::Var(left), RowTail::Var(right)) => {
+                let includes = self
+                    .param_of(expected.tail())
+                    .or(self.param_of(found.tail()));
+                let rest = self.fresh_tail(includes);
+                self.solve_row(left, EffectRow::new(found_only, rest));
+                self.solve_row(right, EffectRow::new(expected_only, rest));
+            }
+            (RowTail::Var(var), tail) => self.solve_row(var, EffectRow::new(found_only, tail)),
+            (tail, RowTail::Var(var)) => self.solve_row(var, EffectRow::new(expected_only, tail)),
+            (left, right) => unreachable!("{left:?} and {right:?} refuse each other"),
+        }
+        Ok(())
+    }
+
+    fn include(&mut self, callee: &EffectRow, ambient: &EffectRow) -> Result<(), Box<RowError>> {
+        let (callee, ambient) = (self.resolve_row(callee), self.resolve_row(ambient));
+        let (callee_only, ambient_only) = unmatched(&callee, &ambient);
+        let missing = self.refused(&callee_only, callee.tail(), ambient.tail());
+        if !missing.is_empty() {
+            return Err(Box::new(RowError::NotIncluded {
+                callee: self.zonk_row(&callee),
+                ambient: self.zonk_row(&ambient),
+                missing,
+            }));
+        }
+        // With one tail on both sides, more effects in the ambient row are fine
+        // and solving the tail to them would make it contain itself.
+        if callee.tail() == ambient.tail() {
+            return Ok(());
+        }
+
+        let mut rest = ambient.tail();
+        if let RowTail::Var(var) = rest {
+            if !callee_only.is_empty() {
+                rest = self.fresh_tail(self.param_of(ambient.tail()));
+                self.solve_row(var, EffectRow::new(callee_only, rest));
+            }
+            if let Some(param) = self.param_of(callee.tail()) {
+                self.require_param(rest, param);
+            }
+        }
+        if let RowTail::Var(var) = callee.tail() {
+            self.solve_row(var, EffectRow::new(ambient_only, rest));
+        }
+        Ok(())
+    }
+
+    /// What a row ending in `other` cannot take of a row that has `effects` left
+    /// over and ends in `own`. An open tail takes any effects, but a tail cannot
+    /// take effects from a row that ends in that same tail. Such a row would
+    /// contain itself.
+    fn refused(&self, effects: &[EffectDefId], own: RowTail, other: RowTail) -> RowPart {
+        let takes_effects = matches!(other, RowTail::Var(_)) && own != other;
+        let takes_param = |param| match self.param_of(other) {
+            Some(included) => included == param,
+            None => matches!(other, RowTail::Var(_)),
+        };
+        RowPart {
+            effects: if takes_effects {
+                vec![]
+            } else {
+                effects.to_vec()
+            },
+            param: self.param_of(own).filter(|param| !takes_param(*param)),
+        }
+    }
+
+    /// The rigid parameter that a resolved tail is or must include.
+    fn param_of(&self, tail: RowTail) -> Option<RowParamId> {
+        match tail {
+            RowTail::Closed => None,
+            RowTail::Param(param) => Some(param),
+            RowTail::Var(var) => match self.rows[var.0 as usize] {
+                RowVar::Unsolved { includes } => includes,
+                RowVar::Solved(_) => unreachable!("callers resolve the row first"),
+            },
+        }
+    }
+
+    fn resolve_row(&self, row: &EffectRow) -> EffectRow {
+        let mut row = row.clone();
+        while let RowTail::Var(var) = row.tail() {
+            match &self.rows[var.0 as usize] {
+                RowVar::Solved(rest) => row = rest.with_effects(row.effects().iter().copied()),
+                RowVar::Unsolved { .. } => break,
+            }
+        }
+        row
+    }
+
+    fn fresh_tail(&mut self, includes: Option<RowParamId>) -> RowTail {
+        let id = u32::try_from(self.rows.len()).expect("fewer than 2^32 row variables");
+        self.rows.push(RowVar::Unsolved { includes });
+        RowTail::Var(RowVarId(id))
+    }
+
+    fn solve_row(&mut self, var: RowVarId, solution: EffectRow) {
+        debug_assert_ne!(solution.tail(), RowTail::Var(var), "a row contains itself");
+        debug_assert!(
+            self.param_of(RowTail::Var(var))
+                .is_none_or(|param| self.param_of(solution.tail()) == Some(param)),
+            "a solution keeps the parameter its variable must include"
+        );
+        self.update_row(var, RowVar::Solved(solution));
+    }
+
+    fn require_param(&mut self, tail: RowTail, param: RowParamId) {
+        if self.param_of(tail) == Some(param) {
+            return;
+        }
+        let RowTail::Var(var) = tail else {
+            unreachable!("a rigid or closed tail refuses {param:?}");
+        };
+        debug_assert_eq!(self.param_of(tail), None, "a row has one rigid parameter");
+        self.update_row(
+            var,
+            RowVar::Unsolved {
+                includes: Some(param),
+            },
+        );
+    }
+
+    fn update_row(&mut self, var: RowVarId, state: RowVar) {
+        match std::mem::replace(&mut self.rows[var.0 as usize], state) {
+            RowVar::Unsolved { includes } => self.trail.push(Undo::Row { var, includes }),
+            RowVar::Solved(_) => unreachable!("a variable is solved once"),
+        }
+    }
+}
+
+/// Pairs off equal effects one for one and returns what each row has left.
+fn unmatched(left: &EffectRow, right: &EffectRow) -> (Vec<EffectDefId>, Vec<EffectDefId>) {
+    let mut left_only = vec![];
+    let mut right_only = right.effects().to_vec();
+    for effect in left.effects() {
+        match right_only.iter().position(|other| other == effect) {
+            Some(index) => {
+                right_only.remove(index);
+            }
+            None => left_only.push(*effect),
+        }
+    }
+    (left_only, right_only)
 }
 
 #[cfg(test)]
@@ -110,7 +506,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::types::{HandlerType, TypeDefId, TypeParamId};
+    use crate::types::{TypeDefId, TypeParamId};
 
     const PRINT: EffectDefId = EffectDefId(0);
     const READ: EffectDefId = EffectDefId(1);
@@ -149,27 +545,24 @@ mod tests {
         Cause::Mismatch { expected, found }
     }
 
-    fn missing(result: Result<(), RowError>) -> RowPart {
-        match result {
-            Err(RowError::NotIncluded { missing, .. }) => missing,
+    fn missing(result: Result<(), Box<RowError>>) -> RowPart {
+        match *result.unwrap_err() {
+            RowError::NotIncluded { missing, .. } => missing,
             other => panic!("expected an inclusion error, got {other:?}"),
         }
     }
 
     /// (missing, extra)
-    fn difference(result: Result<(), RowError>) -> (RowPart, RowPart) {
-        match result {
-            Err(RowError::NotEqual { missing, extra, .. }) => (missing, extra),
+    fn difference(result: Result<(), Box<RowError>>) -> (RowPart, RowPart) {
+        match *result.unwrap_err() {
+            RowError::NotEqual { missing, extra, .. } => (missing, extra),
             other => panic!("expected unequal rows, got {other:?}"),
         }
     }
 
-    fn row_cause(result: Result<(), UnifyError>) -> Result<(), RowError> {
-        match result {
-            Err(UnifyError {
-                cause: Cause::Row(error),
-                ..
-            }) => Err(error),
+    fn row_cause(result: Result<(), Box<UnifyError>>) -> Result<(), Box<RowError>> {
+        match result.unwrap_err().cause {
+            Cause::Row(error) => Err(Box::new(error)),
             other => panic!("expected a row error, got {other:?}"),
         }
     }
@@ -217,19 +610,34 @@ mod tests {
         let found = pair(Type::I64, Type::vec(Type::Str));
         assert_eq!(
             solver.unify(&expected, &found),
-            Err(UnifyError {
+            Err(Box::new(UnifyError {
                 expected: expected.clone(),
                 found: found.clone(),
                 cause: mismatch(Type::I64, Type::Str),
-            })
+            }))
         );
         assert_eq!(
             solver.unify(&found, &expected),
-            Err(UnifyError {
+            Err(Box::new(UnifyError {
                 expected: found,
                 found: expected,
                 cause: mismatch(Type::Str, Type::I64),
-            })
+            }))
+        );
+    }
+
+    #[test]
+    fn the_innermost_pair_shows_what_the_failed_call_had_solved() {
+        let mut solver = Solver::default();
+        let a = solver.fresh_type();
+        let expected = pair(a.clone(), pair(a.clone(), Type::Bool));
+        let error = solver
+            .unify(&expected, &pair(Type::I64, Type::vec(Type::Str)))
+            .unwrap_err();
+        assert_eq!(error.expected, expected);
+        assert_eq!(
+            error.cause,
+            mismatch(pair(Type::I64, Type::Bool), Type::vec(Type::Str))
         );
     }
 
@@ -440,12 +848,12 @@ mod tests {
         let (expected, found) = (closed([PRINT, READ]), closed([PRINT, WRITE]));
         assert_eq!(
             solver.unify_rows(&expected, &found),
-            Err(RowError::NotEqual {
+            Err(Box::new(RowError::NotEqual {
                 expected,
                 found,
                 missing: part([READ], RowTail::Closed),
                 extra: part([WRITE], RowTail::Closed),
-            })
+            }))
         );
     }
 
@@ -516,11 +924,11 @@ mod tests {
         let (callee, ambient) = (closed([PRINT, READ]), closed([PRINT]));
         assert_eq!(
             solver.include_row(&callee, &ambient),
-            Err(RowError::NotIncluded {
+            Err(Box::new(RowError::NotIncluded {
                 callee,
                 ambient,
                 missing: part([READ], RowTail::Closed),
-            })
+            }))
         );
         assert_eq!(
             missing(solver.include_row(&closed([READ, READ]), &row([READ], E))),
@@ -589,6 +997,14 @@ mod tests {
             missing(solver.include_row(&ambient, &closed([PRINT]))),
             part([], E)
         );
+
+        solver
+            .unify(
+                &pair(thunk(ambient.clone()), Type::I64),
+                &pair(thunk(row([PRINT], E)), Type::Str),
+            )
+            .unwrap_err();
+        assert_eq!(solver.zonk_row(&ambient), row([], E));
 
         let other = solver.fresh_row();
         solver.unify_rows(&other, &ambient).unwrap();
@@ -731,7 +1147,7 @@ mod tests {
             }
         }
 
-        type Rule = fn(&mut Solver, &EffectRow, &EffectRow) -> Result<(), RowError>;
+        type Rule = fn(&mut Solver, &EffectRow, &EffectRow) -> Result<(), Box<RowError>>;
         type Holds = fn(Ground, Ground) -> bool;
         let rules: [(Rule, Holds); 2] = [
             (Solver::unify_rows, |left, right| left == right),
