@@ -13,7 +13,7 @@ use crate::builtins::Method;
 use crate::cekh::{CEKH, Control};
 use crate::cont::{Callee, ContArena, Kont, SequenceKind};
 use crate::env::{Env, EnvArena, EnvId};
-use crate::error::{JSError, Result};
+use crate::error::{FaultKind, JSError, Result};
 use crate::fuel::Meters;
 use crate::gc::GC;
 use crate::handler::{Handler, HandlerArena};
@@ -600,6 +600,39 @@ fn read_control(r: &mut ByteReader) -> Result<Control> {
     })
 }
 
+fn write_fault_kind(w: &mut ByteWriter, kind: FaultKind) {
+    w.u8(match kind {
+        FaultKind::OutOfFuel => 0,
+        FaultKind::OutOfMemory => 1,
+        FaultKind::IndexOutOfBounds => 2,
+        FaultKind::DivisionByZero => 3,
+        FaultKind::Overflow => 4,
+        FaultKind::InvalidCast => 5,
+        FaultKind::NoMatch => 6,
+        FaultKind::HostError => 7,
+        FaultKind::Internal => 8,
+    });
+}
+
+fn read_fault_kind(r: &mut ByteReader) -> Result<FaultKind> {
+    Ok(match r.u8()? {
+        0 => FaultKind::OutOfFuel,
+        1 => FaultKind::OutOfMemory,
+        2 => FaultKind::IndexOutOfBounds,
+        3 => FaultKind::DivisionByZero,
+        4 => FaultKind::Overflow,
+        5 => FaultKind::InvalidCast,
+        6 => FaultKind::NoMatch,
+        7 => FaultKind::HostError,
+        8 => FaultKind::Internal,
+        tag => {
+            return Err(JSError::Message(format!(
+                "snapshot: bad fault kind tag {tag}"
+            )));
+        }
+    })
+}
+
 fn write_fiber_status(w: &mut ByteWriter, s: &FiberStatus) {
     match s {
         FiberStatus::Ready => w.u8(0),
@@ -615,6 +648,7 @@ fn write_fiber_status(w: &mut ByteWriter, s: &FiberStatus) {
         }
         FiberStatus::Failed(err) => {
             w.u8(4);
+            write_fault_kind(w, err.fault_kind());
             w.str_(&err.to_string());
         }
         FiberStatus::BlockedOnHost { effect, args } => {
@@ -635,7 +669,10 @@ fn read_fiber_status(r: &mut ByteReader) -> Result<FiberStatus> {
             FiberStatus::Blocked { effect, args }
         }
         3 => FiberStatus::Completed(read_value(r)?),
-        4 => FiberStatus::Failed(JSError::Message(r.str_()?)),
+        4 => FiberStatus::Failed(JSError::Fault {
+            kind: read_fault_kind(r)?,
+            message: r.str_()?,
+        }),
         5 => {
             let effect = StrId(r.u32()?);
             let args = read_seq_host_values(r)?;
@@ -1990,7 +2027,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 13;
+pub const VERSION: u8 = 14;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();

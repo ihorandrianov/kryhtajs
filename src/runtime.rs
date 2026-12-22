@@ -6,7 +6,7 @@ use crate::ast::AstArena;
 use crate::cekh::{CEKH, Control};
 use crate::cont::ContId;
 use crate::env::EnvId;
-use crate::error::{JSError, Result};
+use crate::error::{FaultKind, JSError, Result};
 use crate::fuel::{MeterId, Meters};
 use crate::gc::GC;
 use crate::host::{CallId, HostValue, PendingCall, RunOutcome};
@@ -672,7 +672,7 @@ impl Runtime {
                     }
                     // Carved meter ran dry: the fiber fails, contained
                     // like any child failure; parents see {err} at Join.
-                    self.fail_current_fiber(JSError::Message("out_of_fuel".to_string()));
+                    self.fail_current_fiber(JSError::fault(FaultKind::OutOfFuel, "out_of_fuel"));
                     self.current = None;
                     continue;
                 }
@@ -1082,7 +1082,10 @@ impl Runtime {
             let bytes = crate::snapshot::write_runtime(self, &ready);
             self.ast = prev_ast;
             self.storage.put(&key, &bytes).map_err(|e| {
-                JSError::Message(format!("Snapshot: cannot store key '{key}': {e}"))
+                JSError::fault(
+                    FaultKind::HostError,
+                    format!("Snapshot: cannot store key '{key}': {e}"),
+                )
             })?;
         }
 

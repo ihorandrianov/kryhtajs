@@ -20,7 +20,7 @@ use crate::ast::{
 use crate::builtins::{Method, call_native, lookup_path};
 use crate::cont::{Callee, ContArena, ContId, Kont, SequenceKind};
 use crate::env::{EnvArena, EnvId};
-use crate::error::{JSError, Result};
+use crate::error::{FaultKind, JSError, Result};
 use crate::object::{FunctionData, Object, ObjectKind, Property};
 use crate::runtime::Outcome;
 use crate::string_pool::{StrId, StringPool};
@@ -1427,10 +1427,9 @@ impl CEKH {
     fn apply_unary(&mut self, op: UnaryOp, val: JSValue) -> Result<JSValue> {
         match op {
             UnaryOp::Neg => match val {
-                JSValue::Int(n) => n
-                    .checked_neg()
-                    .map(JSValue::Int)
-                    .ok_or_else(|| JSError::Message(format!("i64 overflow in -({n})"))),
+                JSValue::Int(n) => n.checked_neg().map(JSValue::Int).ok_or_else(|| {
+                    JSError::fault(FaultKind::Overflow, format!("i64 overflow in -({n})"))
+                }),
                 JSValue::Float(f) => Ok(JSValue::Float(-f)),
                 _ => Err(number_fault(op, val)),
             },
@@ -1700,10 +1699,10 @@ impl CEKH {
             return Ok(());
         }
 
-        Err(JSError::Message(format!(
-            "no match arm matched {}",
-            val.kind()
-        )))
+        Err(JSError::fault(
+            FaultKind::NoMatch,
+            format!("no match arm matched {}", val.kind()),
+        ))
     }
 
     fn match_pattern(
@@ -2303,10 +2302,10 @@ fn truncate(f: f64) -> Result<i64> {
     if (-TWO_POW_63..TWO_POW_63).contains(&f) {
         Ok(f as i64)
     } else {
-        Err(JSError::Message(format!(
-            "{} does not fit i64",
-            float_text(f)
-        )))
+        Err(JSError::fault(
+            FaultKind::InvalidCast,
+            format!("{} does not fit i64", float_text(f)),
+        ))
     }
 }
 
@@ -2322,12 +2321,12 @@ fn arithmetic(
     match (left, right) {
         (JSValue::Int(l), JSValue::Int(r)) => on_i64(l, r).map(JSValue::Int).ok_or_else(|| {
             let divides = matches!(op, BinaryOp::Div | BinaryOp::Mod);
-            let fault = if divides && r == 0 {
-                "division by zero"
+            let (kind, fault) = if divides && r == 0 {
+                (FaultKind::DivisionByZero, "division by zero")
             } else {
-                "i64 overflow"
+                (FaultKind::Overflow, "i64 overflow")
             };
-            JSError::Message(format!("{fault} in {l} {} {r}", op.symbol()))
+            JSError::fault(kind, format!("{fault} in {l} {} {r}", op.symbol()))
         }),
         (JSValue::Float(l), JSValue::Float(r)) => Ok(JSValue::Float(on_f64(l, r))),
         _ if op == BinaryOp::Add => Err(JSError::Message(format!(
@@ -2356,9 +2355,10 @@ fn array_slot(key: JSValue, len: usize) -> Result<usize> {
         .ok()
         .filter(|slot| *slot < len)
         .ok_or_else(|| {
-            JSError::Message(format!(
-                "index {index} is out of range for an array of length {len}"
-            ))
+            JSError::fault(
+                FaultKind::IndexOutOfBounds,
+                format!("index {index} is out of range for an array of length {len}"),
+            )
         })
 }
 

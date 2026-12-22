@@ -17,6 +17,8 @@ pub enum JSError {
     /// Owned-message error: snapshot failures, restored fiber errors, and
     /// faults that name an identifier.
     Message(String),
+    /// A failure whose cause a program can tell apart.
+    Fault { kind: FaultKind, message: String },
     OutOfMemory,
     StackOverflow,
 }
@@ -93,8 +95,25 @@ impl JSError {
         JSError::InternalError(message)
     }
 
+    pub(crate) fn fault(kind: FaultKind, message: impl Into<String>) -> Self {
+        JSError::Fault {
+            kind,
+            message: message.into(),
+        }
+    }
+
     pub fn fault_kind(&self) -> FaultKind {
-        FaultKind::Internal
+        match self {
+            JSError::Fault { kind, .. } => *kind,
+            JSError::OutOfMemory => FaultKind::OutOfMemory,
+            JSError::SyntaxError(_)
+            | JSError::TypeError(_)
+            | JSError::ReferenceError(_)
+            | JSError::RangeError(_)
+            | JSError::InternalError(_)
+            | JSError::Message(_)
+            | JSError::StackOverflow => FaultKind::Internal,
+        }
     }
 
     /// Shorthand: JSError::SyntaxError("message")
@@ -124,7 +143,7 @@ impl fmt::Display for JSError {
             JSError::ReferenceError(e) => write!(f, "ReferenceError: {} is not defined", e.name),
             JSError::RangeError(e) => write!(f, "RangeError: {}", e.message),
             JSError::InternalError(msg) => write!(f, "InternalError: {}", msg),
-            JSError::Message(msg) => write!(f, "{}", msg),
+            JSError::Message(msg) | JSError::Fault { message: msg, .. } => write!(f, "{}", msg),
             JSError::OutOfMemory => write!(f, "OutOfMemory"),
             JSError::StackOverflow => write!(f, "StackOverflow"),
         }

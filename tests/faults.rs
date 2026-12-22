@@ -24,7 +24,6 @@ fn failure(runtime: &Runtime) -> (FaultKind, String) {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_fault_carries_its_kind() {
     for (source, expected) in [
         ("1 / 0", FaultKind::DivisionByZero),
@@ -44,7 +43,6 @@ fn a_fault_carries_its_kind() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_fiber_that_runs_dry_is_out_of_fuel() {
     let mut runtime = Runtime::new();
     runtime
@@ -57,7 +55,6 @@ fn a_fiber_that_runs_dry_is_out_of_fuel() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_failure_keeps_its_kind_and_text_in_a_snapshot() {
     for (body, expected, text) in [
         ("1 / 0", FaultKind::DivisionByZero, "division by zero in 1 / 0"),
