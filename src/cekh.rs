@@ -21,10 +21,15 @@ use crate::builtins::{Method, call_native, lookup_path};
 use crate::cont::{Callee, ContArena, ContId, Kont, SequenceKind};
 use crate::env::{EnvArena, EnvId};
 use crate::error::{FaultKind, JSError, Result};
-use crate::object::{EnumData, FunctionData, Object, ObjectKind, Property, StructData};
+use crate::map::{MapData, MapKey};
+use crate::object::{
+    ArrayData, EnumData, FunctionData, Object, ObjectKind, Property, StructData,
+};
 use crate::runtime::Outcome;
 use crate::string_pool::{StrId, StringPool};
-use crate::type_table::{FieldMismatch, PayloadShape, RecordId, TypeTable, VariantId, field_slots};
+use crate::type_table::{
+    FieldMismatch, PayloadShape, RecordId, TypeTable, VariantId, field_slots, prelude,
+};
 use crate::types::TypeDefId;
 use crate::value::{JSValue, ObjId, float_text};
 use crate::{Handler, HandlerArena};
@@ -222,6 +227,11 @@ impl CEKH {
             Expr::Path { scope, name } => {
                 let value = match self.find_variant(scope, name)? {
                     Some(variant) => self.unit_variant(variant)?,
+                    None if self.is_map_new(scope, name) => {
+                        return Err(JSError::Message(
+                            "`Map::new` is written `Map::new()`".to_string(),
+                        ));
+                    }
                     None => lookup_path(self.name_text(scope), self.name_text(name))
                         .ok_or_else(|| self.path_fault(scope, name))?,
                 };
@@ -473,18 +483,9 @@ impl CEKH {
                 let (env, k) = (self.env, self.cont);
                 let callee_expr = ast.get_expr(callee);
                 if let Some(Expr::Path { scope, name }) = callee_expr
-                    && let Some(variant) = self.find_variant(scope, name)?
+                    && let Some(constructor) = self.constructor(scope, name)?
                 {
-                    if !matches!(self.payload_shape(variant), Some(PayloadShape::Tuple(_))) {
-                        return Err(self.variant_form_fault(variant));
-                    }
-                    return self.start_args(
-                        Callee::Variant(variant),
-                        (args_start, args_count),
-                        env,
-                        k,
-                        ast,
-                    );
+                    return self.start_args(constructor, (args_start, args_count), env, k, ast);
                 }
                 let (operand, frame) = match callee_expr {
                     Some(Expr::Member { object, property }) => (
@@ -1404,6 +1405,13 @@ impl CEKH {
                 self.cont = k;
                 Ok(())
             }
+            Callee::NewMap => {
+                Arity::Exactly(0).check(args.len(), || "`Map::new`".to_string())?;
+                let id = self.alloc_object(Object::map(MapData::default()));
+                self.control = Control::Value(JSValue::Map(id));
+                self.cont = k;
+                Ok(())
+            }
         }
     }
 
@@ -1430,7 +1438,56 @@ impl CEKH {
                     .ok_or(JSError::InternalError("dangling string id"))?;
                 length_value(text.chars().count())
             }
+            (Method::Len, JSValue::Map(id)) => length_value(self.map_data(id)?.len()),
+            (Method::Insert, JSValue::Map(id)) => {
+                let old = self.map_data_mut(id)?.insert(map_key(args[0])?, args[1]);
+                if old.is_none() {
+                    self.growth_bytes += 2 * crate::heap::PER_ENTRY;
+                }
+                Ok(self.option(old))
+            }
+            (Method::Get, JSValue::Map(id)) => {
+                let value = self.map_data(id)?.get(map_key(args[0])?);
+                Ok(self.option(value))
+            }
+            (Method::Remove, JSValue::Map(id)) => {
+                let old = self.map_data_mut(id)?.remove(map_key(args[0])?);
+                Ok(self.option(old))
+            }
+            (Method::ContainsKey, JSValue::Map(id)) => {
+                let value = self.map_data(id)?.get(map_key(args[0])?);
+                Ok(JSValue::Bool(value.is_some()))
+            }
+            (Method::Keys, JSValue::Map(id)) => {
+                let keys: Vec<JSValue> = self.map_data(id)?.iter().map(|(key, _)| key.value()).collect();
+                self.growth_bytes += crate::heap::PER_ENTRY * keys.len() as u64;
+                let mut array = Object::array();
+                array.kind = ObjectKind::Array(ArrayData { elements: keys });
+                Ok(JSValue::Array(self.alloc_object(array)))
+            }
             _ => Err(JSError::InternalError("a method of another kind of value")),
+        }
+    }
+
+    fn map_data(&self, id: ObjId) -> Result<&MapData> {
+        match self.objects.get(id.into_arena_id()).map(|obj| &obj.kind) {
+            Some(ObjectKind::Map(data)) => Ok(data),
+            _ => Err(JSError::InternalError("map value without map data")),
+        }
+    }
+
+    fn map_data_mut(&mut self, id: ObjId) -> Result<&mut MapData> {
+        match self.objects.get_mut(id.into_arena_id()).map(|obj| &mut obj.kind) {
+            Some(ObjectKind::Map(data)) => Ok(data),
+            _ => Err(JSError::InternalError("map value without map data")),
+        }
+    }
+
+    /// `Option::Some(value)` or `Option::None`
+    fn option(&mut self, value: Option<JSValue>) -> JSValue {
+        match value {
+            Some(value) => self.new_variant(prelude::SOME, vec![value]),
+            None => self.new_variant(prelude::NONE, Vec::new()),
         }
     }
 
@@ -1722,6 +1779,23 @@ impl CEKH {
                 &format!("`{}` has no variant", self.type_name(def)),
                 name,
             )),
+        }
+    }
+
+    fn is_map_new(&self, scope: StrId, name: StrId) -> bool {
+        (self.name_text(scope), self.name_text(name)) == ("Map", "new")
+    }
+
+    /// What a call to the path `scope::name` makes, or `None` if the path is no
+    /// constructor.
+    fn constructor(&self, scope: StrId, name: StrId) -> Result<Option<Callee>> {
+        match self.find_variant(scope, name)? {
+            Some(variant) => match self.payload_shape(variant) {
+                Some(PayloadShape::Tuple(_)) => Ok(Some(Callee::Variant(variant))),
+                _ => Err(self.variant_form_fault(variant)),
+            },
+            None if self.is_map_new(scope, name) => Ok(Some(Callee::NewMap)),
+            None => Ok(None),
         }
     }
 
@@ -2741,6 +2815,15 @@ fn array_slot(key: JSValue, len: usize) -> Result<usize> {
                 format!("index {index} is out of range for an array of length {len}"),
             )
         })
+}
+
+fn map_key(value: JSValue) -> Result<MapKey> {
+    MapKey::from_value(value).ok_or_else(|| {
+        JSError::Message(format!(
+            "the key of a map is a bool, an i64 or a str, got {}",
+            value.kind()
+        ))
+    })
 }
 
 fn length_value(length: usize) -> Result<JSValue> {

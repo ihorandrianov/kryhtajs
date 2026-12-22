@@ -11,6 +11,11 @@ use crate::value::{JSValue, Kind};
 pub enum Method {
     Push,
     Len,
+    Insert,
+    Get,
+    Remove,
+    ContainsKey,
+    Keys,
 }
 
 impl Method {
@@ -18,7 +23,12 @@ impl Method {
     pub(crate) fn lookup(receiver: Kind, name: &str) -> Option<Self> {
         match (receiver, name) {
             (Kind::Array, "push") => Some(Method::Push),
-            (Kind::Array | Kind::String, "len") => Some(Method::Len),
+            (Kind::Array | Kind::String | Kind::Map, "len") => Some(Method::Len),
+            (Kind::Map, "insert") => Some(Method::Insert),
+            (Kind::Map, "get") => Some(Method::Get),
+            (Kind::Map, "remove") => Some(Method::Remove),
+            (Kind::Map, "contains_key") => Some(Method::ContainsKey),
+            (Kind::Map, "keys") => Some(Method::Keys),
             _ => None,
         }
     }
@@ -27,13 +37,19 @@ impl Method {
         match self {
             Method::Push => "push",
             Method::Len => "len",
+            Method::Insert => "insert",
+            Method::Get => "get",
+            Method::Remove => "remove",
+            Method::ContainsKey => "contains_key",
+            Method::Keys => "keys",
         }
     }
 
     pub(crate) fn arity(self) -> Arity {
         match self {
-            Method::Push => Arity::Exactly(1),
-            Method::Len => Arity::Exactly(0),
+            Method::Insert => Arity::Exactly(2),
+            Method::Push | Method::Get | Method::Remove | Method::ContainsKey => Arity::Exactly(1),
+            Method::Len | Method::Keys => Arity::Exactly(0),
         }
     }
 }

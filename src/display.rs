@@ -113,6 +113,25 @@ impl CEKH {
                     Some(PayloadShape::Unit) | None => vec![Piece::text(name)],
                 }
             }
+            ObjectKind::Map(data) => {
+                let mut pieces = vec![Piece::text(if data.is_empty() {
+                    "Map {"
+                } else {
+                    "Map { "
+                })];
+                if is_new {
+                    for (index, (key, value)) in data.iter().take(MAX_LEN + 1).enumerate() {
+                        let comma = if index > 0 { ", " } else { "" };
+                        let key = self.scalar_text(key.value());
+                        pieces.push(Piece::text(format!("{comma}{key}: ")));
+                        pieces.push(Piece::Value(value));
+                    }
+                } else {
+                    pieces.push(Piece::text(LEFT_OUT));
+                }
+                pieces.push(Piece::text(if data.is_empty() { "}" } else { " }" }));
+                pieces
+            }
             ObjectKind::Ordinary => vec![Piece::text("<object>")],
             ObjectKind::Function(_) | ObjectKind::BoundFunction(_) => {
                 vec![Piece::text("<function>")]
@@ -144,11 +163,7 @@ fn list<'a>(
     is_new: bool,
 ) -> Vec<Piece<'a>> {
     if !is_new {
-        return vec![
-            Piece::text(open),
-            Piece::text(LEFT_OUT),
-            Piece::text(close),
-        ];
+        return vec![Piece::text(open), Piece::text(LEFT_OUT), Piece::text(close)];
     }
     let mut pieces = vec![Piece::text(open)];
     // Every value writes something, so more values are never reached.

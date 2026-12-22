@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use crate::arity::Arity;
 use crate::ast::ExprId;
 use crate::env::EnvId;
+use crate::map::MapData;
 use crate::string_pool::StrId;
 use crate::type_table::VariantId;
 use crate::types::TypeDefId;
@@ -131,6 +132,7 @@ pub enum ObjectKind {
     Tuple(Box<[JSValue]>),
     Struct(StructData),
     Enum(EnumData),
+    Map(MapData),
     Function(FunctionData),
     BoundFunction(BoundFunctionData),
 }
@@ -219,6 +221,10 @@ impl Object {
             variant,
             payload: payload.into_boxed_slice(),
         }))
+    }
+
+    pub fn map(data: MapData) -> Self {
+        Self::of_kind(ObjectKind::Map(data))
     }
 
     fn of_kind(kind: ObjectKind) -> Self {

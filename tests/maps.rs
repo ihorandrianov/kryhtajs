@@ -33,7 +33,6 @@ fn restored(runtime: &Runtime) -> Runtime {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_map_gives_back_what_was_put_in() {
     assert_printed(&[
         ("Map::new()", "Map {}"),
@@ -65,7 +64,6 @@ fn a_map_gives_back_what_was_put_in() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_key_is_a_bool_an_i64_or_a_str() {
     assert_printed(&[
         (
@@ -102,7 +100,6 @@ fn a_key_is_a_bool_an_i64_or_a_str() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_map_keeps_the_order_in_which_keys_came() {
     let build = "let m = Map::new();
          for k in [5, 3, 9, 1] { m.insert(k, k * 10); }";
@@ -121,7 +118,6 @@ fn a_map_keeps_the_order_in_which_keys_came() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn what_a_map_cannot_do_is_a_fault() {
     assert_faults(&[
         ("Map::new", "`Map::new` is written `Map::new()`"),
@@ -140,7 +136,6 @@ fn what_a_map_cannot_do_is_a_fault() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_map_can_hold_itself() {
     assert_printed(&[(
         "let m = Map::new(); m.insert(1, m); m",
@@ -149,7 +144,6 @@ fn a_map_can_hold_itself() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_map_and_its_keys_survive_collection() {
     assert_printed(&[
         (
@@ -165,7 +159,6 @@ fn a_map_and_its_keys_survive_collection() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_map_costs_one_object_and_two_entries_for_each_key() {
     let live_after = |source: &str| {
         let mut runtime = Runtime::new();
@@ -193,7 +186,6 @@ fn names_cost(names: &[&str]) -> u64 {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_map_that_only_grows_reaches_the_memory_limit() {
     let mut runtime = Runtime::new();
     runtime.set_memory_limit(Some(200_000)).unwrap();
@@ -207,7 +199,6 @@ fn a_map_that_only_grows_reaches_the_memory_limit() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_snapshot_keeps_a_map_and_its_order() {
     let mut runtime = Runtime::new();
     runtime
@@ -227,7 +218,6 @@ fn a_snapshot_keeps_a_map_and_its_order() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_snapshot_keeps_a_map_call_that_waits_for_its_argument() {
     let mut runtime = Runtime::new();
     runtime.grant("Ask").unwrap();
@@ -252,7 +242,6 @@ fn a_snapshot_keeps_a_map_call_that_waits_for_its_argument() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_replay_builds_the_same_map() {
     let dir = std::env::temp_dir().join(format!("vuzol-maps-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

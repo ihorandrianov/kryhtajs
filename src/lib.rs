@@ -23,6 +23,7 @@ pub mod handler;
 pub mod heap;
 pub mod host;
 pub mod lexer;
+pub mod map;
 pub mod object;
 pub mod parser;
 pub mod replay;

@@ -29,6 +29,8 @@ pub enum Callee {
     Method { receiver: JSValue, method: Method },
     /// A variant with a tuple payload, as in `Option::Some(x)`.
     Variant(VariantId),
+    /// `Map::new`
+    NewMap,
 }
 
 /// Continuation frame - what to do when we have a value

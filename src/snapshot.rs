@@ -18,6 +18,7 @@ use crate::fuel::Meters;
 use crate::gc::GC;
 use crate::handler::{Handler, HandlerArena};
 use crate::host::HostValue;
+use crate::map::{MapData, MapKey};
 use crate::object::{
     ArrayData, BoundFunctionData, EnumData, FunctionData, NativeFn, Object, ObjectKind, Property,
     StructData,
@@ -189,6 +190,10 @@ fn write_value(w: &mut ByteWriter, v: JSValue) {
             w.u8(14);
             w.u32(o.0);
         }
+        JSValue::Map(o) => {
+            w.u8(15);
+            w.u32(o.0);
+        }
         JSValue::Handler(h) => {
             w.u8(9);
             w.u32(h.index() as u32);
@@ -227,6 +232,7 @@ fn read_value(r: &mut ByteReader) -> Result<JSValue> {
         12 => JSValue::Tuple(ObjId(r.u32()?)),
         13 => JSValue::Struct(ObjId(r.u32()?)),
         14 => JSValue::Enum(ObjId(r.u32()?)),
+        15 => JSValue::Map(ObjId(r.u32()?)),
         tag => return Err(JSError::Message(format!("snapshot: bad value tag {tag}"))),
     })
 }
@@ -419,6 +425,14 @@ fn write_object(w: &mut ByteWriter, obj: &Object) {
             write_variant_id(w, data.variant);
             write_seq_values(w, &data.payload);
         }
+        ObjectKind::Map(data) => {
+            w.u8(7);
+            w.u32(data.len() as u32);
+            for (key, value) in data.iter() {
+                write_value(w, key.value());
+                write_value(w, value);
+            }
+        }
         ObjectKind::Function(f) => {
             w.u8(2);
             w.u32(f.params_start);
@@ -479,6 +493,21 @@ fn read_shaped_values(r: &mut ByteReader, expected: Option<usize>) -> Result<Box
         ));
     }
     Ok(values.into_boxed_slice())
+}
+
+fn read_map(r: &mut ByteReader) -> Result<MapData> {
+    let mut data = MapData::default();
+    for _ in 0..r.u32()? {
+        let key = MapKey::from_value(read_value(r)?).ok_or_else(|| {
+            JSError::Message("snapshot: a map key of a wrong kind".to_string())
+        })?;
+        if data.insert(key, read_value(r)?).is_some() {
+            return Err(JSError::Message(
+                "snapshot: a map repeats a key".to_string(),
+            ));
+        }
+    }
+    Ok(data)
 }
 
 fn read_native_fn(tag: u8) -> Result<NativeFn> {
@@ -572,6 +601,7 @@ fn read_object(r: &mut ByteReader, types: &TypeTable) -> Result<Object> {
             let payload = read_shaped_values(r, shape.map(|shape| shape.payload.len()))?;
             ObjectKind::Enum(EnumData { variant, payload })
         }
+        7 => ObjectKind::Map(read_map(r)?),
         tag => {
             return Err(JSError::Message(format!(
                 "snapshot: bad object kind tag {tag}"
@@ -1033,6 +1063,7 @@ fn write_callee(w: &mut ByteWriter, callee: Callee) {
             w.u8(2);
             write_variant_id(w, variant);
         }
+        Callee::NewMap => w.u8(3),
     }
 }
 
@@ -1044,6 +1075,7 @@ fn read_callee(r: &mut ByteReader) -> Result<Callee> {
             method: read_method(r)?,
         },
         2 => Callee::Variant(read_variant_id(r)?),
+        3 => Callee::NewMap,
         tag => return Err(JSError::Message(format!("snapshot: bad callee tag {tag}"))),
     })
 }
@@ -1052,6 +1084,11 @@ fn read_method(r: &mut ByteReader) -> Result<Method> {
     Ok(match r.u8()? {
         0 => Method::Push,
         1 => Method::Len,
+        2 => Method::Insert,
+        3 => Method::Get,
+        4 => Method::Remove,
+        5 => Method::ContainsKey,
+        6 => Method::Keys,
         tag => return Err(JSError::Message(format!("snapshot: bad method tag {tag}"))),
     })
 }
@@ -2907,6 +2944,29 @@ mod tests {
                 panic!("decoded a value of another shape than its type");
             };
             assert!(error.to_string().contains("shape of its type"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_map_with_a_wrong_or_repeated_key_is_rejected() {
+        for (keys, expected) in [
+            ([JSValue::Int(1), JSValue::Float(1.0)], "wrong kind"),
+            ([JSValue::Int(1), JSValue::Int(1)], "repeats a key"),
+        ] {
+            let mut w = ByteWriter::new();
+            w.u32(0); // empty properties map
+            w.bool_(false); // no prototype
+            w.u8(7);
+            w.u32(2);
+            for key in keys {
+                write_value(&mut w, key);
+                write_value(&mut w, JSValue::Unit);
+            }
+            let bytes = w.finish();
+            let Err(error) = read_object(&mut ByteReader::new(&bytes), &types()) else {
+                panic!("decoded a map with the keys {keys:?}");
+            };
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
 

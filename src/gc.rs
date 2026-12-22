@@ -172,6 +172,7 @@ impl GC {
             | JSValue::Tuple(obj_id)
             | JSValue::Struct(obj_id)
             | JSValue::Enum(obj_id)
+            | JSValue::Map(obj_id)
             | JSValue::Function(obj_id) => {
                 self.trace_object(obj_id, interpreter);
             }
@@ -327,7 +328,7 @@ impl GC {
                     | Callee::Method {
                         receiver: value, ..
                     } => self.work_list.push(WorkItem::Value(value)),
-                    Callee::Variant(_) => {}
+                    Callee::Variant(_) | Callee::NewMap => {}
                 }
                 self.live_cost += crate::heap::PER_ENTRY * done.len() as u64;
                 for v in done {
@@ -438,6 +439,7 @@ impl GC {
             ObjectKind::Tuple(elements) => crate::heap::PER_ENTRY * elements.len() as u64,
             ObjectKind::Struct(data) => crate::heap::PER_ENTRY * data.fields.len() as u64,
             ObjectKind::Enum(data) => crate::heap::PER_ENTRY * data.payload.len() as u64,
+            ObjectKind::Map(data) => 2 * crate::heap::PER_ENTRY * data.len() as u64,
             ObjectKind::BoundFunction(b) => crate::heap::PER_ENTRY * b.bound_args.len() as u64,
             _ => 0,
         };
@@ -447,6 +449,11 @@ impl GC {
             ObjectKind::Tuple(elements) => elements.iter().map(|v| WorkItem::Value(*v)).collect(),
             ObjectKind::Struct(data) => data.fields.iter().map(|v| WorkItem::Value(*v)).collect(),
             ObjectKind::Enum(data) => data.payload.iter().map(|v| WorkItem::Value(*v)).collect(),
+            ObjectKind::Map(data) => data
+                .iter()
+                .flat_map(|(key, value)| [key.value(), value])
+                .map(WorkItem::Value)
+                .collect(),
             ObjectKind::Function(func) => {
                 vec![WorkItem::Env(func.env)]
             }

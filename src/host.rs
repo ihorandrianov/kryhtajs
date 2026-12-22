@@ -102,9 +102,9 @@ fn convert_out(interp: &CEKH, v: JSValue, visiting: &mut HashSet<u32>) -> Result
             visiting.remove(&id.0);
             out
         }
-        JSValue::Struct(_) | JSValue::Enum(_) => {
+        JSValue::Struct(_) | JSValue::Enum(_) | JSValue::Map(_) => {
             return Err(JSError::Message(
-                "host boundary: structs and enums cannot cross yet".to_string(),
+                "host boundary: structs, enums and maps cannot cross yet".to_string(),
             ));
         }
         JSValue::Function(_)
