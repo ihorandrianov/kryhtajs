@@ -61,6 +61,7 @@ pub enum Token<'a> {
     Comma,
     Dot,
     Colon,
+    ColonColon,
     Semicolon,
     Arrow,     // =>
     ThinArrow, // ->
@@ -175,6 +176,7 @@ impl<'a> Lexer<'a> {
             '[' => Token::LBracket,
             ']' => Token::RBracket,
             ',' => Token::Comma,
+            ':' if self.eat(':') => Token::ColonColon,
             ':' => Token::Colon,
             ';' => Token::Semicolon,
             '.' => Token::Dot,

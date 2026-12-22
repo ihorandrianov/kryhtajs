@@ -178,7 +178,8 @@ impl GC {
             JSValue::Unit
             | JSValue::Bool(_)
             | JSValue::Int(_)
-            | JSValue::Float(_) => {}
+            | JSValue::Float(_)
+            | JSValue::Native(_) => {}
         }
     }
 
@@ -430,7 +431,6 @@ impl GC {
                 }
                 items
             }
-            ObjectKind::NativeFunction(_) => vec![],
         };
 
         // Now push to worklist (no more borrow on interpreter)

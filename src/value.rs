@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::arena::ArenaId;
-use crate::object::Object;
+use crate::object::{NativeFn, Object};
 use crate::string_pool::StrId;
 use crate::{ContId, EnvId, HandlerId};
 
@@ -33,6 +33,8 @@ pub enum JSValue {
     String(StrId),
     Object(ObjId),
     Function(ObjId),
+    /// A builtin function, such as `Math::floor`.
+    Native(NativeFn),
     Array(ObjId),
     Handler(HandlerId),
     /// Captured stack, its environment, and the HandlerK that caught the
@@ -82,7 +84,7 @@ impl JSValue {
             JSValue::String(_) => Kind::String,
             JSValue::Object(_) => Kind::Object,
             JSValue::Array(_) => Kind::Array,
-            JSValue::Function(_) => Kind::Function,
+            JSValue::Function(_) | JSValue::Native(_) => Kind::Function,
             JSValue::Handler(_) => Kind::Handler,
             JSValue::Continuation(..) => Kind::Continuation,
         }

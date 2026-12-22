@@ -62,8 +62,7 @@ pub enum NativeFn {
 }
 
 impl NativeFn {
-    /// Every native, in the order `setup_builtins` installs them on `Math`.
-    pub(crate) const ALL: [NativeFn; 14] = [
+    const ALL: [NativeFn; 14] = [
         NativeFn::MathFloor,
         NativeFn::MathCeil,
         NativeFn::MathRound,
@@ -80,7 +79,11 @@ impl NativeFn {
         NativeFn::MathSign,
     ];
 
-    /// Property name on the `Math` global.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|native| native.name() == name)
+    }
+
+    /// The name after `Math::`.
     pub(crate) fn name(self) -> &'static str {
         match self {
             NativeFn::MathFloor => "floor",
@@ -124,7 +127,6 @@ pub enum ObjectKind {
     Array(ArrayData),
     Function(FunctionData),
     BoundFunction(BoundFunctionData),
-    NativeFunction(NativeFn),
 }
 
 impl Default for ObjectKind {
@@ -228,14 +230,6 @@ impl Object {
             properties: HashMap::new(),
             prototype: None,
             kind: ObjectKind::Function(func_data),
-        }
-    }
-
-    pub fn native_function(native_fn: NativeFn) -> Self {
-        Self {
-            properties: HashMap::new(),
-            prototype: None,
-            kind: ObjectKind::NativeFunction(native_fn),
         }
     }
 

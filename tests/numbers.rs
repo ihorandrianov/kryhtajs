@@ -143,22 +143,33 @@ fn numbers_survive_record_and_replay() {
 }
 
 #[test]
-fn snapshots_and_logs_from_before_i64_are_unsupported() {
+fn snapshots_and_logs_of_earlier_versions_are_unsupported() {
     let mut runtime = Runtime::new();
     let mut bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
-    bytes[4] = 10;
-    let error = Runtime::from_snapshot(&bytes).err().unwrap().to_string();
-    assert!(error.contains("unsupported version 10"), "{error}");
+    // 10 is from before i64, 11 from before the Rust-shaped syntax.
+    for version in [10, 11] {
+        bytes[4] = version;
+        let error = Runtime::from_snapshot(&bytes).err().unwrap().to_string();
+        assert!(
+            error.contains(&format!("unsupported version {version}")),
+            "{error}"
+        );
+    }
 
     let log = temp_file("old.vlog");
     runtime.record_to(&log).unwrap();
     runtime.eval_hosted("1").unwrap();
     let mut bytes = std::fs::read(&log).unwrap();
-    bytes[4] = 7;
-    std::fs::write(&log, &bytes).unwrap();
-    let error = Runtime::resume_from_log(&log).err().unwrap().to_string();
+    for version in [7, 8] {
+        bytes[4] = version;
+        std::fs::write(&log, &bytes).unwrap();
+        let error = Runtime::resume_from_log(&log).err().unwrap().to_string();
+        assert!(
+            error.contains(&format!("unsupported version {version}")),
+            "{error}"
+        );
+    }
     std::fs::remove_file(&log).ok();
-    assert!(error.contains("unsupported version 7"), "{error}");
 }
 
 #[test]
@@ -501,30 +512,30 @@ fn increment_and_decrement_take_i64_only() {
 #[test]
 fn math_functions_take_and_return_f64() {
     for (source, expected) in [
-        ("Math.floor(2.5)", 2.0),
-        ("Math.ceil(1.5)", 2.0),
-        ("Math.round(2.5)", 3.0),
-        ("Math.round(-2.5)", -2.0),
-        ("Math.round(-0.5)", 0.0),
-        ("Math.round(0.49999999999999994)", 0.0),
-        ("Math.round(4503599627370497.0)", 4503599627370497.0),
-        ("Math.trunc(-2.5)", -2.0),
-        ("Math.abs(-2.0)", 2.0),
-        ("Math.sqrt(9.0)", 3.0),
-        ("Math.pow(2.0, 3.0)", 8.0),
-        ("Math.min(1.0, 2.0)", 1.0),
-        ("Math.max(1.0, 2.0)", 2.0),
-        ("Math.sign(-2.5)", -1.0),
-        ("Math.sign(0.0)", 0.0),
-        ("Math.exp(0.0)", 1.0),
+        ("Math::floor(2.5)", 2.0),
+        ("Math::ceil(1.5)", 2.0),
+        ("Math::round(2.5)", 3.0),
+        ("Math::round(-2.5)", -2.0),
+        ("Math::round(-0.5)", 0.0),
+        ("Math::round(0.49999999999999994)", 0.0),
+        ("Math::round(4503599627370497.0)", 4503599627370497.0),
+        ("Math::trunc(-2.5)", -2.0),
+        ("Math::abs(-2.0)", 2.0),
+        ("Math::sqrt(9.0)", 3.0),
+        ("Math::pow(2.0, 3.0)", 8.0),
+        ("Math::min(1.0, 2.0)", 1.0),
+        ("Math::max(1.0, 2.0)", 2.0),
+        ("Math::sign(-2.5)", -1.0),
+        ("Math::sign(0.0)", 0.0),
+        ("Math::exp(0.0)", 1.0),
     ] {
         assert_eq!(eval(source), JSValue::Float(expected), "{source}");
     }
     assert_faults(&[
-        ("Math.floor(5)", "`Math.floor` takes f64 arguments, got i64"),
+        ("Math::floor(5)", "`Math::floor` takes f64 arguments, got i64"),
         (
-            "Math.max(1.0, 2)",
-            "`Math.max` takes f64 arguments, got i64",
+            "Math::max(1.0, 2)",
+            "`Math::max` takes f64 arguments, got i64",
         ),
     ]);
 }

@@ -15,11 +15,11 @@ use std::collections::HashMap;
 use crate::arena::Arena;
 use crate::arity::Arity;
 use crate::ast::{AstArena, BinaryOp, Expr, ExprId, Pattern, PatternId, Stmt, StmtId, UnaryOp};
-use crate::builtins::call_native;
+use crate::builtins::{call_native, lookup_path};
 use crate::cont::{ContArena, ContId, Kont};
 use crate::env::{EnvArena, EnvId};
 use crate::error::{JSError, Result};
-use crate::object::{FunctionData, NativeFn, Object, ObjectKind, Property};
+use crate::object::{FunctionData, Object, ObjectKind, Property};
 use crate::runtime::Outcome;
 use crate::string_pool::{StrId, StringPool};
 use crate::value::{JSValue, ObjId, float_text};
@@ -81,7 +81,7 @@ impl CEKH {
         let env = envs.global();
         let cont = conts.halt();
 
-        let mut machine = Self {
+        Self {
             control: Control::Value(JSValue::Unit),
             env,
             cont,
@@ -93,10 +93,7 @@ impl CEKH {
             steps_spent: 0,
             heap: crate::heap::HeapMeter::new(),
             array_growth_bytes: 0,
-        };
-
-        machine.setup_builtins();
-        machine
+        }
     }
 
     /// Cumulative allocations across all GC-managed arenas.
@@ -118,10 +115,14 @@ impl CEKH {
         }
     }
 
+    fn name_text(&self, name: StrId) -> &str {
+        let text = self.strings.get(name);
+        debug_assert!(text.is_some(), "identifier names are pinned, never swept");
+        text.unwrap_or("?")
+    }
+
     fn name_fault(&self, what: &str, name: StrId) -> JSError {
-        let name = self.strings.get(name);
-        debug_assert!(name.is_some(), "identifier names are pinned, never swept");
-        JSError::Message(format!("{what} `{}`", name.unwrap_or("?")))
+        JSError::Message(format!("{what} `{}`", self.name_text(name)))
     }
 
     pub fn fresh_exec_setup(&mut self, ast: &AstArena) {
@@ -223,6 +224,14 @@ impl CEKH {
                 } else {
                     return Err(self.name_fault("unknown name", name));
                 }
+            }
+
+            Expr::Path { scope, name } => {
+                let (scope, name) = (self.name_text(scope), self.name_text(name));
+                let value = lookup_path(scope, name).ok_or_else(|| {
+                    JSError::Message(format!("unknown path `{scope}::{name}`"))
+                })?;
+                self.control = Control::Value(value);
             }
 
             Expr::Unary { op, operand } => {
@@ -1464,6 +1473,14 @@ impl CEKH {
     ) -> Result<()> {
         let obj_id = match callee {
             JSValue::Function(id) => id,
+            JSValue::Native(native_fn) => {
+                native_fn
+                    .arity()
+                    .check(args.len(), || format!("`Math::{}`", native_fn.name()))?;
+                self.control = Control::Value(call_native(native_fn, &args)?);
+                self.cont = k;
+                return Ok(());
+            }
             JSValue::Continuation(cont_id, env_id, handler) => {
                 Arity::Exactly(1).check(args.len(), || "continuation".to_string())?;
                 let value = args[0];
@@ -1486,15 +1503,6 @@ impl CEKH {
             .ok_or(JSError::InternalError("Invalid function object"))?;
 
         match &obj.kind {
-            ObjectKind::NativeFunction(native_fn) => {
-                native_fn
-                    .arity()
-                    .check(args.len(), || format!("`Math.{}`", native_fn.name()))?;
-                let result = call_native(native_fn, &args)?;
-                self.control = Control::Value(result);
-                self.cont = k;
-            }
-
             ObjectKind::Function(func_data) => {
                 let func_data = *func_data;
 
@@ -1791,7 +1799,7 @@ impl CEKH {
             JSValue::String(str_id) => self.strings.get(str_id).unwrap_or("").to_string(),
             JSValue::Object(_) => "[object Object]".to_string(),
             JSValue::Array(_) => "[object Array]".to_string(),
-            JSValue::Function(_) => "[object Function]".to_string(),
+            JSValue::Function(_) | JSValue::Native(_) => "[object Function]".to_string(),
             JSValue::Continuation(..) => "[cont Continuation]".to_string(),
             JSValue::Handler(_) => "[handler Handler]".to_string(),
         }
@@ -1807,6 +1815,7 @@ impl CEKH {
             (JSValue::Object(a), JSValue::Object(b)) => a == b,
             (JSValue::Array(a), JSValue::Array(b)) => a == b,
             (JSValue::Function(a), JSValue::Function(b)) => a == b,
+            (JSValue::Native(a), JSValue::Native(b)) => a == b,
             (JSValue::Continuation(a, ..), JSValue::Continuation(b, ..)) => a == b,
             (JSValue::Handler(a), JSValue::Handler(b)) => a == b,
             _ => false,
@@ -2363,40 +2372,6 @@ impl CEKH {
             },
         };
         self.conts.alloc(new_kont)
-    }
-
-    fn setup_builtins(&mut self) {
-        let mut math_obj = Object::new();
-
-        for native_fn in NativeFn::ALL {
-            let name_id = self.strings.intern(native_fn.name());
-            let fn_id = self.objects.alloc(Object::native_function(native_fn));
-            math_obj.properties.insert(
-                name_id,
-                Property::readonly(JSValue::Function(ObjId(fn_id.index() as u32))),
-            );
-        }
-
-        let pi_id = self.strings.intern("PI");
-        math_obj.properties.insert(
-            pi_id,
-            Property::readonly(JSValue::Float(std::f64::consts::PI)),
-        );
-
-        let e_id = self.strings.intern("E");
-        math_obj.properties.insert(
-            e_id,
-            Property::readonly(JSValue::Float(std::f64::consts::E)),
-        );
-
-        let math_id = self.objects.alloc(math_obj);
-        let math_name = self.strings.intern("Math");
-        let global = self.envs.global();
-        self.envs.define(
-            global,
-            math_name,
-            JSValue::Object(ObjId(math_id.index() as u32)),
-        );
     }
 }
 

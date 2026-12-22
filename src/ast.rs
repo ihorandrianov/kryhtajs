@@ -175,6 +175,11 @@ pub enum Expr {
     Float(f64),
     String(StrId),
     Identifier(StrId),
+    /// `Math::floor`
+    Path {
+        scope: StrId,
+        name: StrId,
+    },
     Binary {
         op: BinaryOp,
         left: ExprId,

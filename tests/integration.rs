@@ -176,10 +176,10 @@ fn a_ten_parameter_function_binds_every_parameter() {
 #[test]
 fn math_functions_fault_on_the_wrong_argument_count() {
     assert_faults_with(&[
-        ("Math.floor()", "`Math.floor` takes 1 argument, got 0"),
-        ("Math.abs(1, 2)", "`Math.abs` takes 1 argument, got 2"),
-        ("Math.pow(2)", "`Math.pow` takes 2 arguments, got 1"),
-        ("Math.max(1, 2, 3)", "`Math.max` takes 2 arguments, got 3"),
+        ("Math::floor()", "`Math::floor` takes 1 argument, got 0"),
+        ("Math::abs(1, 2)", "`Math::abs` takes 1 argument, got 2"),
+        ("Math::pow(2)", "`Math::pow` takes 2 arguments, got 1"),
+        ("Math::max(1, 2, 3)", "`Math::max` takes 2 arguments, got 3"),
     ]);
 }
 
@@ -411,16 +411,16 @@ fn increment_faults_unless_the_variable_holds_an_i64() {
 fn math_functions_take_f64() {
     assert_faults_with(&[
         (
-            "Math.floor(\"3\")",
-            "`Math.floor` takes f64 arguments, got string",
+            "Math::floor(\"3\")",
+            "`Math::floor` takes f64 arguments, got string",
         ),
         (
-            "Math.max(1.0, \"2\")",
-            "`Math.max` takes f64 arguments, got string",
+            "Math::max(1.0, \"2\")",
+            "`Math::max` takes f64 arguments, got string",
         ),
         (
-            "Math.abs(true)",
-            "`Math.abs` takes f64 arguments, got boolean",
+            "Math::abs(true)",
+            "`Math::abs` takes f64 arguments, got boolean",
         ),
     ]);
 }
@@ -1135,17 +1135,12 @@ fn writing_a_property_of_a_function_faults() {
 }
 
 #[test]
-fn writing_a_read_only_builtin_property_faults_and_keeps_its_value() {
-    assert_faults_with(&[
-        ("Math.PI = 3", "cannot set read-only property `PI`"),
-        ("Math.floor = 1", "cannot set read-only property `floor`"),
-        ("Math[\"E\"] = 1", "cannot set read-only property `E`"),
-    ]);
+fn a_builtin_cannot_be_assigned_and_keeps_its_value() {
     let mut runtime = Runtime::new();
-    assert!(runtime.eval("Math.PI = 3").is_err());
+    assert!(runtime.eval("Math::PI = 3").is_err());
     assert_eq!(
         runtime
-            .eval("Math.PI > 3.14 && Math.floor(2.5) == 2.0")
+            .eval("Math::PI > 3.14 && Math::floor(2.5) == 2.0")
             .unwrap(),
         JSValue::Bool(true)
     );

@@ -669,6 +669,12 @@ impl<'a> Parser<'a> {
                     return Err(self.error_at_previous("`_` cannot be read; it marks a binding nothing uses"));
                 }
                 let str_id = self.strings.intern(s);
+                if self.check(&Token::ColonColon) {
+                    return self.parse_path(str_id);
+                }
+                if s == "Math" && self.check(&Token::Dot) {
+                    return Err(self.error("a builtin is a path, as in `Math::floor`"));
+                }
                 Ok(self.arena.alloc_expr(Expr::Identifier(str_id)))
             }
             Token::LParen => {
@@ -757,6 +763,20 @@ impl<'a> Parser<'a> {
             Token::Do => self.parse_block_expr(),
             _ => Err(self.error_at_previous("Unexpected token")),
         }
+    }
+
+    /// The rest of a path, from the `::` after its first name.
+    fn parse_path(&mut self, scope: StrId) -> Result<ExprId> {
+        self.consume(Token::ColonColon)?;
+        let Token::Identifier(name) = &self.current else {
+            return Err(self.error("expected a name after `::`"));
+        };
+        let name = self.strings.intern(name);
+        self.advance()?;
+        if self.check(&Token::ColonColon) {
+            return Err(self.error("a path has two names, as in `Math::floor`"));
+        }
+        Ok(self.arena.alloc_expr(Expr::Path { scope, name }))
     }
 
     // Arrow function or parenthesized expression

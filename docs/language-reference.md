@@ -594,21 +594,18 @@ boundary.
 
 ## Math
 
-The `Math` global currently provides:
+These paths name builtin constants and functions:
 
-- constants: `Math.PI`, `Math.E`
+- constants: `Math::PI`, `Math::E`
 - one-argument functions: `floor`, `ceil`, `round`, `abs`, `sqrt`, `sin`,
   `cos`, `log`, `exp`, `trunc`, `sign`
 - two-argument functions: `pow`, `min`, `max`
 
-These properties are read-only. Writing one faults, as in
-`` cannot set read-only property `PI` ``.
-
 A call with a different number of arguments faults the fiber. Every argument
 must be an `f64`, and every result is an `f64`. `round` takes a half up, so
-`Math.round(2.5)` is `3.0` and `Math.round(-2.5)` is `-2.0`. `Math.floor(3)` faults with
-`` `Math.floor` takes f64 arguments, got i64 ``. To get an integer, cast the
-result, as in `Math.floor(x) as i64`.
+`Math::round(2.5)` is `3.0` and `Math::round(-2.5)` is `-2.0`. `Math::floor(3)` faults with
+`` `Math::floor` takes f64 arguments, got i64 ``. To get an integer, cast the
+result, as in `Math::floor(x) as i64`.
 
 There is no ambient clock, randomness, filesystem, network, or process API.
 Those operations must be explicit host effects, which keeps execution

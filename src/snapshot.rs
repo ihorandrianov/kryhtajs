@@ -181,6 +181,10 @@ fn write_value(w: &mut ByteWriter, v: JSValue) {
             w.u32(e.index() as u32);
             w.u32(h.index() as u32);
         }
+        JSValue::Native(native) => {
+            w.u8(11);
+            w.u8(native as u8);
+        }
     }
 }
 
@@ -201,6 +205,7 @@ fn read_value(r: &mut ByteReader) -> Result<JSValue> {
             let h = ContId::new(r.u32()?);
             JSValue::Continuation(k, e, h)
         }
+        11 => JSValue::Native(read_native_fn(r.u8()?)?),
         tag => return Err(JSError::Message(format!("snapshot: bad value tag {tag}"))),
     })
 }
@@ -369,10 +374,6 @@ fn write_object(w: &mut ByteWriter, obj: &Object) {
             write_value(w, b.this_arg);
             write_seq_values(w, &b.bound_args);
         }
-        ObjectKind::NativeFunction(nf) => {
-            w.u8(4);
-            w.u8(*nf as u8);
-        }
     }
 }
 
@@ -450,10 +451,6 @@ fn read_object(r: &mut ByteReader) -> Result<Object> {
                 this_arg,
                 bound_args,
             })
-        }
-        4 => {
-            let tag = r.u8()?;
-            ObjectKind::NativeFunction(read_native_fn(tag)?)
         }
         tag => {
             return Err(JSError::Message(format!(
@@ -1351,6 +1348,11 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
             w.u8(7);
             w.u32(s.0);
         }
+        Expr::Path { scope, name } => {
+            w.u8(27);
+            w.u32(scope.0);
+            w.u32(name.0);
+        }
         Expr::Binary { op, left, right } => {
             w.u8(8);
             write_binary_op(w, *op);
@@ -1602,6 +1604,10 @@ fn read_expr(r: &mut ByteReader) -> Result<Expr> {
         25 => Expr::HandleWith {
             body: ExprId(r.u32()?),
             handler: ExprId(r.u32()?),
+        },
+        27 => Expr::Path {
+            scope: StrId(r.u32()?),
+            name: StrId(r.u32()?),
         },
         26 => Expr::Update {
             name: StrId(r.u32()?),
@@ -1936,7 +1942,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 11;
+pub const VERSION: u8 = 12;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();
@@ -2355,6 +2361,7 @@ mod tests {
             ),
         );
         write_value(&mut w, JSValue::Float(6.25));
+        write_value(&mut w, JSValue::Native(NativeFn::MathSign));
 
         let mut obj = Object::new();
         obj.properties
@@ -2373,6 +2380,10 @@ mod tests {
             )
         );
         assert_eq!(read_value(&mut r).unwrap(), JSValue::Float(6.25));
+        assert_eq!(
+            read_value(&mut r).unwrap(),
+            JSValue::Native(NativeFn::MathSign)
+        );
         let obj2 = read_object(&mut r).unwrap();
         assert_eq!(obj2.get(StrId(4)), Some(JSValue::Int(7)));
         assert_eq!(obj2.prototype, Some(crate::ObjId(11)));
@@ -2383,7 +2394,7 @@ mod tests {
     #[test]
     fn object_kind_variants_round_trip() {
         use crate::object::{
-            ArrayData, BoundFunctionData, FunctionData, NativeFn, Object, ObjectKind,
+            ArrayData, BoundFunctionData, FunctionData, Object, ObjectKind,
         };
 
         let mut arr = Object::new();
@@ -2408,14 +2419,10 @@ mod tests {
             bound_args: vec![JSValue::Int(9)],
         });
 
-        let mut native = Object::new();
-        native.kind = ObjectKind::NativeFunction(NativeFn::MathSign);
-
         let mut w = ByteWriter::new();
         write_object(&mut w, &arr);
         write_object(&mut w, &func);
         write_object(&mut w, &bound);
-        write_object(&mut w, &native);
         let bytes = w.finish();
 
         let mut r = ByteReader::new(&bytes);
@@ -2443,10 +2450,6 @@ mod tests {
                 assert_eq!(b.bound_args, vec![JSValue::Int(9)]);
             }
             _ => panic!("expected BoundFunction"),
-        }
-        match read_object(&mut r).unwrap().kind {
-            ObjectKind::NativeFunction(nf) => assert_eq!(nf, NativeFn::MathSign),
-            _ => panic!("expected NativeFunction"),
         }
         assert!(r.is_at_end());
 
@@ -2943,6 +2946,10 @@ mod tests {
             Expr::Float(2.5),
             Expr::String(name),
             Expr::Identifier(name),
+            Expr::Path {
+                scope: name,
+                name: StrId(2),
+            },
             Expr::Binary {
                 op: BinaryOp::Add,
                 left: e,
@@ -3033,7 +3040,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(variants.len(), 25, "expected all 25 Expr variants covered");
+        assert_eq!(variants.len(), 26, "expected all 26 Expr variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();

@@ -1,14 +1,21 @@
-//! Built-in JavaScript functions for CEKH machine
-//!
-//! Native functions are implemented via the NativeFn enum.
-//! The call_native function dispatches to the appropriate implementation.
+//! Builtin functions and constants, named by paths such as `Math::floor`.
 
 use crate::error::{JSError, Result};
 use crate::object::NativeFn;
 use crate::value::JSValue;
 
+/// The builtin that `scope::name` stands for.
+pub(crate) fn lookup_path(scope: &str, name: &str) -> Option<JSValue> {
+    match (scope, name) {
+        ("Math", "PI") => Some(JSValue::Float(std::f64::consts::PI)),
+        ("Math", "E") => Some(JSValue::Float(std::f64::consts::E)),
+        ("Math", name) => NativeFn::from_name(name).map(JSValue::Native),
+        _ => None,
+    }
+}
+
 /// Call a native function. The caller has checked `args` against its arity.
-pub fn call_native(native_fn: &NativeFn, args: &[JSValue]) -> Result<JSValue> {
+pub fn call_native(native_fn: NativeFn, args: &[JSValue]) -> Result<JSValue> {
     debug_assert!(native_fn.arity().check(args.len(), String::new).is_ok());
     let mut numbers = [0.0; 2];
     debug_assert!(
@@ -18,7 +25,7 @@ pub fn call_native(native_fn: &NativeFn, args: &[JSValue]) -> Result<JSValue> {
     for (number, arg) in numbers.iter_mut().zip(args) {
         *number = arg.as_float().ok_or_else(|| {
             JSError::Message(format!(
-                "`Math.{}` takes f64 arguments, got {}",
+                "`Math::{}` takes f64 arguments, got {}",
                 native_fn.name(),
                 arg.kind()
             ))

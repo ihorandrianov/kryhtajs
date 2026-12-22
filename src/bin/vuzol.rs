@@ -324,7 +324,7 @@ fn print_value(val: &JSValue, runtime: &Runtime) {
                 println!("[object Array]");
             }
         }
-        JSValue::Function(_) | JSValue::Continuation(..) => println!("[Function]"),
+        JSValue::Function(_) | JSValue::Native(_) | JSValue::Continuation(..) => println!("[Function]"),
         JSValue::Handler(_) => println!("[Handler]"),
     }
 }
@@ -366,7 +366,7 @@ fn format_value(val: &JSValue, runtime: &Runtime) -> String {
         }
         JSValue::Object(_) => "[object Object]".to_string(),
         JSValue::Array(_) => "[Array]".to_string(),
-        JSValue::Function(_) | JSValue::Continuation(..) => "[Function]".to_string(),
+        JSValue::Function(_) | JSValue::Native(_) | JSValue::Continuation(..) => "[Function]".to_string(),
         JSValue::Handler(_) => "[Handler]".to_string(),
     }
 }
