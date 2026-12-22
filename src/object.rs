@@ -1,7 +1,5 @@
 //! Object representation
 
-use std::collections::HashMap;
-
 use crate::arity::Arity;
 use crate::ast::ExprId;
 use crate::env::EnvId;
@@ -9,40 +7,10 @@ use crate::map::MapData;
 use crate::string_pool::StrId;
 use crate::type_table::VariantId;
 use crate::types::TypeDefId;
-use crate::value::{JSValue, ObjId};
+use crate::value::JSValue;
 
 pub struct Object {
-    pub properties: HashMap<StrId, Property>,
-    pub prototype: Option<ObjId>,
     pub kind: ObjectKind,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Property {
-    pub value: JSValue,
-    pub writable: bool,
-    pub enumerable: bool,
-    pub configurable: bool,
-}
-
-impl Property {
-    pub fn value(val: JSValue) -> Self {
-        Self {
-            value: val,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-        }
-    }
-
-    pub fn readonly(val: JSValue) -> Self {
-        Self {
-            value: val,
-            writable: false,
-            enumerable: true,
-            configurable: false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +94,6 @@ impl NativeFn {
 
 #[derive(Clone)]
 pub enum ObjectKind {
-    Ordinary,
     Array(ArrayData),
     /// Never empty: `()` is `JSValue::Unit`.
     Tuple(Box<[JSValue]>),
@@ -134,7 +101,6 @@ pub enum ObjectKind {
     Enum(EnumData),
     Map(MapData),
     Function(FunctionData),
-    BoundFunction(BoundFunctionData),
 }
 
 #[derive(Clone, Debug)]
@@ -149,12 +115,6 @@ pub struct EnumData {
     pub variant: VariantId,
     /// In declaration order, one for each value that `variant` holds.
     pub payload: Box<[JSValue]>,
-}
-
-impl Default for ObjectKind {
-    fn default() -> Self {
-        ObjectKind::Ordinary
-    }
 }
 
 #[derive(Clone, Default)]
@@ -176,37 +136,18 @@ pub struct FunctionData {
     pub name: Option<StrId>,
 }
 
-#[derive(Clone)]
-pub struct BoundFunctionData {
-    pub target: ObjId,
-    pub this_arg: JSValue,
-    pub bound_args: Vec<JSValue>,
-}
-
 impl Object {
-    pub fn new() -> Self {
-        Self {
-            properties: HashMap::new(),
-            prototype: None,
-            kind: ObjectKind::Ordinary,
-        }
+    fn of_kind(kind: ObjectKind) -> Self {
+        Self { kind }
     }
 
-    pub fn array() -> Self {
-        Self {
-            properties: HashMap::new(),
-            prototype: None,
-            kind: ObjectKind::Array(ArrayData::default()),
-        }
+    pub fn array(elements: Vec<JSValue>) -> Self {
+        Self::of_kind(ObjectKind::Array(ArrayData { elements }))
     }
 
     pub fn tuple(elements: Vec<JSValue>) -> Self {
         debug_assert!(!elements.is_empty(), "the empty tuple is the unit value");
-        Self {
-            properties: HashMap::new(),
-            prototype: None,
-            kind: ObjectKind::Tuple(elements.into_boxed_slice()),
-        }
+        Self::of_kind(ObjectKind::Tuple(elements.into_boxed_slice()))
     }
 
     pub fn structure(def: TypeDefId, fields: Vec<JSValue>) -> Self {
@@ -227,28 +168,8 @@ impl Object {
         Self::of_kind(ObjectKind::Map(data))
     }
 
-    fn of_kind(kind: ObjectKind) -> Self {
-        Self {
-            properties: HashMap::new(),
-            prototype: None,
-            kind,
-        }
-    }
-
     pub fn closure(func_data: FunctionData) -> Self {
-        Self {
-            properties: HashMap::new(),
-            prototype: None,
-            kind: ObjectKind::Function(func_data),
-        }
-    }
-
-    pub fn get(&self, key: StrId) -> Option<JSValue> {
-        self.properties.get(&key).map(|p| p.value)
-    }
-
-    pub fn set(&mut self, key: StrId, value: JSValue) {
-        self.properties.insert(key, Property::value(value));
+        Self::of_kind(ObjectKind::Function(func_data))
     }
 
     pub fn is_array(&self) -> bool {
@@ -285,11 +206,5 @@ impl Object {
             ObjectKind::Function(data) => Some(data),
             _ => None,
         }
-    }
-}
-
-impl Default for Object {
-    fn default() -> Self {
-        Self::new()
     }
 }

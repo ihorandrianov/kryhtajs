@@ -146,21 +146,6 @@ impl Checker<'_> {
                 let elems = self.elements(elems, |_| item.clone(), fits, bound)?;
                 Some(exhaustiveness::Pattern::Array(elems))
             }
-            Pattern::Object {
-                fields_start,
-                fields_count,
-            } => {
-                if self.solver.resolve(subject) != Type::Error {
-                    self.unsupported(span, "object patterns are");
-                }
-                for field in self
-                    .arena
-                    .get_pattern_field_list(fields_start, fields_count)
-                {
-                    self.pattern(field.pattern, &Type::Error, bound);
-                }
-                None
-            }
             Pattern::Struct {
                 fields_start,
                 fields_count,

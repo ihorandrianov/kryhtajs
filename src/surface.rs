@@ -162,7 +162,7 @@ pub struct ExprInfo {
 pub enum ExprDetail {
     None,
     /// A name that is part of the expression and no operand of it: the
-    /// property of `a.b`, the last name of a path, the effect of a `perform`,
+    /// field of `a.b`, the last name of a path, the effect of a `perform`,
     /// the variable of a `for`, the parameter of a handler's `return` clause.
     Name(Span),
     /// `None` leaves the return type to inference.

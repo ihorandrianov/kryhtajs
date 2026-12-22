@@ -43,7 +43,7 @@ pub enum RunOutcome {
 pub enum HostValue {
     /// `()`. The runtime has no null. A host whose data holds a JSON null
     /// decides what to send: `Unit` when the null only means "nothing",
-    /// or a shape the program can match, such as an object without the key.
+    /// or `Option::None` when the value is absent.
     Unit,
     Bool(bool),
     Int(i64),
@@ -52,7 +52,6 @@ pub enum HostValue {
     Array(Vec<HostValue>),
     /// The empty tuple is `()`, so the runtime reads it as `Unit`.
     Tuple(Vec<HostValue>),
-    Object(Vec<(String, HostValue)>),
     /// The fields can come in any order. The runtime sends them in declaration
     /// order.
     Struct {
@@ -123,7 +122,6 @@ fn convert_out(interp: &CEKH, v: JSValue, visiting: &mut HashSet<ObjId>) -> Resu
         }
         JSValue::Array(id)
         | JSValue::Tuple(id)
-        | JSValue::Object(id)
         | JSValue::Struct(id)
         | JSValue::Enum(id)
         | JSValue::Map(id) => id,
@@ -137,7 +135,7 @@ fn convert_out(interp: &CEKH, v: JSValue, visiting: &mut HashSet<ObjId>) -> Resu
         }
     };
     if !visiting.insert(id) {
-        return Err(fault("cyclic object cannot cross"));
+        return Err(fault("a value inside itself (cyclic) cannot cross"));
     }
     let obj = interp
         .objects
@@ -194,18 +192,7 @@ fn convert_out(interp: &CEKH, v: JSValue, visiting: &mut HashSet<ObjId>) -> Resu
                 })
                 .collect::<Result<_>>()?,
         ),
-        ObjectKind::Ordinary => {
-            let mut pairs = Vec::with_capacity(obj.properties.len());
-            for (key, prop) in &obj.properties {
-                let name = interp.strings.get(*key).unwrap_or("").to_string();
-                pairs.push((name, convert_out(interp, prop.value, visiting)?));
-            }
-            // HashMap iteration order is nondeterministic; the replay
-            // log needs byte-stable host values, so sort by key.
-            pairs.sort_by(|a, b| a.0.cmp(&b.0));
-            HostValue::Object(pairs)
-        }
-        ObjectKind::Function(_) | ObjectKind::BoundFunction(_) => {
+        ObjectKind::Function(_) => {
             return Err(fault("cannot convert a function to a host value"));
         }
     };
@@ -260,7 +247,6 @@ fn check_in(interp: &CEKH, value: &HostValue, depth: usize) -> Result<()> {
         | HostValue::Float(_)
         | HostValue::Str(_) => return Ok(()),
         HostValue::Array(items) | HostValue::Tuple(items) => items.iter().collect(),
-        HostValue::Object(pairs) => pairs.iter().map(|(_, value)| value).collect(),
         HostValue::Struct { name, fields } => find_struct(interp, name, fields)?.1,
         HostValue::Enum {
             name,
@@ -381,11 +367,7 @@ pub fn from_host_value(interp: &mut CEKH, hv: &HostValue) -> Result<JSValue> {
         HostValue::Str(s) => JSValue::String(interp.strings.intern(s)),
         HostValue::Array(items) => {
             let elements = convert_all_in(interp, items)?;
-            let mut obj = Object::array();
-            if let ObjectKind::Array(data) = &mut obj.kind {
-                data.elements = elements;
-            }
-            let id = interp.objects.alloc(obj);
+            let id = interp.objects.alloc(Object::array(elements));
             JSValue::Array(ObjId(id.index() as u32))
         }
         HostValue::Tuple(items) if items.is_empty() => JSValue::Unit,
@@ -393,15 +375,6 @@ pub fn from_host_value(interp: &mut CEKH, hv: &HostValue) -> Result<JSValue> {
             let elements = convert_all_in(interp, items)?;
             let id = interp.objects.alloc(Object::tuple(elements));
             JSValue::Tuple(ObjId(id.index() as u32))
-        }
-        HostValue::Object(pairs) => {
-            let mut obj = Object::new();
-            for (name, value) in pairs {
-                let value = from_host_value(interp, value)?;
-                obj.set(interp.strings.intern(name), value);
-            }
-            let id = interp.objects.alloc(obj);
-            JSValue::Object(ObjId(id.index() as u32))
         }
         HostValue::Struct { name, fields } => {
             let (def, values) = find_struct(interp, name, fields)?;

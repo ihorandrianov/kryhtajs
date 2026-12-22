@@ -364,7 +364,6 @@ fn a_brace_without_a_name_opens_a_block() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_brace_without_a_name_is_no_struct() {
     let literal = "a struct literal is written `Point { x: 1 }`";
     let pattern = "a struct pattern is written `Point { x }`";

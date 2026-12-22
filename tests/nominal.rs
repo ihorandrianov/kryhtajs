@@ -311,7 +311,7 @@ fn a_field_is_written_only_if_it_is_mut() {
             "let c = Counter { name: \"a\", count: 1 }; c.size",
             "`Counter` has no field `size`",
         ),
-        ("Shape::Circle(1).r", "enum has no property `r`"),
+        ("Shape::Circle(1).r", "enum has no field `r`"),
     ] {
         assert_eq!(fault(&format!("{SHAPES} {source}")), expected, "{source}");
     }

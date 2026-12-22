@@ -268,7 +268,6 @@ pub(crate) fn host_value_bit_eq(a: &HostValue, b: &HostValue) -> bool {
         | (HostValue::Tuple(xs), HostValue::Tuple(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| host_value_bit_eq(x, y))
         }
-        (HostValue::Object(xs), HostValue::Object(ys)) => entries_bit_eq(xs, ys),
         (
             HostValue::Struct { name, fields },
             HostValue::Struct {
@@ -574,7 +573,7 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::HostValue;
+    use crate::host::{HostKey, HostValue};
 
     fn sample_answer() -> LogEvent {
         LogEvent::HostAnswer {
@@ -584,7 +583,7 @@ mod tests {
                 HostValue::Str("q".to_string()),
                 HostValue::Array(vec![HostValue::Float(f64::NAN)]),
             ],
-            answer: HostValue::Object(vec![("ok".to_string(), HostValue::Int(1))]),
+            answer: HostValue::Map(vec![(HostKey::Str("ok".to_string()), HostValue::Int(1))]),
         }
     }
 
@@ -688,14 +687,32 @@ mod tests {
         assert!(host_value_bit_eq(&Float(f64::NAN), &Float(f64::NAN)));
         assert!(!host_value_bit_eq(&Float(0.0), &Float(-0.0)));
         assert!(!host_value_bit_eq(&Int(1), &Float(1.0)));
-        assert!(host_value_bit_eq(
-            &Object(vec![("a".to_string(), Unit)]),
-            &Object(vec![("a".to_string(), Unit)])
-        ));
-        assert!(!host_value_bit_eq(
-            &Object(vec![("a".to_string(), Unit)]),
-            &Object(vec![("b".to_string(), Unit)])
-        ));
+        let named = |name: &str| vec![("f".to_string(), Str(name.to_string()))];
+        let structure = |field| Struct {
+            name: "S".to_string(),
+            fields: named(field),
+        };
+        let variant = |payload| Enum {
+            name: "E".to_string(),
+            variant: "V".to_string(),
+            payload,
+        };
+        let values = [
+            structure("a"),
+            structure("b"),
+            variant(HostPayload::Unit),
+            variant(HostPayload::Tuple(vec![Int(1)])),
+            variant(HostPayload::Tuple(vec![Float(1.0)])),
+            variant(HostPayload::Struct(named("a"))),
+            Map(vec![(HostKey::Int(1), Unit)]),
+            Map(vec![(HostKey::Int(2), Unit)]),
+            Map(vec![(HostKey::Int(1), Bool(true))]),
+        ];
+        for (i, a) in values.iter().enumerate() {
+            for (j, b) in values.iter().enumerate() {
+                assert_eq!(host_value_bit_eq(a, b), i == j, "{a:?} and {b:?}");
+            }
+        }
     }
 
     use crate::runtime::Runtime;

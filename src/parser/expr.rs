@@ -195,12 +195,12 @@ impl Parser<'_> {
                 if matches!(self.current, Token::Int(_) | Token::Float(_)) {
                     return Err(self.error("a tuple has no fields, take it apart with `match`"));
                 }
-                let property = self.name("a property name")?;
+                let field = self.name("a field name")?;
                 let member = Expr::Member {
                     object: expr,
-                    property: property.id,
+                    field: field.id,
                 };
-                expr = self.add_expr_with(start, member, ExprDetail::Name(property.span));
+                expr = self.add_expr_with(start, member, ExprDetail::Name(field.span));
             } else {
                 return Ok(expr);
             }
@@ -230,7 +230,6 @@ impl Parser<'_> {
             Token::Identifier(_) => return self.name_or_path(),
             Token::LParen => return self.parenthesized(),
             Token::LBracket => return self.array(),
-            Token::LBrace => return self.object(),
             Token::Pipe | Token::PipePipe => return self.closure(),
             Token::Handler => return self.handler_value(),
             Token::Perform => return self.perform(),
@@ -246,7 +245,7 @@ impl Parser<'_> {
     /// The expressions that end in a block, if one is next.
     fn block_like(&mut self) -> Result<Option<ExprId>> {
         Ok(Some(match &self.current {
-            Token::LBrace if !self.at_object()? => self.block()?,
+            Token::LBrace => self.block()?,
             Token::If => self.if_expr()?,
             Token::Match => self.match_expr()?,
             Token::While => self.while_expr()?,
@@ -254,15 +253,6 @@ impl Parser<'_> {
             Token::Handle => self.handle_expr()?,
             _ => return Ok(None),
         }))
-    }
-
-    /// Whether the brace that is next opens an object: a key and a colon
-    /// follow it. An empty pair of braces is a block.
-    fn at_object(&self) -> Result<bool> {
-        let mut ahead = self.lexer.clone();
-        let (key, _) = ahead.next_token()?;
-        Ok(matches!(key, Token::Identifier(_) | Token::String(_))
-            && ahead.next_token()?.0 == Token::Colon)
     }
 
     pub(super) fn block(&mut self) -> Result<ExprId> {
@@ -378,30 +368,6 @@ impl Parser<'_> {
         Ok(self.add_expr(start, array))
     }
 
-    fn object(&mut self) -> Result<ExprId> {
-        let start = self.here();
-        let (props_start, props_count) =
-            self.props("an object literal holds at most 65535 fields")?;
-        let object = Expr::Object {
-            props_start,
-            props_count,
-        };
-        Ok(self.add_expr(start, object))
-    }
-
-    /// `{ key: value, .. }`, as a list in the arena.
-    fn props(&mut self, too_long: &'static str) -> Result<(u32, u16)> {
-        self.expect(&Token::LBrace, "{")?;
-        let props = self.within(Context::enter_brackets, |parser| {
-            parser.comma_list(&Token::RBrace, "}", |parser| {
-                let key = parser.key()?;
-                parser.expect(&Token::Colon, ":")?;
-                Ok((key, parser.expression()?))
-            })
-        })?;
-        self.push_props(props, too_long)
-    }
-
     fn push_props(
         &mut self,
         props: Vec<(Name, ExprId)>,
@@ -414,18 +380,6 @@ impl Parser<'_> {
             self.surface.add_prop_key(index, key.span);
         }
         Ok((start, count))
-    }
-
-    /// The key of an object literal or pattern: a name or a string.
-    pub(super) fn key(&mut self) -> Result<Name> {
-        let Token::String(text) = self.current else {
-            return self.name("a property name");
-        };
-        self.advance()?;
-        Ok(Name {
-            id: self.strings.intern(text),
-            span: self.previous_span,
-        })
     }
 
     fn closure(&mut self) -> Result<ExprId> {

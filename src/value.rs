@@ -31,7 +31,6 @@ pub enum JSValue {
     Int(i64),
     Float(f64),
     String(StrId),
-    Object(ObjId),
     Function(ObjId),
     /// A builtin function, such as `Math::floor`.
     Native(NativeFn),
@@ -54,7 +53,6 @@ pub(crate) enum Kind {
     I64,
     F64,
     String,
-    Object,
     Array,
     Tuple,
     Struct,
@@ -70,8 +68,7 @@ impl Kind {
     pub(crate) fn is_primitive(self) -> bool {
         match self {
             Kind::Unit | Kind::Boolean | Kind::I64 | Kind::F64 | Kind::String => true,
-            Kind::Object
-            | Kind::Array
+            Kind::Array
             | Kind::Tuple
             | Kind::Struct
             | Kind::Enum
@@ -91,7 +88,6 @@ impl fmt::Display for Kind {
             Kind::I64 => "i64",
             Kind::F64 => "f64",
             Kind::String => "string",
-            Kind::Object => "object",
             Kind::Array => "array",
             Kind::Tuple => "tuple",
             Kind::Struct => "struct",
@@ -112,7 +108,6 @@ impl JSValue {
             JSValue::Int(_) => Kind::I64,
             JSValue::Float(_) => Kind::F64,
             JSValue::String(_) => Kind::String,
-            JSValue::Object(_) => Kind::Object,
             JSValue::Array(_) => Kind::Array,
             JSValue::Tuple(_) => Kind::Tuple,
             JSValue::Struct(_) => Kind::Struct,
@@ -126,8 +121,7 @@ impl JSValue {
 
     pub fn as_object(&self) -> Option<ObjId> {
         match self {
-            JSValue::Object(id)
-            | JSValue::Array(id)
+            JSValue::Array(id)
             | JSValue::Tuple(id)
             | JSValue::Struct(id)
             | JSValue::Enum(id)

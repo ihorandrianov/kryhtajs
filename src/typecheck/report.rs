@@ -27,7 +27,7 @@ impl Checker<'_> {
         self.names().of(&self.solver.zonk(ty)).to_string()
     }
 
-    /// `what` is a plural or singular with its verb, as in "object literals are".
+    /// `what` is a plural or singular with its verb, as in "struct literals are".
     pub(super) fn unsupported(&mut self, span: Span, what: &str) -> Type {
         self.report(Diagnostic::new(
             Code::NotSupported,

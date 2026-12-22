@@ -31,7 +31,11 @@ impl Parser<'_> {
             Token::Identifier(_) => return self.name_pattern(),
             Token::LParen => return self.parenthesized_pattern(),
             Token::LBracket => return self.array_pattern(),
-            Token::LBrace => return self.object_pattern(),
+            Token::LBrace => {
+                return Err(self.expected(
+                    "a pattern, where a struct pattern is written `Point { x }`",
+                ));
+            }
             _ => return Err(self.expected("a pattern")),
         };
         self.advance()?;
@@ -197,28 +201,5 @@ impl Parser<'_> {
             self.arena.push_pattern_list(pattern);
         }
         Ok((start, count))
-    }
-
-    /// `{ key, other: pattern }`. A key alone binds its own name.
-    fn object_pattern(&mut self) -> Result<PatternId> {
-        let start = self.here();
-        self.advance()?;
-        let fields = self.comma_list(&Token::RBrace, "}", |parser| {
-            let field_start = parser.here();
-            let key = parser.key()?;
-            let pattern = if parser.eat(&Token::Colon)? {
-                parser.pattern()?
-            } else {
-                parser.add_pattern(field_start, Pattern::Var(key.id))
-            };
-            Ok((key, pattern))
-        })?;
-        let (fields_start, fields_count) =
-            self.push_pattern_fields(fields, "an object pattern holds at most 65535 fields")?;
-        let object = Pattern::Object {
-            fields_start,
-            fields_count,
-        };
-        Ok(self.add_pattern(start, object))
     }
 }

@@ -116,9 +116,9 @@ fn a_tuple_pattern_matches_by_length_and_elements() {
 }
 
 #[test]
-fn a_tuple_has_no_properties_and_no_index() {
+fn a_tuple_has_no_fields_and_no_index() {
     assert_eq!(fault("(1, 2)[0]"), "cannot index tuple");
-    assert_eq!(fault("(1, 2).length"), "tuple has no property `length`");
+    assert_eq!(fault("(1, 2).length"), "tuple has no field `length`");
 }
 
 #[test]

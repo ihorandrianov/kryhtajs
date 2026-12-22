@@ -979,23 +979,23 @@ fn let_without_an_initializer_is_a_syntax_error() {
 }
 
 #[test]
-fn reading_a_missing_property_faults_naming_it() {
+fn reading_a_missing_field_faults_naming_it() {
     assert_faults_with(&[
         (
             "struct S { a: i64 } let s = S { a: 1 }; s.b",
             "`S` has no field `b`",
         ),
-        ("let a = [1]; a.first", "no property `first`"),
+        ("let a = [1]; a.first", "no field `first`"),
     ]);
 }
 
 #[test]
-fn reading_a_property_of_a_non_object_faults() {
+fn only_a_struct_has_fields() {
     assert_faults_with(&[
-        ("let n = 5; n.x", "i64 has no property `x`"),
-        ("true.x", "boolean has no property `x`"),
-        ("().x", "unit has no property `x`"),
-        ("\"abc\".x", "string has no property `x`"),
+        ("let n = 5; n.x", "i64 has no field `x`"),
+        ("true.x", "boolean has no field `x`"),
+        ("().x", "unit has no field `x`"),
+        ("\"abc\".x", "string has no field `x`"),
     ]);
 }
 
@@ -1059,17 +1059,17 @@ fn only_an_array_can_be_indexed() {
 }
 
 #[test]
-fn arrays_have_no_named_properties() {
+fn an_array_has_no_fields() {
     assert_faults_with(&[
         (
             "let a = [1]; a.foo = 2",
-            "cannot set property `foo` of an array",
+            "array has no field `foo`",
         ),
         (
             "let a = [1, 2]; a.length = 0",
-            "cannot set property `length` of an array",
+            "array has no field `length`",
         ),
-        ("let a = [1]; a.foo", "array has no property `foo`"),
+        ("let a = [1]; a.foo", "array has no field `foo`"),
     ]);
 }
 
@@ -1088,15 +1088,15 @@ fn unary_bitwise_not_is_a_syntax_error() {
 }
 
 #[test]
-fn writing_a_property_of_a_function_faults() {
+fn a_function_has_no_fields() {
     assert_faults_with(&[
         (
             "fn f() { 1; } f.x = 1",
-            "cannot set property `x` of a function",
+            "function has no field `x`",
         ),
         (
             "let g = || 1; g[\"y\"] = 2",
-            "cannot set property `y` of a function",
+            "cannot index function",
         ),
     ]);
 }

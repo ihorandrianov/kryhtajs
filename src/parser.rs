@@ -369,6 +369,9 @@ impl<'a> Parser<'a> {
                 let ended = self.eat(&Token::Semicolon)?;
                 if !ended && !ends_in_block {
                     return Err(match close {
+                        Token::RBrace if self.check(&Token::Colon) => self.error(
+                            "expected `;` or `}`, found `:`, a struct literal is written `Point { x: 1 }`",
+                        ),
                         Token::RBrace => self.expected("`;` or `}`"),
                         _ => self.expected("`;`"),
                     });

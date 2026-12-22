@@ -76,9 +76,9 @@ pub enum Kont {
         k: ContId,
     },
 
-    //Property/Index Access    /// obj.prop - have obj, access property
+    /// `a.field` - have the value of `a`
     MemberK {
-        property: StrId,
+        field: StrId,
         k: ContId,
     },
 
@@ -104,7 +104,7 @@ pub enum Kont {
 
     /// obj.prop = expr - evaluating obj
     AssignMemberObjK {
-        property: StrId,
+        field: StrId,
         value: ExprId,
         env: EnvId,
         k: ContId,
@@ -113,7 +113,7 @@ pub enum Kont {
     /// obj.prop = expr - have obj, evaluating value
     AssignMemberValK {
         obj: JSValue,
-        property: StrId,
+        field: StrId,
         k: ContId,
     },
 
@@ -267,16 +267,6 @@ pub enum Kont {
         k: ContId,
     },
 
-    /// Object literal - evaluating property values
-    ObjectK {
-        done: Vec<(StrId, JSValue)>,
-        props_start: u32,
-        props_idx: u16,
-        props_count: u16,
-        env: EnvId,
-        k: ContId,
-    },
-
     /// Struct literal - evaluating field values, in the order they are written
     StructK {
         record: RecordId,
@@ -385,7 +375,6 @@ impl Kont {
             | Kont::ReturnK { k, .. }
             | Kont::ReturnExprK { k, .. }
             | Kont::SequenceK { k, .. }
-            | Kont::ObjectK { k, .. }
             | Kont::StructK { k, .. }
             | Kont::LetK { k, .. }
             | Kont::BlockK { k, .. }

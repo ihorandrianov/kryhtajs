@@ -52,11 +52,6 @@ pub enum Pattern {
     Array { elems_start: u32, elems_count: u16 },
     /// Tuple destructuring: (a, b)
     Tuple { elems_start: u32, elems_count: u16 },
-    /// Object destructuring: {x, y: pat}
-    Object {
-        fields_start: u32,
-        fields_count: u16,
-    },
     /// `Point { x, y: p }`, `Shape::Rect { w, .. }`
     Struct {
         /// The enum, if the pattern is of a variant.
@@ -82,7 +77,7 @@ impl Default for Pattern {
     }
 }
 
-/// Object pattern field: key: pattern or shorthand key
+/// `key: pattern`, or `key` alone, in a struct pattern
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PatternField {
     pub key: StrId,
@@ -202,7 +197,7 @@ pub enum Expr {
     },
     Member {
         object: ExprId,
-        property: StrId,
+        field: StrId,
     },
     Index {
         object: ExprId,
@@ -221,10 +216,6 @@ pub enum Expr {
     Tuple {
         elems_start: u32,
         elems_count: u16,
-    },
-    Object {
-        props_start: u32,
-        props_count: u16,
     },
     /// `Point { x: 1 }`. The head is an `Identifier` or a `Path`.
     Struct {

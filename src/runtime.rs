@@ -920,7 +920,7 @@ impl Runtime {
         // queue drains; if the args were left as JSValue and converted
         // later, a shared arg object mutated by a sibling after this block
         // would change the host-visible call, and a sibling adding a
-        // function property to it would turn draining itself into a
+        // function to it would turn draining itself into a
         // fallible operation that could wedge the whole run.
         let mut host_args = Vec::with_capacity(args.len());
         for arg in args {

@@ -167,8 +167,7 @@ impl GC {
             JSValue::String(str_id) => {
                 self.mark_string(str_id, interpreter);
             }
-            JSValue::Object(obj_id)
-            | JSValue::Array(obj_id)
+            JSValue::Array(obj_id)
             | JSValue::Tuple(obj_id)
             | JSValue::Struct(obj_id)
             | JSValue::Enum(obj_id)
@@ -356,16 +355,6 @@ impl GC {
                 self.work_list.push(WorkItem::Cont(k));
             }
 
-            Kont::ObjectK { done, env, k, .. } => {
-                self.live_cost += crate::heap::PER_ENTRY * done.len() as u64;
-                for (key, v) in done {
-                    self.work_list.push(WorkItem::Value(JSValue::String(key)));
-                    self.work_list.push(WorkItem::Value(v));
-                }
-                self.work_list.push(WorkItem::Env(env));
-                self.work_list.push(WorkItem::Cont(k));
-            }
-
             Kont::LetK { env, k, .. } => {
                 self.work_list.push(WorkItem::Env(env));
                 self.work_list.push(WorkItem::Cont(k));
@@ -425,26 +414,18 @@ impl GC {
             return;
         };
 
-        // Collect values to trace (to avoid borrow issues)
-        let prop_values: Vec<JSValue> = obj.properties.values().map(|p| p.value).collect();
-        let prop_keys: Vec<StrId> = obj.properties.keys().copied().collect();
-        let prototype = obj.prototype;
-
-        self.live_cost +=
-            crate::heap::OBJECT_BASE + crate::heap::PER_ENTRY * obj.properties.len() as u64;
-
         use crate::object::ObjectKind;
+        self.live_cost += crate::heap::OBJECT_BASE;
         self.live_cost += match &obj.kind {
             ObjectKind::Array(arr) => crate::heap::PER_ENTRY * arr.elements.len() as u64,
             ObjectKind::Tuple(elements) => crate::heap::PER_ENTRY * elements.len() as u64,
             ObjectKind::Struct(data) => crate::heap::PER_ENTRY * data.fields.len() as u64,
             ObjectKind::Enum(data) => crate::heap::PER_ENTRY * data.payload.len() as u64,
             ObjectKind::Map(data) => 2 * crate::heap::PER_ENTRY * data.len() as u64,
-            ObjectKind::BoundFunction(b) => crate::heap::PER_ENTRY * b.bound_args.len() as u64,
-            _ => 0,
+            ObjectKind::Function(_) => 0,
         };
-        let kind_data: Vec<WorkItem> = match &obj.kind {
-            ObjectKind::Ordinary => vec![],
+        // Collected first, because `obj` borrows the interpreter.
+        let inner: Vec<WorkItem> = match &obj.kind {
             ObjectKind::Array(arr) => arr.elements.iter().map(|v| WorkItem::Value(*v)).collect(),
             ObjectKind::Tuple(elements) => elements.iter().map(|v| WorkItem::Value(*v)).collect(),
             ObjectKind::Struct(data) => data.fields.iter().map(|v| WorkItem::Value(*v)).collect(),
@@ -457,31 +438,8 @@ impl GC {
             ObjectKind::Function(func) => {
                 vec![WorkItem::Env(func.env)]
             }
-            ObjectKind::BoundFunction(bound) => {
-                let mut items = vec![
-                    WorkItem::Value(JSValue::Function(bound.target)),
-                    WorkItem::Value(bound.this_arg),
-                ];
-                for arg in &bound.bound_args {
-                    items.push(WorkItem::Value(*arg));
-                }
-                items
-            }
         };
-
-        // Now push to worklist (no more borrow on interpreter)
-        for v in prop_values {
-            self.work_list.push(WorkItem::Value(v));
-        }
-        for k in prop_keys {
-            self.work_list.push(WorkItem::Value(JSValue::String(k)));
-        }
-        if let Some(proto) = prototype {
-            self.work_list.push(WorkItem::Value(JSValue::Object(proto)));
-        }
-        for item in kind_data {
-            self.work_list.push(item);
-        }
+        self.work_list.extend(inner);
     }
 
     fn trace_handler(&mut self, handler_id: HandlerId, interpreter: &mut CEKH) {

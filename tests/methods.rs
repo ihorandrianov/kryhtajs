@@ -72,12 +72,12 @@ fn a_method_call_faults_on_a_wrong_name_or_argument_count() {
 }
 
 #[test]
-fn a_method_is_not_a_property() {
+fn a_method_is_not_a_field() {
     assert_faults(&[
-        ("[1].length", "array has no property `length`"),
-        ("\"abc\".length", "string has no property `length`"),
-        ("[1].len", "array has no property `len`"),
-        ("[1].push", "array has no property `push`"),
+        ("[1].length", "array has no field `length`"),
+        ("\"abc\".length", "string has no field `length`"),
+        ("[1].len", "array has no field `len`"),
+        ("[1].push", "array has no field `push`"),
     ]);
 }
 

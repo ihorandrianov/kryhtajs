@@ -183,9 +183,9 @@ impl<'p> Checker<'p> {
                 let args = self.arena.get_expr_list(args_start, args_count);
                 self.call(id, callee, args)
             }
-            Expr::Member { object, property } => {
+            Expr::Member { object, field } => {
                 let ty = self.infer(object);
-                self.field(id, &ty, property)
+                self.field(id, &ty, field)
             }
             Expr::Index { object, index } => self.index(object, index),
             Expr::Assign { target, value } => self.assign(target, value),
@@ -203,19 +203,12 @@ impl<'p> Checker<'p> {
                 let elems = self.arena.get_expr_list(elems_start, elems_count);
                 Type::Tuple(elems.iter().map(|elem| self.infer(*elem)).collect())
             }
-            Expr::Object {
-                props_start,
-                props_count,
-            } => {
-                self.properties(props_start, props_count);
-                self.unsupported(self.span(id), "object literals are")
-            }
             Expr::Struct {
                 head,
                 props_start,
                 props_count,
             } => {
-                self.properties(props_start, props_count);
+                self.field_values(props_start, props_count);
                 self.struct_literal(id, head)
             }
             Expr::Closure {
@@ -363,7 +356,7 @@ impl<'p> Checker<'p> {
         Type::vec(item)
     }
 
-    fn properties(&mut self, start: u32, count: u16) {
+    fn field_values(&mut self, start: u32, count: u16) {
         for entry in self.arena.get_prop_list(start, count) {
             self.infer_misplaced(entry.value);
         }
@@ -413,10 +406,10 @@ impl<'p> Checker<'p> {
         item
     }
 
-    /// `object.property` without a call.
-    fn field(&mut self, id: ExprId, ty: &Type, property: StrId) -> Type {
+    /// `object.field` without a call.
+    fn field(&mut self, id: ExprId, ty: &Type, field: StrId) -> Type {
         let ty = self.solver.resolve(ty);
-        let name = self.text(property);
+        let name = self.text(field);
         let span = self.name_span(id);
         match &ty {
             Type::Error | Type::Never => ty,
@@ -788,8 +781,8 @@ impl<'p> Checker<'p> {
     }
 
     fn call(&mut self, id: ExprId, callee: ExprId, args: &[ExprId]) -> Type {
-        if let Expr::Member { object, property } = self.expr(callee) {
-            return self.method_call(id, callee, object, property, args);
+        if let Expr::Member { object, field } = self.expr(callee) {
+            return self.method_call(id, callee, object, field, args);
         }
         let ty = self.infer(callee);
         let function = match self.solver.resolve(&ty) {
@@ -889,12 +882,12 @@ impl<'p> Checker<'p> {
         id: ExprId,
         callee: ExprId,
         object: ExprId,
-        property: StrId,
+        field: StrId,
         args: &[ExprId],
     ) -> Type {
         let receiver = self.infer(object);
         let receiver = self.solver.resolve(&receiver);
-        let name = self.text(property);
+        let name = self.text(field);
         let known = match &receiver {
             Type::Error | Type::Never => receiver.clone(),
             Type::Var(_) => {

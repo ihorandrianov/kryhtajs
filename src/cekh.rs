@@ -23,7 +23,7 @@ use crate::env::{EnvArena, EnvId};
 use crate::error::{FaultKind, JSError, Result};
 use crate::map::{MapData, MapKey};
 use crate::object::{
-    ArrayData, EnumData, FunctionData, Object, ObjectKind, Property, StructData,
+    EnumData, FunctionData, Object, ObjectKind, StructData,
 };
 use crate::runtime::Outcome;
 use crate::string_pool::{StrId, StringPool};
@@ -274,10 +274,10 @@ impl CEKH {
                 }
             }
 
-            Expr::Member { object, property } => {
+            Expr::Member { object, field } => {
                 self.control = Control::Expr(object);
                 self.cont = self.conts.alloc(Kont::MemberK {
-                    property,
+                    field,
                     k: self.cont,
                 });
             }
@@ -302,10 +302,10 @@ impl CEKH {
                                 k: self.cont,
                             });
                         }
-                        Expr::Member { object, property } => {
+                        Expr::Member { object, field } => {
                             self.control = Control::Expr(object);
                             self.cont = self.conts.alloc(Kont::AssignMemberObjK {
-                                property,
+                                field,
                                 value,
                                 env: self.env,
                                 k: self.cont,
@@ -440,8 +440,7 @@ impl CEKH {
                 elems_count,
             } => {
                 if elems_count == 0 {
-                    let arr_obj = Object::array();
-                    let arr_id = self.objects.alloc(arr_obj);
+                    let arr_id = self.objects.alloc(Object::array(Vec::new()));
                     self.control = Control::Value(JSValue::Array(ObjId(arr_id.index() as u32)));
                 } else {
                     self.start_sequence(SequenceKind::Array, elems_start, elems_count, ast);
@@ -452,28 +451,6 @@ impl CEKH {
                 elems_start,
                 elems_count,
             } => self.start_sequence(SequenceKind::Tuple, elems_start, elems_count, ast),
-
-            Expr::Object {
-                props_start,
-                props_count,
-            } => {
-                if props_count == 0 {
-                    let obj = Object::new();
-                    let obj_id = self.objects.alloc(obj);
-                    self.control = Control::Value(JSValue::Object(ObjId(obj_id.index() as u32)));
-                } else {
-                    let props = ast.get_prop_list(props_start, props_count);
-                    self.control = Control::Expr(props[0].value);
-                    self.cont = self.conts.alloc(Kont::ObjectK {
-                        done: Vec::new(),
-                        props_start,
-                        props_idx: 1,
-                        props_count,
-                        env: self.env,
-                        k: self.cont,
-                    });
-                }
-            }
 
             Expr::Call {
                 callee,
@@ -488,10 +465,10 @@ impl CEKH {
                     return self.start_args(constructor, (args_start, args_count), env, k, ast);
                 }
                 let (operand, frame) = match callee_expr {
-                    Some(Expr::Member { object, property }) => (
+                    Some(Expr::Member { object, field }) => (
                         object,
                         Kont::ReceiverK {
-                            name: property,
+                            name: field,
                             args_start,
                             args_count,
                             env,
@@ -821,8 +798,8 @@ impl CEKH {
                 self.short_circuit(BinaryOp::Or, val, right, env, k)?;
             }
 
-            Kont::MemberK { property, k } => {
-                let result = self.get_property(val, property)?;
+            Kont::MemberK { field, k } => {
+                let result = self.get_field(val, field)?;
                 self.control = Control::Value(result);
                 self.cont = k;
             }
@@ -848,7 +825,7 @@ impl CEKH {
             }
 
             Kont::AssignMemberObjK {
-                property,
+                field,
                 value,
                 env,
                 k,
@@ -857,13 +834,13 @@ impl CEKH {
                 self.env = env;
                 self.cont = self.conts.alloc(Kont::AssignMemberValK {
                     obj: val,
-                    property,
+                    field,
                     k,
                 });
             }
 
-            Kont::AssignMemberValK { obj, property, k } => {
-                self.set_property(obj, property, val)?;
+            Kont::AssignMemberValK { obj, field, k } => {
+                self.set_field(obj, field, val)?;
                 self.control = Control::Value(JSValue::Unit);
                 self.cont = k;
             }
@@ -1089,11 +1066,7 @@ impl CEKH {
                     self.growth_bytes += crate::heap::PER_ENTRY * done.len() as u64;
                     self.control = Control::Value(match kind {
                         SequenceKind::Array => {
-                            let mut arr_obj = Object::array();
-                            if let ObjectKind::Array(ref mut data) = arr_obj.kind {
-                                data.elements = done;
-                            }
-                            let arr_id = self.objects.alloc(arr_obj);
+                            let arr_id = self.objects.alloc(Object::array(done));
                             JSValue::Array(ObjId(arr_id.index() as u32))
                         }
                         SequenceKind::Tuple => {
@@ -1112,40 +1085,6 @@ impl CEKH {
                         elems_start,
                         elems_idx: elems_idx + 1,
                         elems_count,
-                        env,
-                        k,
-                    });
-                }
-            }
-
-            Kont::ObjectK {
-                mut done,
-                props_start,
-                props_idx,
-                props_count,
-                env,
-                k,
-            } => {
-                let props = ast.get_prop_list(props_start, props_count);
-                let key = props[props_idx as usize - 1].key;
-                done.push((key, val));
-
-                if props_idx >= props_count {
-                    let mut obj = Object::new();
-                    for (key, value) in done {
-                        obj.properties.insert(key, Property::value(value));
-                    }
-                    let obj_id = self.objects.alloc(obj);
-                    self.control = Control::Value(JSValue::Object(ObjId(obj_id.index() as u32)));
-                    self.cont = k;
-                } else {
-                    self.control = Control::Expr(props[props_idx as usize].value);
-                    self.env = env;
-                    self.cont = self.conts.alloc(Kont::ObjectK {
-                        done,
-                        props_start,
-                        props_idx: props_idx + 1,
-                        props_count,
                         env,
                         k,
                     });
@@ -1369,8 +1308,8 @@ impl CEKH {
     /// What `receiver.name(..)` calls: the function in a field of a struct, or
     /// a builtin method of any other value.
     fn member_callee(&self, receiver: JSValue, name: StrId) -> Result<Callee> {
-        if let JSValue::Object(_) | JSValue::Struct(_) = receiver {
-            return self.get_property(receiver, name).map(Callee::Value);
+        if let JSValue::Struct(_) = receiver {
+            return self.get_field(receiver, name).map(Callee::Value);
         }
         Method::lookup(receiver.kind(), self.name_text(name))
             .map(|method| Callee::Method { receiver, method })
@@ -1460,9 +1399,7 @@ impl CEKH {
             (Method::Keys, JSValue::Map(id)) => {
                 let keys: Vec<JSValue> = self.map_data(id)?.iter().map(|(key, _)| key.value()).collect();
                 self.growth_bytes += crate::heap::PER_ENTRY * keys.len() as u64;
-                let mut array = Object::array();
-                array.kind = ObjectKind::Array(ArrayData { elements: keys });
-                Ok(JSValue::Array(self.alloc_object(array)))
+                Ok(JSValue::Array(self.alloc_object(Object::array(keys))))
             }
             _ => Err(JSError::InternalError("a method of another kind of value")),
         }
@@ -1945,26 +1882,22 @@ impl CEKH {
         })
     }
 
-    fn get_property(&self, obj: JSValue, property: StrId) -> Result<JSValue> {
-        if let JSValue::Struct(id) = obj {
-            let (_, slot) = self.field_slot(id, property)?;
-            return Ok(self.struct_data(id)?.fields[slot]);
-        }
-        let JSValue::Object(id) = obj else {
-            return Err(self.property_fault(obj, property));
+    fn get_field(&self, value: JSValue, name: StrId) -> Result<JSValue> {
+        let JSValue::Struct(id) = value else {
+            return Err(self.no_field_fault(value, name));
         };
-        self.objects
-            .get(id.into_arena_id())
-            .ok_or(JSError::InternalError("Invalid object"))?
-            .get(property)
-            .ok_or_else(|| self.property_fault(obj, property))
+        let (_, slot) = self.field_slot(id, name)?;
+        Ok(self.struct_data(id)?.fields[slot])
     }
 
-    fn property_fault(&self, obj: JSValue, property: StrId) -> JSError {
-        self.name_fault(&format!("{} has no property", obj.kind()), property)
+    fn no_field_fault(&self, value: JSValue, name: StrId) -> JSError {
+        self.name_fault(&format!("{} has no field", value.kind()), name)
     }
 
-    fn set_field(&mut self, id: ObjId, name: StrId, value: JSValue) -> Result<()> {
+    fn set_field(&mut self, target: JSValue, name: StrId, value: JSValue) -> Result<()> {
+        let JSValue::Struct(id) = target else {
+            return Err(self.no_field_fault(target, name));
+        };
         let (def, slot) = self.field_slot(id, name)?;
         if !self.types.fields(def).is_some_and(|fields| fields[slot].mutable) {
             return Err(JSError::Message(format!(
@@ -1980,64 +1913,19 @@ impl CEKH {
         Ok(())
     }
 
-    fn set_property(&mut self, obj: JSValue, property: StrId, value: JSValue) -> Result<()> {
-        if let JSValue::Struct(id) = obj {
-            return self.set_field(id, property, value);
-        }
-        let name = self.strings.get(property).unwrap_or("?");
-        let obj_id = match obj {
-            JSValue::Object(id) => id,
-            JSValue::Array(_) => {
-                return Err(JSError::Message(format!(
-                    "cannot set property `{name}` of an array"
-                )));
-            }
-            JSValue::Function(_) => {
-                return Err(JSError::Message(format!(
-                    "cannot set property `{name}` of a function"
-                )));
-            }
-            _ => return Err(JSError::type_error("Cannot set property of non-object")),
-        };
-
-        let object = self
-            .objects
-            .get_mut(obj_id.into_arena_id())
-            .ok_or(JSError::InternalError("Invalid object"))?;
-        if object
-            .properties
-            .get(&property)
-            .is_some_and(|p| !p.writable)
-        {
-            return Err(JSError::Message(format!(
-                "cannot set read-only property `{name}`"
-            )));
-        }
-        object.set(property, value);
-        Ok(())
-    }
-
     fn get_index(&self, obj: JSValue, key: JSValue) -> Result<JSValue> {
-        let arr_id = match obj {
-            JSValue::Array(id) => id,
-            JSValue::Object(_) | JSValue::Function(_) => {
-                return self.get_property(obj, object_key(key)?);
-            }
-            _ => return Err(index_fault(obj)),
+        let JSValue::Array(id) = obj else {
+            return Err(index_fault(obj));
         };
-        let elements = self.array_elements(arr_id)?;
+        let elements = self.array_elements(id)?;
         Ok(elements[array_slot(key, elements.len())?])
     }
 
     fn set_index(&mut self, obj: JSValue, key: JSValue, value: JSValue) -> Result<()> {
-        let arr_id = match obj {
-            JSValue::Array(id) => id,
-            JSValue::Object(_) | JSValue::Function(_) => {
-                return self.set_property(obj, object_key(key)?, value);
-            }
-            _ => return Err(index_fault(obj)),
+        let JSValue::Array(id) = obj else {
+            return Err(index_fault(obj));
         };
-        let elements = self.array_elements_mut(arr_id)?;
+        let elements = self.array_elements_mut(id)?;
         let slot = array_slot(key, elements.len())?;
         elements[slot] = value;
         Ok(())
@@ -2148,38 +2036,6 @@ impl CEKH {
                 };
                 let patterns = ast.get_pattern_list(elems_start, elems_count);
                 self.match_elements(patterns, self.tuple_elements(id)?, ast)
-            }
-
-            Pattern::Object {
-                fields_start,
-                fields_count,
-            } => {
-                let obj_id = match val {
-                    JSValue::Object(id) => id,
-                    _ => return Ok(None),
-                };
-
-                let obj = self
-                    .objects
-                    .get(obj_id.into_arena_id())
-                    .ok_or(JSError::InternalError("Invalid object"))?;
-
-                let fields = ast.get_pattern_field_list(fields_start, fields_count);
-
-                let mut all_bindings = HashMap::new();
-                for field in fields {
-                    // Structural matching: every key in the pattern must exist
-                    // on the value, so {ok} and {err} arms discriminate.
-                    let Some(prop_val) = obj.get(field.key) else {
-                        return Ok(None);
-                    };
-                    match self.match_pattern(field.pattern, prop_val, ast)? {
-                        Some(bindings) => all_bindings.extend(bindings),
-                        None => return Ok(None),
-                    }
-                }
-
-                Ok(Some(all_bindings))
             }
 
             Pattern::Struct {
@@ -2402,7 +2258,7 @@ impl CEKH {
                 env,
                 k: new_k,
             },
-            Kont::MemberK { property, .. } => Kont::MemberK { property, k: new_k },
+            Kont::MemberK { field, .. } => Kont::MemberK { field, k: new_k },
             Kont::IndexObjK { index, env, .. } => Kont::IndexObjK {
                 index,
                 env,
@@ -2415,19 +2271,19 @@ impl CEKH {
                 k: new_k,
             },
             Kont::AssignMemberObjK {
-                property,
+                field,
                 value,
                 env,
                 ..
             } => Kont::AssignMemberObjK {
-                property,
+                field,
                 value,
                 env,
                 k: new_k,
             },
-            Kont::AssignMemberValK { obj, property, .. } => Kont::AssignMemberValK {
+            Kont::AssignMemberValK { obj, field, .. } => Kont::AssignMemberValK {
                 obj,
-                property,
+                field,
                 k: new_k,
             },
             Kont::AssignIndexObjK {
@@ -2597,21 +2453,6 @@ impl CEKH {
                 elems_start,
                 elems_idx,
                 elems_count,
-                env,
-                k: new_k,
-            },
-            Kont::ObjectK {
-                done,
-                props_start,
-                props_idx,
-                props_count,
-                env,
-                ..
-            } => Kont::ObjectK {
-                done,
-                props_start,
-                props_idx,
-                props_count,
                 env,
                 k: new_k,
             },
@@ -2838,16 +2679,6 @@ fn length_value(length: usize) -> Result<JSValue> {
     i64::try_from(length)
         .map(JSValue::Int)
         .map_err(|_| JSError::InternalError("length does not fit i64"))
-}
-
-fn object_key(key: JSValue) -> Result<StrId> {
-    match key {
-        JSValue::String(id) => Ok(id),
-        _ => Err(JSError::Message(format!(
-            "object key must be a string, got {}",
-            key.kind()
-        ))),
-    }
 }
 
 fn index_fault(obj: JSValue) -> JSError {

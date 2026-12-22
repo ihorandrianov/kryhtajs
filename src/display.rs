@@ -132,10 +132,7 @@ impl CEKH {
                 pieces.push(Piece::text(if data.is_empty() { "}" } else { " }" }));
                 pieces
             }
-            ObjectKind::Ordinary => vec![Piece::text("<object>")],
-            ObjectKind::Function(_) | ObjectKind::BoundFunction(_) => {
-                vec![Piece::text("<function>")]
-            }
+            ObjectKind::Function(_) => vec![Piece::text("<function>")],
         };
         if is_new {
             pieces.push(Piece::End(id));

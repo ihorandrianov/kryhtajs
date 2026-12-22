@@ -20,7 +20,7 @@ use crate::handler::{Handler, HandlerArena};
 use crate::host::{HostKey, HostPayload, HostValue};
 use crate::map::{MapData, MapKey};
 use crate::object::{
-    ArrayData, BoundFunctionData, EnumData, FunctionData, NativeFn, Object, ObjectKind, Property,
+    ArrayData, EnumData, FunctionData, NativeFn, Object, ObjectKind,
     StructData,
 };
 use crate::runtime::{BuiltinEffect, EffectKind, Fiber, FiberId, FiberStatus, Runtime};
@@ -166,10 +166,6 @@ fn write_value(w: &mut ByteWriter, v: JSValue) {
             w.u8(5);
             w.u32(s.0);
         }
-        JSValue::Object(o) => {
-            w.u8(6);
-            w.u32(o.0);
-        }
         JSValue::Function(o) => {
             w.u8(7);
             w.u32(o.0);
@@ -218,7 +214,6 @@ fn read_value(r: &mut ByteReader) -> Result<JSValue> {
         3 => JSValue::Int(r.i64()?),
         4 => JSValue::Float(r.f64()?),
         5 => JSValue::String(StrId(r.u32()?)),
-        6 => JSValue::Object(ObjId(r.u32()?)),
         7 => JSValue::Function(ObjId(r.u32()?)),
         8 => JSValue::Array(ObjId(r.u32()?)),
         9 => JSValue::Handler(HandlerId::new(r.u32()?)),
@@ -280,10 +275,6 @@ pub(crate) fn write_host_value(w: &mut ByteWriter, v: &HostValue) {
             for item in items {
                 write_host_value(w, item);
             }
-        }
-        HostValue::Object(pairs) => {
-            w.u8(7);
-            write_host_fields(w, pairs);
         }
         HostValue::Tuple(items) => {
             w.u8(8);
@@ -389,7 +380,7 @@ fn read_host_key(r: &mut ByteReader) -> Result<HostKey> {
 }
 
 /// Recursion guard for `read_host_value`: this is the codec's only
-/// recursive decoder, so a crafted snapshot of nested Array/Object tags
+/// recursive decoder, so a crafted snapshot of nested array tags
 /// (~5 bytes per level) could otherwise overflow the stack.
 const MAX_HOST_VALUE_DEPTH: u32 = crate::host::MAX_DEPTH;
 
@@ -421,7 +412,6 @@ fn read_host_value_at(r: &mut ByteReader, depth: u32) -> Result<HostValue> {
                 HostValue::Tuple(items)
             }
         }
-        7 => HostValue::Object(read_host_fields(r, depth)?),
         9 => HostValue::Struct {
             name: r.str_()?,
             fields: read_host_fields(r, depth)?,
@@ -487,17 +477,7 @@ fn read_block(r: &mut ByteReader) -> Result<Block> {
 }
 
 fn write_object(w: &mut ByteWriter, obj: &Object) {
-    w.u32(obj.properties.len() as u32);
-    for (key, prop) in &obj.properties {
-        w.u32(key.0);
-        write_value(w, prop.value);
-        w.bool_(prop.writable);
-        w.bool_(prop.enumerable);
-        w.bool_(prop.configurable);
-    }
-    write_opt_u32(w, obj.prototype.map(|p| p.0));
     match &obj.kind {
-        ObjectKind::Ordinary => w.u8(0),
         ObjectKind::Array(a) => {
             w.u8(1);
             write_seq_values(w, &a.elements);
@@ -531,12 +511,6 @@ fn write_object(w: &mut ByteWriter, obj: &Object) {
             w.u32(f.body.0);
             w.u32(f.env.index() as u32);
             write_opt_u32(w, f.name.map(|n| n.0));
-        }
-        ObjectKind::BoundFunction(b) => {
-            w.u8(3);
-            w.u32(b.target.0);
-            write_value(w, b.this_arg);
-            write_seq_values(w, &b.bound_args);
         }
     }
 }
@@ -626,27 +600,7 @@ fn read_native_fn(tag: u8) -> Result<NativeFn> {
 }
 
 fn read_object(r: &mut ByteReader, types: &TypeTable) -> Result<Object> {
-    let n = r.u32()? as usize;
-    let mut properties = HashMap::with_capacity(n.min(1 << 16));
-    for _ in 0..n {
-        let key = StrId(r.u32()?);
-        let value = read_value(r)?;
-        let writable = r.bool_()?;
-        let enumerable = r.bool_()?;
-        let configurable = r.bool_()?;
-        properties.insert(
-            key,
-            Property {
-                value,
-                writable,
-                enumerable,
-                configurable,
-            },
-        );
-    }
-    let prototype = read_opt_u32(r)?.map(ObjId);
     let kind = match r.u8()? {
-        0 => ObjectKind::Ordinary,
         1 => ObjectKind::Array(ArrayData {
             elements: read_seq_values(r)?,
         }),
@@ -662,16 +616,6 @@ fn read_object(r: &mut ByteReader, types: &TypeTable) -> Result<Object> {
                 body,
                 env,
                 name,
-            })
-        }
-        3 => {
-            let target = ObjId(r.u32()?);
-            let this_arg = read_value(r)?;
-            let bound_args = read_seq_values(r)?;
-            ObjectKind::BoundFunction(BoundFunctionData {
-                target,
-                this_arg,
-                bound_args,
             })
         }
         4 => {
@@ -699,16 +643,7 @@ fn read_object(r: &mut ByteReader, types: &TypeTable) -> Result<Object> {
             )));
         }
     };
-    if matches!(kind, ObjectKind::Array(_) | ObjectKind::Tuple(_)) && !properties.is_empty() {
-        return Err(JSError::Message(
-            "snapshot: array or tuple with named properties".to_string(),
-        ));
-    }
-    Ok(Object {
-        properties,
-        prototype,
-        kind,
-    })
+    Ok(Object { kind })
 }
 
 fn write_env(w: &mut ByteWriter, env: &Env) {
@@ -1217,9 +1152,9 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
         }
-        Kont::MemberK { property, k } => {
+        Kont::MemberK { field, k } => {
             w.u8(7);
-            w.u32(property.0);
+            w.u32(field.0);
             w.u32(k.index() as u32);
         }
         Kont::IndexObjK { index, env, k } => {
@@ -1240,21 +1175,21 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
             w.u32(k.index() as u32);
         }
         Kont::AssignMemberObjK {
-            property,
+            field,
             value,
             env,
             k,
         } => {
             w.u8(12);
-            w.u32(property.0);
+            w.u32(field.0);
             w.u32(value.0);
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
         }
-        Kont::AssignMemberValK { obj, property, k } => {
+        Kont::AssignMemberValK { obj, field, k } => {
             w.u8(13);
             write_value(w, *obj);
-            w.u32(property.0);
+            w.u32(field.0);
             w.u32(k.index() as u32);
         }
         Kont::AssignIndexObjK {
@@ -1376,26 +1311,6 @@ fn write_kont(w: &mut ByteWriter, k: &Kont) {
             w.u32(*elems_start);
             w.u16(*elems_idx);
             w.u16(*elems_count);
-            w.u32(env.index() as u32);
-            w.u32(k.index() as u32);
-        }
-        Kont::ObjectK {
-            done,
-            props_start,
-            props_idx,
-            props_count,
-            env,
-            k,
-        } => {
-            w.u8(30);
-            w.u32(done.len() as u32);
-            for (key, value) in done {
-                w.u32(key.0);
-                write_value(w, *value);
-            }
-            w.u32(*props_start);
-            w.u16(*props_idx);
-            w.u16(*props_count);
             w.u32(env.index() as u32);
             w.u32(k.index() as u32);
         }
@@ -1606,7 +1521,7 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
             k: ContId::new(r.u32()?),
         },
         7 => Kont::MemberK {
-            property: StrId(r.u32()?),
+            field: StrId(r.u32()?),
             k: ContId::new(r.u32()?),
         },
         8 => Kont::IndexObjK {
@@ -1624,14 +1539,14 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
             k: ContId::new(r.u32()?),
         },
         12 => Kont::AssignMemberObjK {
-            property: StrId(r.u32()?),
+            field: StrId(r.u32()?),
             value: ExprId(r.u32()?),
             env: EnvId::new(r.u32()?),
             k: ContId::new(r.u32()?),
         },
         13 => Kont::AssignMemberValK {
             obj: read_value(r)?,
-            property: StrId(r.u32()?),
+            field: StrId(r.u32()?),
             k: ContId::new(r.u32()?),
         },
         14 => Kont::AssignIndexObjK {
@@ -1700,23 +1615,6 @@ fn read_kont(r: &mut ByteReader) -> Result<Kont> {
             env: EnvId::new(r.u32()?),
             k: ContId::new(r.u32()?),
         },
-        30 => {
-            let n = r.u32()? as usize;
-            let mut done = Vec::with_capacity(n.min(1 << 16));
-            for _ in 0..n {
-                let key = StrId(r.u32()?);
-                let value = read_value(r)?;
-                done.push((key, value));
-            }
-            Kont::ObjectK {
-                done,
-                props_start: r.u32()?,
-                props_idx: r.u16()?,
-                props_count: r.u16()?,
-                env: EnvId::new(r.u32()?),
-                k: ContId::new(r.u32()?),
-            }
-        }
         48 => Kont::StructK {
             record: read_record_id(r)?,
             done: read_seq_values(r)?,
@@ -1871,10 +1769,10 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
             w.u32(*args_start);
             w.u16(*args_count);
         }
-        Expr::Member { object, property } => {
+        Expr::Member { object, field } => {
             w.u8(11);
             w.u32(object.0);
-            w.u32(property.0);
+            w.u32(field.0);
         }
         Expr::Index { object, index } => {
             w.u8(12);
@@ -1901,14 +1799,6 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
             w.u8(28);
             w.u32(*elems_start);
             w.u16(*elems_count);
-        }
-        Expr::Object {
-            props_start,
-            props_count,
-        } => {
-            w.u8(16);
-            w.u32(*props_start);
-            w.u16(*props_count);
         }
         Expr::Handler {
             clauses_start,
@@ -2051,7 +1941,7 @@ fn read_expr(r: &mut ByteReader) -> Result<Expr> {
         },
         11 => Expr::Member {
             object: ExprId(r.u32()?),
-            property: StrId(r.u32()?),
+            field: StrId(r.u32()?),
         },
         12 => Expr::Index {
             object: ExprId(r.u32()?),
@@ -2064,10 +1954,6 @@ fn read_expr(r: &mut ByteReader) -> Result<Expr> {
         15 => Expr::Array {
             elems_start: r.u32()?,
             elems_count: r.u16()?,
-        },
-        16 => Expr::Object {
-            props_start: r.u32()?,
-            props_count: r.u16()?,
         },
         18 => Expr::Handler {
             clauses_start: r.u32()?,
@@ -2214,14 +2100,6 @@ fn write_pattern(w: &mut ByteWriter, p: &Pattern) {
             w.u32(*elems_start);
             w.u16(*elems_count);
         }
-        Pattern::Object {
-            fields_start,
-            fields_count,
-        } => {
-            w.u8(4);
-            w.u32(*fields_start);
-            w.u16(*fields_count);
-        }
         Pattern::Struct {
             scope,
             name,
@@ -2259,10 +2137,6 @@ fn read_pattern(r: &mut ByteReader) -> Result<Pattern> {
         3 => Pattern::Array {
             elems_start: r.u32()?,
             elems_count: r.u16()?,
-        },
-        4 => Pattern::Object {
-            fields_start: r.u32()?,
-            fields_count: r.u16()?,
         },
         5 => Pattern::Tuple {
             elems_start: r.u32()?,
@@ -2864,8 +2738,7 @@ mod tests {
 
     #[test]
     fn value_and_object_round_trip() {
-        use crate::object::{Object, Property};
-        use crate::string_pool::StrId;
+        use crate::object::{Object, ObjectKind};
         use crate::value::JSValue;
 
         let mut w = ByteWriter::new();
@@ -2880,11 +2753,7 @@ mod tests {
         write_value(&mut w, JSValue::Float(6.25));
         write_value(&mut w, JSValue::Native(NativeFn::MathSign));
 
-        let mut obj = Object::new();
-        obj.properties
-            .insert(StrId(4), Property::readonly(JSValue::Int(7)));
-        obj.prototype = Some(crate::ObjId(11));
-        write_object(&mut w, &obj);
+        write_object(&mut w, &Object::tuple(vec![JSValue::Int(7)]));
 
         let bytes = w.finish();
         let mut r = ByteReader::new(&bytes);
@@ -2901,26 +2770,19 @@ mod tests {
             read_value(&mut r).unwrap(),
             JSValue::Native(NativeFn::MathSign)
         );
-        let obj2 = read_object(&mut r, &types()).unwrap();
-        assert_eq!(obj2.get(StrId(4)), Some(JSValue::Int(7)));
-        assert_eq!(obj2.prototype, Some(crate::ObjId(11)));
-        assert!(!obj2.properties[&StrId(4)].writable);
+        let ObjectKind::Tuple(elements) = read_object(&mut r, &types()).unwrap().kind else {
+            panic!("expected a tuple");
+        };
+        assert_eq!(*elements, [JSValue::Int(7)]);
         assert!(r.is_at_end());
     }
 
     #[test]
     fn object_kind_variants_round_trip() {
-        use crate::object::{
-            ArrayData, BoundFunctionData, FunctionData, Object, ObjectKind,
-        };
+        use crate::object::{FunctionData, Object, ObjectKind};
 
-        let mut arr = Object::new();
-        arr.kind = ObjectKind::Array(ArrayData {
-            elements: vec![JSValue::Int(1), JSValue::Unit],
-        });
-
-        let mut func = Object::new();
-        func.kind = ObjectKind::Function(FunctionData {
+        let arr = Object::array(vec![JSValue::Int(1), JSValue::Unit]);
+        let func = Object::closure(FunctionData {
             params_start: 2,
             params_count: 3,
             body: ExprId(5),
@@ -2930,17 +2792,9 @@ mod tests {
 
         let tuple = Object::tuple(vec![JSValue::Int(4)]);
 
-        let mut bound = Object::new();
-        bound.kind = ObjectKind::BoundFunction(BoundFunctionData {
-            target: ObjId(12),
-            this_arg: JSValue::Bool(true),
-            bound_args: vec![JSValue::Int(9)],
-        });
-
         let mut w = ByteWriter::new();
         write_object(&mut w, &arr);
         write_object(&mut w, &func);
-        write_object(&mut w, &bound);
         write_object(&mut w, &tuple);
         let bytes = w.finish();
 
@@ -2962,14 +2816,6 @@ mod tests {
             _ => panic!("expected Function"),
         }
         match read_object(&mut r, &types()).unwrap().kind {
-            ObjectKind::BoundFunction(b) => {
-                assert_eq!(b.target, ObjId(12));
-                assert_eq!(b.this_arg, JSValue::Bool(true));
-                assert_eq!(b.bound_args, vec![JSValue::Int(9)]);
-            }
-            _ => panic!("expected BoundFunction"),
-        }
-        match read_object(&mut r, &types()).unwrap().kind {
             ObjectKind::Tuple(elements) => assert_eq!(*elements, [JSValue::Int(4)]),
             _ => panic!("expected Tuple"),
         }
@@ -2977,28 +2823,10 @@ mod tests {
 
         // Unknown object-kind tag must error, never panic.
         let mut w2 = ByteWriter::new();
-        w2.u32(0); // empty properties map
-        w2.bool_(false); // no prototype
         w2.u8(99); // bogus kind tag
         let bytes2 = w2.finish();
         let mut r2 = ByteReader::new(&bytes2);
         assert!(read_object(&mut r2, &types()).is_err());
-    }
-
-    #[test]
-    fn an_array_with_named_properties_is_rejected() {
-        let mut array = Object::array();
-        array.set(StrId(1), JSValue::Int(2));
-        let mut w = ByteWriter::new();
-        write_object(&mut w, &array);
-        let bytes = w.finish();
-        let Err(err) = read_object(&mut ByteReader::new(&bytes), &types()) else {
-            panic!("decoded an array that carries named properties");
-        };
-        assert!(
-            err.to_string().contains("array or tuple with named properties"),
-            "{err}"
-        );
     }
 
     #[test]
@@ -3047,8 +2875,6 @@ mod tests {
             ([JSValue::Int(1), JSValue::Int(1)], "repeats a key"),
         ] {
             let mut w = ByteWriter::new();
-            w.u32(0); // empty properties map
-            w.bool_(false); // no prototype
             w.u8(7);
             w.u32(2);
             for key in keys {
@@ -3065,8 +2891,9 @@ mod tests {
 
     #[test]
     fn an_empty_tuple_object_is_rejected() {
-        let mut empty = Object::new();
-        empty.kind = ObjectKind::Tuple(Box::new([]));
+        let empty = Object {
+            kind: ObjectKind::Tuple(Box::new([])),
+        };
         let mut w = ByteWriter::new();
         write_object(&mut w, &empty);
         let bytes = w.finish();
@@ -3346,7 +3173,7 @@ mod tests {
             },
             Kont::AndK { right: e, env, k },
             Kont::OrK { right: e, env, k },
-            Kont::MemberK { property: name, k },
+            Kont::MemberK { field: name, k },
             Kont::IndexObjK { index: e, env, k },
             Kont::IndexKeyK {
                 obj: JSValue::Unit,
@@ -3354,14 +3181,14 @@ mod tests {
             },
             Kont::AssignVarK { name, env, k },
             Kont::AssignMemberObjK {
-                property: name,
+                field: name,
                 value: e,
                 env,
                 k,
             },
             Kont::AssignMemberValK {
                 obj: JSValue::Bool(true),
-                property: name,
+                field: name,
                 k,
             },
             Kont::AssignIndexObjK {
@@ -3429,14 +3256,6 @@ mod tests {
                 elems_start: 1,
                 elems_idx: 0,
                 elems_count: 3,
-                env,
-                k,
-            },
-            Kont::ObjectK {
-                done: vec![(name, JSValue::Int(7))],
-                props_start: 2,
-                props_idx: 1,
-                props_count: 5,
                 env,
                 k,
             },
@@ -3528,7 +3347,7 @@ mod tests {
             Kont::HandleWithK { body: e3, env, k },
         ];
 
-        assert_eq!(variants.len(), 38, "expected all 38 Kont variants covered");
+        assert_eq!(variants.len(), 37, "expected all 37 Kont variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -3589,7 +3408,7 @@ mod tests {
             },
             Expr::Member {
                 object: e,
-                property: name,
+                field: name,
             },
             Expr::Index {
                 object: e,
@@ -3602,10 +3421,6 @@ mod tests {
             Expr::Array {
                 elems_start: 1,
                 elems_count: 2,
-            },
-            Expr::Object {
-                props_start: 1,
-                props_count: 2,
             },
             Expr::Handler {
                 clauses_start: 1,
@@ -3673,7 +3488,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(variants.len(), 33, "expected all 31 Expr variants, two of them twice");
+        assert_eq!(variants.len(), 32, "expected all 30 Expr variants, two of them twice");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -3744,10 +3559,6 @@ mod tests {
                 elems_start: 1,
                 elems_count: 2,
             },
-            Pattern::Object {
-                fields_start: 1,
-                fields_count: 2,
-            },
             Pattern::Struct {
                 scope: Some(StrId(3)),
                 name: StrId(4),
@@ -3763,7 +3574,7 @@ mod tests {
             },
         ];
 
-        assert_eq!(variants.len(), 8, "expected all 8 Pattern variants covered");
+        assert_eq!(variants.len(), 7, "expected all 7 Pattern variants covered");
 
         for variant in &variants {
             let mut w = ByteWriter::new();
@@ -3891,7 +3702,6 @@ mod tests {
                     HostValue::Int(1),
                     HostValue::Bool(true),
                     HostValue::Array(vec![HostValue::Str("nested".to_string())]),
-                    HostValue::Object(vec![("k".to_string(), HostValue::Unit)]),
                     host_kinds(),
                 ],
             },
@@ -3908,7 +3718,6 @@ mod tests {
                 HostValue::Int(1),
                 HostValue::Bool(true),
                 HostValue::Array(vec![HostValue::Str("nested".to_string())]),
-                HostValue::Object(vec![("k".to_string(), HostValue::Unit)]),
                 host_kinds(),
             ]
         );
