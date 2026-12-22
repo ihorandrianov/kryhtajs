@@ -2,7 +2,13 @@
 //! what a syntax error says and points at.
 
 use vuzol::error::SyntaxError;
-use vuzol::{JSError, Runtime};
+use vuzol::{JSError, JSValue, Runtime};
+
+fn eval(source: &str) -> JSValue {
+    Runtime::new()
+        .eval(source)
+        .unwrap_or_else(|error| panic!("{source}: {error}"))
+}
 
 fn syntax_error(source: &str) -> SyntaxError {
     match Runtime::new().eval(source) {
@@ -66,4 +72,49 @@ fn a_syntax_error_points_at_the_offending_token() {
 fn an_error_column_counts_characters() {
     let error = syntax_error("\"\u{e9}\u{1f980}\" + )");
     assert_eq!((error.line, error.column), (1, 8));
+}
+
+#[test]
+fn a_float_literal_can_have_an_exponent() {
+    for (source, expected) in [
+        ("1e16", 1e16),
+        ("2.5e-3", 0.0025),
+        ("1E+2", 100.0),
+        ("0.5e1 + 1.0", 6.0),
+    ] {
+        assert_eq!(eval(source), JSValue::Float(expected), "{source}");
+    }
+    assert_syntax_errors(&[
+        ("1e400", "out of range for f64"),
+        ("2.5e309", "out of range for f64"),
+    ]);
+}
+
+#[test]
+fn a_printed_float_reads_back_as_the_same_literal() {
+    let mut runtime = Runtime::new();
+    for value in [1e16, 1e300, 2.5e-10, f64::MAX, f64::MIN_POSITIVE] {
+        let text = runtime.interpreter.to_string(JSValue::Float(value));
+        assert_eq!(runtime.eval(&text).unwrap(), JSValue::Float(value), "{text}");
+    }
+}
+
+#[test]
+fn a_pattern_can_be_a_negative_number() {
+    for (source, expected) in [
+        ("match (-1) { 1 => 10, -1 => 20 }", 20),
+        ("match (-2.5) { 2.5 => 10, -2.5 => 20 }", 20),
+        ("match (1) { -1 => 10, _ => 20 }", 20),
+        (
+            "match (-9223372036854775807 - 1) { -9223372036854775808 => 10, _ => 20 }",
+            10,
+        ),
+        ("match ([-1, 2]) { [-1, x] => x, _ => 0 }", 2),
+    ] {
+        assert_eq!(eval(source), JSValue::Int(expected), "{source}");
+    }
+    assert_syntax_errors(&[
+        ("match (1) { -9223372036854775809 => 1 }", "out of range"),
+        ("match (1) { -x => 1 }", "number"),
+    ]);
 }
