@@ -3,11 +3,14 @@
 *вузол (vuzol)* is Ukrainian for "knot" or "node".
 
 Vuzol is an effects-first language and durable workflow runtime, written in
-Rust. Its syntax looks like JavaScript, but it is not ECMAScript-compatible.
-Programs do I/O by performing effects, run concurrent work in deterministic
-fibers, and can save their whole execution state and resume it later. The
-[language reference](docs/language-reference.md) lists the supported syntax,
-the semantics, and where Vuzol differs from JavaScript.
+Rust. Programs do I/O by performing effects, run concurrent work in
+deterministic fibers, and can save their whole execution state and resume it
+later. Blocks, functions, closures, and `match` are written as in Rust. The
+[language reference](docs/language-reference.md) describes the syntax and the
+semantics.
+
+Type annotations and effect rows are part of the syntax. The interpreter
+parses them and does not check them yet.
 
 ## CEKH machine
 
@@ -25,27 +28,27 @@ later. Algebraic effects are built on that.
 
 ```bash
 cargo build --bin vuzol
-cargo run --bin vuzol          # REPL
-cargo run --bin vuzol file.js  # Run file
+cargo run --bin vuzol           # REPL
+cargo run --bin vuzol file.vzl  # Run file
 ```
 
 The Asteria mission demo uses most of the language and checkpoints itself
 partway through:
 
 ```bash
-cargo run --bin vuzol examples/asteria_mission.js
+cargo run --bin vuzol examples/asteria_mission.vzl
 cargo run --bin vuzol -- --resume asteria-mission.snap
 ```
 
 ## Example
 
-```javascript
+```vuzol
 // Pattern matching
-function fib(n) {
-    return match (n) {
+fn fib(n: i64) -> i64 {
+    match n {
         0 => 0,
         1 => 1,
-        x => fib(x - 1) + fib(x - 2)
+        x => fib(x - 1) + fib(x - 2),
     }
 }
 
@@ -56,16 +59,15 @@ handle {
     perform Get!()
 } with {
     Get!(resume) -> resume(42),
-    Put!(value, resume) -> resume(value * 2)
+    Put!(value, resume) -> resume(value * 2),
 }
 ```
 
 ## Errors
 
-Vuzol has no `try`, `catch`, or `throw`. A failure is a value, an effect,
-or a fault:
+Vuzol has no exceptions. A failure is a value, an effect, or a fault:
 
-- **Expected failures** are values. Return `{err: reason}` and destructure it
+- **Expected failures** are values. Return `{ err: reason }` and take it apart
   with `match`. Object patterns are structural. The pattern `{ok}` matches
   only an object that has an `ok` key, so `{ok}` and `{err}` arms tell
   success from failure.
@@ -80,20 +82,20 @@ or a fault:
   the fiber. A fault in the root fiber ends the program. A fault in a child
   fiber comes back as `{err}` to the fiber that joins it.
 
-```javascript
+```vuzol
 // Recoverable: handler aborts (never resumes)
 let r = handle {
     perform Fail!("boom");
     "unreachable"
 } with {
-    Fail!(msg, resume) -> msg
+    Fail!(msg, resume) -> msg,
 };  // r == "boom"
 
 // Fibers: Join returns the fiber's result or its error as a value
-let f = perform Fork!(function() { return 42 });
-match (perform Join!(f)) {
+let f = perform Fork!(|| 42);
+match perform Join!(f) {
     {ok} => ok,      // fiber returned: ok == 42
-    {err} => 0       // fiber crashed: err is the reason
+    {err} => 0,      // fiber crashed: err is the reason
 }
 ```
 
@@ -103,15 +105,15 @@ A running program, including every suspended fiber, can save itself to a
 self-contained snapshot file. A later process can resume from that file, even
 after the first process has exited:
 
-```javascript
-match (perform Snapshot!("job.snap")) {
-    "saved"    => perform Print!("checkpoint written"),
-    "restored" => perform Print!("welcome back")
+```vuzol
+match perform Snapshot!("job.snap") {
+    "saved" => perform Print!("checkpoint written"),
+    "restored" => perform Print!("welcome back"),
 }
 ```
 
 ```bash
-vuzol job.js              # runs, writes job.snap at the Snapshot! call
+vuzol job.vzl             # runs, writes job.snap at the Snapshot! call
 vuzol --resume job.snap   # resumes inside that call, which returns "restored"
 ```
 
@@ -235,7 +237,7 @@ Replay feeds recorded answers to the script without checking them. An edited
 answer is caught later, when it changes a checked argument or the final
 result. Replay does not catch it at the event where it was recorded.
 
-From the command line, record with `vuzol --record run.vlog script.js` and
+From the command line, record with `vuzol --record run.vlog script.vzl` and
 replay with `vuzol --replay run.vlog`.
 
 ## Fuel
@@ -246,7 +248,7 @@ looping forever. Use a budget for scripts you do not trust or that may never
 finish.
 
 ```bash
-vuzol --fuel 100000 script.js   # exits 1: "out of fuel after N steps"
+vuzol --fuel 100000 script.vzl   # exits 1: "out of fuel after N steps"
 ```
 
 `rt.set_fuel(Some(n))` works only on a fresh runtime, because the budget is
@@ -263,8 +265,8 @@ When the root budget runs out, the host gets
 then continue the run. Recorded logs store the fuel settings, so replay uses
 the same budget without a flag.
 
-On the command line, use `vuzol --fuel N script.js` or
-`vuzol --fuel N --record run.vlog script.js`. Flags can appear in any order.
+On the command line, use `vuzol --fuel N script.vzl` or
+`vuzol --fuel N --record run.vlog script.vzl`. Flags can appear in any order.
 
 The scheduler preempts a fiber after a quantum of 10,000 steps, whether or
 not a budget is set. That way one looping fiber cannot starve the other fibers
@@ -283,7 +285,7 @@ bytes are the runtime's estimate of heap cost, not the process RSS. A script
 that leaks or allocates too much pauses instead of growing without limit.
 
 ```bash
-vuzol --memory 64M script.js   # exits 1: "out of memory: N live logical bytes exceeds limit 67108864"
+vuzol --memory 64M script.vzl   # exits 1: "out of memory: N live logical bytes exceeds limit 67108864"
 ```
 
 `rt.set_memory_limit(Some(n))` follows the same rules as fuel. It works only
@@ -301,8 +303,8 @@ be higher than the current one.
 The limit is soft. The runtime checks it between steps, so one step can exceed
 the limit by at most the memory that step allocates.
 
-On the command line, use `vuzol --memory N script.js` or
-`vuzol --memory N --record run.vlog script.js`. Flags can appear in any
+On the command line, use `vuzol --memory N script.vzl` or
+`vuzol --memory N --record run.vlog script.vzl`. Flags can appear in any
 order. `N` takes an optional `K`, `M`, or `G` suffix, as in `64M`.
 
 ## License
