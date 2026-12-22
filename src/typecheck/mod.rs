@@ -3,8 +3,7 @@
 //! A [`Session`] checks one program after another, because a runtime evaluates
 //! them that way and later programs use the names of earlier ones.
 //!
-//! The rules follow the machine, which looks a name up when the code that reads
-//! it runs. See [`scope`] for what that forbids.
+//! The rules follow the machine. See [`scope`] for what a name means there.
 
 pub mod diagnostics;
 pub mod exhaustiveness;

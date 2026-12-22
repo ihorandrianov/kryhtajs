@@ -2,7 +2,6 @@
 
 use super::Checker;
 use super::effect::Performed;
-use super::scope::FnDepth;
 use super::unify::FreeVars;
 use crate::span::Span;
 use crate::surface::Name;
@@ -100,17 +99,13 @@ impl Checker<'_> {
             .expect("the program is always around")
     }
 
-    pub(super) fn depth(&self) -> FnDepth {
-        FnDepth(self.bodies.len())
-    }
-
     /// Starts the innermost function and the scope of its parameters.
     pub(super) fn begin_function(&mut self, function: Function) {
         self.bodies.push(Body {
             function: Some(function),
             ..Body::default()
         });
-        self.scopes.push(self.depth());
+        self.scopes.push();
     }
 
     /// Runs `check` for code that may be skipped, so that leaving inside of it

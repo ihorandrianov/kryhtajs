@@ -1,23 +1,15 @@
 //! Which binding a name means.
 //!
-//! The machine looks a name up when the code that reads it runs. It walks the
-//! frames outward and takes the first one that holds the name *by then*. A
-//! program is only safe if that is the binding it was checked with, so:
-//!
-//! - A scope declares a name once. A second `let x` would replace the value that
-//!   closures captured under the type of the first.
-//! - A closure cannot read a name past a scope that declares it later. When the
-//!   closure runs, that scope may hold the later one.
+//! The machine looks a name up when the code that reads it runs, from the frame
+//! that the code was reached with. No frame gains a name after that, so it finds
+//! the binding that was in scope when the code was checked. A later `let` of
+//! the same name only counts for the statements after it.
 
 use std::collections::HashMap;
 
 use crate::span::Span;
 use crate::string_pool::StrId;
 use crate::types::{RowParamId, Scheme, TypeParamId};
-
-/// How many functions a place is inside of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct FnDepth(pub(super) usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BindingKind {
@@ -62,35 +54,27 @@ pub(super) enum GenericName {
     Row(RowParamId),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Scope {
-    depth: FnDepth,
     bindings: HashMap<StrId, Binding>,
     /// Names that statements further down declare in this scope.
     later: HashMap<StrId, Span>,
 }
 
-/// The scopes around the current place, one for each frame of the machine.
+/// The scopes around the current place.
 #[derive(Debug, Default)]
 pub(super) struct Scopes(Vec<Scope>);
 
-pub(super) enum Lookup<'a> {
-    Found(&'a Binding),
-    /// The name is known, but the block at `later` would replace it before the
-    /// function that reads it runs.
-    ReplacedLater {
-        later: Span,
-    },
-    /// `later` is where a block around the place declares it.
-    Unknown {
-        later: Option<Span>,
-    },
+/// A name that nothing in scope declares.
+#[derive(Debug)]
+pub(super) struct UnknownName {
+    /// Where a block around the place declares it further down.
+    pub(super) later: Option<Span>,
 }
 
 impl Scopes {
     pub(super) fn new(globals: HashMap<StrId, Binding>) -> Self {
         Self(vec![Scope {
-            depth: FnDepth(1),
             bindings: globals,
             later: HashMap::new(),
         }])
@@ -108,12 +92,8 @@ impl Scopes {
         self.0.len() == 1
     }
 
-    pub(super) fn push(&mut self, depth: FnDepth) {
-        self.0.push(Scope {
-            depth,
-            bindings: HashMap::new(),
-            later: HashMap::new(),
-        });
+    pub(super) fn push(&mut self) {
+        self.0.push(Scope::default());
     }
 
     pub(super) fn pop(&mut self) {
@@ -130,37 +110,22 @@ impl Scopes {
         self.innermost().later.entry(name).or_insert(span);
     }
 
-    /// Declares `name` in the innermost scope. Returns the binding that has the
-    /// name there already, and then keeps it.
-    pub(super) fn declare(&mut self, name: StrId, binding: Binding) -> Option<&Binding> {
+    /// Declares `name` in the innermost scope. Returns the binding that it
+    /// shadows there.
+    pub(super) fn declare(&mut self, name: StrId, binding: Binding) -> Option<Binding> {
         let scope = self.innermost();
         scope.later.remove(&name);
-        if scope.bindings.contains_key(&name) {
-            return scope.bindings.get(&name);
-        }
-        scope.bindings.insert(name, binding);
-        None
+        scope.bindings.insert(name, binding)
     }
 
-    /// Finds `name` for a place inside of `depth` functions.
-    pub(super) fn lookup(&self, name: StrId, depth: FnDepth) -> Lookup<'_> {
-        let mut later = None;
-        let mut replaced = None;
-        for scope in self.0.iter().rev() {
-            if let Some(binding) = scope.bindings.get(&name) {
-                return match replaced {
-                    Some(later) => Lookup::ReplacedLater { later },
-                    None => Lookup::Found(binding),
-                };
-            }
-            if let Some(span) = scope.later.get(&name) {
-                later = later.or(Some(*span));
-                if scope.depth < depth {
-                    replaced = replaced.or(Some(*span));
-                }
-            }
-        }
-        Lookup::Unknown { later }
+    pub(super) fn lookup(&self, name: StrId) -> Result<&Binding, UnknownName> {
+        let mut scopes = self.0.iter().rev();
+        scopes
+            .clone()
+            .find_map(|scope| scope.bindings.get(&name))
+            .ok_or_else(|| UnknownName {
+                later: scopes.find_map(|scope| scope.later.get(&name).copied()),
+            })
     }
 
     pub(super) fn bindings(&self) -> impl Iterator<Item = &Binding> {

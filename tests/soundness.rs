@@ -520,6 +520,11 @@ impl Generator {
         format!("x{}", self.counters)
     }
 
+    /// A name for a `let`, which may shadow any other.
+    fn let_name(&mut self) -> String {
+        self.random.pick(&NAMES).to_string()
+    }
+
     fn declare(&mut self, name: &str, entry: Entry) {
         let scope = self.scopes.last_mut().expect("the global scope");
         scope.names.push((name.to_string(), entry));
@@ -1743,7 +1748,7 @@ impl Generator {
     fn let_statement(&mut self, depth: usize, text: &mut String) {
         let ty = self.ty(2);
         let init = self.expr(&ty, depth);
-        let name = self.new_name();
+        let name = self.let_name();
         let mutable = self.random.percent(40);
         let keyword = if mutable { "let mut" } else { "let" };
         // Nothing else may tell the element type of a `[]`.
@@ -1772,7 +1777,7 @@ impl Generator {
         } else {
             self.own_expr(&ty, depth.min(1))
         };
-        let name = self.new_name();
+        let name = self.let_name();
         write!(text, "let {name}: {} = {init}; ", ty.text()).unwrap();
         self.declare_value(&name, &ty, false);
         for (field, ty, mutable) in self.fields_of(&ty) {
@@ -1802,7 +1807,7 @@ impl Generator {
             ];
             let (method, answer) = self.random.pick(&methods).clone();
             let init = format!("{name}.{method}({})", self.small_expr(key));
-            let name = self.new_name();
+            let name = self.let_name();
             write!(text, "let {name} = {init}; ").unwrap();
             self.declare_value(&name, &answer, false);
         }
@@ -1817,7 +1822,7 @@ impl Generator {
             .filter(|(_, kind)| kind.is_container())
             .collect();
         let variables = self.variables(|found, mutable| mutable && *found == ty);
-        let mut name = self.new_name();
+        let mut name = self.let_name();
         let is_key = matches!(ty, Ty::Bool | Ty::I64 | Ty::Str);
         let (mut kind, init) = match self.random.below(8) {
             0 | 4..=6 => {
@@ -1854,7 +1859,7 @@ impl Generator {
         );
         // Its type is still open when the second name captures it.
         if kind.is_container() && self.random.percent(50) {
-            let function = self.new_name();
+            let function = self.let_name();
             let init = format!("|x| {}", kind.apply(&name, "x"));
             write!(text, "let {function} = {init}; ").unwrap();
             name = function;
@@ -2011,7 +2016,11 @@ impl Generator {
         self.functions.pop();
         self.scopes.pop();
 
-        let name = self.new_name();
+        let name = if as_closure {
+            self.let_name()
+        } else {
+            self.new_name()
+        };
         // The parameters `x` and `y` are no names that `before` can declare.
         let (closure, function) = match shape {
             Shape::Same => ("|x| { @ x }", "<T>(x: T) -> T { @ x }"),

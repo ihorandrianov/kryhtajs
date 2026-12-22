@@ -173,36 +173,42 @@ impl<'p> Checker<'p> {
     }
 
     fn declare(&mut self, name: StrId, binding: Binding) {
-        let text = self.text(name);
-        let Some(span) = binding.declared else {
-            unreachable!("a new binding has a place");
-        };
-        if text == "_" {
-            return;
+        if self.text(name) != "_" {
+            self.scopes.declare(name, binding);
         }
-        let Some(first) = self.scopes.declare(name, binding) else {
-            return;
-        };
-        let diagnostic = match first.declared {
-            Some(first) => Diagnostic::new(
-                Code::Redeclaration,
-                format!("`{text}` is declared twice"),
-                span,
-                format!("`{text}` is already declared in this block"),
-            )
-            .with_label(first, "first declared here"),
-            None => Diagnostic::new(
-                Code::Redeclaration,
-                format!("`{text}` is declared twice"),
-                span,
-                format!("an earlier program already declares `{text}`"),
-            ),
-        };
-        self.report(diagnostic.with_help("pick another name, or declare it in a block of its own"));
+    }
+
+    /// Two functions of a run cannot share a name, because the bodies of both
+    /// see it.
+    fn check_names(&mut self, run: &[StmtId]) {
+        let mut declared = HashMap::new();
+        for id in run {
+            let (Stmt::Fn { name, .. }, StmtDetail::Fn(signature)) =
+                (self.stmt(*id), &self.surface.stmt(*id).detail)
+            else {
+                continue;
+            };
+            let span = signature.name;
+            let Some(first) = declared.insert(name, span) else {
+                continue;
+            };
+            let text = self.text(name);
+            self.report(
+                Diagnostic::new(
+                    Code::Redeclaration,
+                    format!("`{text}` is declared twice"),
+                    span,
+                    format!("this run of functions already has a `{text}`"),
+                )
+                .with_label(first, "first declared here")
+                .with_help("pick another name"),
+            );
+        }
     }
 
     /// Checks `fn` statements that follow each other. They see one another.
     fn functions(&mut self, run: &'p [StmtId]) {
+        self.check_names(run);
         let items: Vec<FnItem> = run
             .iter()
             .filter_map(

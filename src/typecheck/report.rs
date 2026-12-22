@@ -3,7 +3,7 @@
 use super::context::{Function, FunctionKind, Reason, ReasonKind};
 use super::diagnostics::{Code, Diagnostic};
 use super::effect::RefusedEffects;
-use super::scope::Lookup;
+use super::scope::UnknownName;
 use super::unify::{Cause, RowError, UnifyError};
 use super::{Checker, Unknown, UnknownOrigin};
 use crate::ast::{Block, Expr, ExprId, Stmt, StmtId};
@@ -153,28 +153,20 @@ impl Checker<'_> {
             .then(|| "remove the last `;` to give the block that value".to_string())
     }
 
-    pub(super) fn missing_name(&self, name: StrId, span: Span, lookup: &Lookup) -> Diagnostic {
+    pub(super) fn unknown_name(&self, name: StrId, span: Span, found: &UnknownName) -> Diagnostic {
         let text = self.text(name);
         let unknown = format!("unknown name `{text}`");
-        match lookup {
-            Lookup::ReplacedLater { later } => Diagnostic::new(
-                Code::CapturedBeforeDeclaration,
-                format!("a function reads `{text}` before the block declares it"),
-                span,
-                format!("this block declares `{text}` later"),
-            )
-            .with_label(*later, "the function would read this one when it runs")
-            .with_help("give one of them another name"),
-            Lookup::Unknown { later: Some(later) } if later.start > span.start => Diagnostic::new(
+        match found.later {
+            Some(later) if later.start > span.start => Diagnostic::new(
                 Code::UnknownName,
                 unknown,
                 span,
                 format!("`{text}` is declared later"),
             )
-            .with_label(*later, "declared here")
+            .with_label(later, "declared here")
             .with_help("move the declaration up"),
             // The name can be the one that the `let` around `span` declares.
-            Lookup::Unknown { .. } => {
+            _ => {
                 let mut diagnostic =
                     Diagnostic::new(Code::UnknownName, unknown.clone(), span, unknown);
                 if let Some(variant) = self.session.types.variants_named(name).next() {
@@ -183,7 +175,6 @@ impl Checker<'_> {
                 }
                 diagnostic
             }
-            Lookup::Found(_) => unreachable!("the name is known"),
         }
     }
 

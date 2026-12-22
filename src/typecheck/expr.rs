@@ -6,7 +6,7 @@
 
 use super::context::{Expected, Function, FunctionKind, LoopExit, Reason, ReasonKind};
 use super::diagnostics::{Code, Diagnostic};
-use super::scope::{Binding, BindingKind, Lookup};
+use super::scope::{Binding, BindingKind};
 use super::{Checker, Effect, Unknown, UnknownOrigin};
 use crate::arity::Arity;
 use crate::ast::{Block, Expr, ExprId};
@@ -288,10 +288,10 @@ impl<'p> Checker<'p> {
     // Names
 
     fn read(&mut self, name: StrId, span: Span) -> Type {
-        let scheme = match self.scopes.lookup(name, self.depth()) {
-            Lookup::Found(binding) => binding.scheme.clone(),
-            missing => {
-                let report = self.missing_name(name, span, &missing);
+        let scheme = match self.scopes.lookup(name) {
+            Ok(binding) => binding.scheme.clone(),
+            Err(unknown) => {
+                let report = self.unknown_name(name, span, &unknown);
                 self.report(report);
                 return Type::Error;
             }
@@ -485,10 +485,10 @@ impl<'p> Checker<'p> {
     }
 
     fn assigned_variable(&mut self, name: StrId, span: Span) -> Expected {
-        let (binding, text) = match self.scopes.lookup(name, self.depth()) {
-            Lookup::Found(binding) => (binding.clone(), self.text(name)),
-            missing => {
-                let report = self.missing_name(name, span, &missing);
+        let (binding, text) = match self.scopes.lookup(name) {
+            Ok(binding) => (binding.clone(), self.text(name)),
+            Err(unknown) => {
+                let report = self.unknown_name(name, span, &unknown);
                 self.report(report);
                 return Expected::plain(Type::Error);
             }
@@ -526,7 +526,7 @@ impl<'p> Checker<'p> {
     // Blocks and branches
 
     pub(super) fn block(&mut self, id: ExprId, block: Block, expected: Option<&Expected>) -> Type {
-        self.scopes.push(self.depth());
+        self.scopes.push();
         let statements = self
             .arena
             .get_stmt_list(block.stmts_start, block.stmts_count);
@@ -649,7 +649,7 @@ impl<'p> Checker<'p> {
     }
 
     fn for_loop(&mut self, id: ExprId, name: StrId, item: Type, body: ExprId) -> Type {
-        self.scopes.push(self.depth());
+        self.scopes.push();
         self.bind_local(name, self.name_span(id), item);
         self.loop_body(body, self.keyword(id, "for"));
         self.scopes.pop();
@@ -857,9 +857,9 @@ impl<'p> Checker<'p> {
     fn describe_callee(&self, callee: ExprId) -> (String, Vec<Span>) {
         match self.expr(callee) {
             Expr::Identifier(name) => {
-                let places = match self.scopes.lookup(name, self.depth()) {
-                    Lookup::Found(binding) => binding.params.clone(),
-                    _ => vec![],
+                let places = match self.scopes.lookup(name) {
+                    Ok(binding) => binding.params.clone(),
+                    Err(_) => vec![],
                 };
                 (format!("`{}`", self.text(name)), places)
             }

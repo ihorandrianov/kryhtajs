@@ -391,41 +391,50 @@ mod bindings {
     }
 
     #[test]
-    fn a_name_is_declared_once_in_a_scope() {
-        rejects(
-            "let x = 1; let x = 2;",
-            &["E0428 ‹x› `x` is already declared in this block"],
-        );
-        rejects(
-            "fn f() {} let f = 1;",
-            &["E0428 ‹f› `f` is already declared in this block"],
-        );
-        rejects(
-            "fn f() {} fn f() {}",
-            &["E0428 ‹f› `f` is already declared in this block"],
-        );
+    fn a_later_binding_shadows_an_earlier_one() {
+        accepts("let x = 1; let x = \"a\"; x", "str");
+        accepts("let x = 1; let x = (x, x); x", "(i64, i64)");
+        accepts("fn f() {} let f = 1; f", "i64");
+        accepts("let f = 1; fn f() -> str { \"a\" } f()", "str");
+        accepts("fn f() {} let split = 0; fn f() -> i64 { 1 } f()", "i64");
         accepts("let x = 1; { let x = \"a\"; x }", "str");
         accepts("fn f(x: i64) -> str { let x = \"a\"; x } f(1)", "str");
         accepts("let _ = 1; let _ = \"a\";", "()");
     }
 
-    /// The machine looks a captured name up when the closure runs. The later
-    /// `x` would then stand in for the one that the closure was checked with.
     #[test]
-    fn a_closure_cannot_capture_a_name_that_its_block_declares_later() {
+    fn functions_of_one_run_have_different_names() {
         rejects(
-            "let x = 1; { let g = || x + 1; let x = \"a\"; g() }",
-            &["E0402 ‹x› this block declares `x` later"],
+            "fn f() {} fn f() {}",
+            &["E0428 ‹f› this run of functions already has a `f`"],
         );
         rejects(
-            "let x = 1; { let x = || x; }",
-            &["E0402 ‹x› this block declares `x` later"],
+            "fn f() {} struct S {} fn f() {}",
+            &["E0428 ‹f› this run of functions already has a `f`"],
         );
+    }
+
+    /// The closure still writes the array that `v` was.
+    #[test]
+    fn a_shadowed_binding_keeps_its_one_type() {
         rejects(
+            "let v = []; let push = |x| v.push(x); let v = 1; push(v); push(\"a\")",
+            &["E0308 ‹\"a\"› expected `i64`, found `str`"],
+        );
+    }
+
+    #[test]
+    fn a_closure_keeps_the_binding_that_a_later_one_shadows() {
+        accepts(
+            "let x = 1; let g = || x + 1; let x = \"a\"; (g(), x)",
+            "(i64, str)",
+        );
+        accepts("let x = 1; { let g = || x + 1; let x = \"a\"; g() }", "i64");
+        accepts("let x = 1; { let x = || x; x() }", "i64");
+        accepts(
             "let x = 1; { fn g() -> i64 { x } let x = \"a\"; g() }",
-            &["E0402 ‹x› this block declares `x` later"],
+            "i64",
         );
-        // Read at once, the name still means the outer variable.
         accepts(
             "let x = 1; { let y = x; let x = \"a\"; (x, y) }",
             "(str, i64)",
@@ -1229,14 +1238,12 @@ mod sessions {
     }
 
     #[test]
-    fn a_global_is_declared_once_across_programs() {
+    fn a_later_program_shadows_the_names_of_an_earlier_one() {
         let mut repl = Repl::new();
         repl.accepts("let x = 1; let g = || x;", "()");
-        repl.rejects(
-            "let x = \"a\";",
-            &["E0428 ‹x› an earlier program already declares `x`"],
-        );
-        repl.accepts("g() + { let x = 2; x }", "i64");
+        repl.accepts("let x = \"a\"; x", "str");
+        repl.accepts("(g(), x)", "(i64, str)");
+        repl.accepts("fn g() -> str { x } g()", "str");
     }
 
     #[test]

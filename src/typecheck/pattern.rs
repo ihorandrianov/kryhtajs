@@ -35,7 +35,7 @@ impl Checker<'_> {
         let mut checked = Some(vec![]);
         for arm in arms {
             let ((), leaves) = self.branch(|checker| {
-                checker.scopes.push(checker.depth());
+                checker.scopes.push();
                 let pattern = checker.pattern(arm.pattern, &subject, &mut Bound::new());
                 if let Some(guard) = arm.guard {
                     checker.check(guard, &Expected::plain(Type::Bool));

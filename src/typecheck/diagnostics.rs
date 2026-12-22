@@ -58,8 +58,6 @@ pub enum Code {
     NotCallable,
     InfiniteType,
     NotSupported,
-    /// A closure would read a name that its block declares only later.
-    CapturedBeforeDeclaration,
     UnreachableArm,
 }
 
@@ -120,8 +118,7 @@ impl Code {
             | Code::NotIndexable
             | Code::NotCallable
             | Code::InfiniteType
-            | Code::NotSupported
-            | Code::CapturedBeforeDeclaration => Severity::Error,
+            | Code::NotSupported => Severity::Error,
         }
     }
 }
@@ -147,7 +144,6 @@ impl fmt::Display for Code {
             Code::Operands => "E0369",
             Code::ImmutableAssignment => "E0384",
             Code::MissingEffect => "E0401",
-            Code::CapturedBeforeDeclaration => "E0402",
             Code::DuplicateGeneric => "E0403",
             Code::UnknownEffect => "E0405",
             Code::WrongDeclaration => "E0406",
