@@ -1,5 +1,4 @@
 //! Logical heap accounting: deterministic, platform-independent cost model.
-//! See docs/superpowers/specs/2026-07-17-memory-budgets-design.md.
 
 pub const OBJECT_BASE: u64 = 64;
 pub const ENV_BASE: u64 = 32;

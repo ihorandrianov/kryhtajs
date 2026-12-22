@@ -1,5 +1,5 @@
 //! Hierarchical fuel meters: deterministic step budgets, carved out from
-//! parent budgets at fork. See docs/superpowers/specs/2026-07-16-fuel-preemption-design.md.
+//! parent budgets at fork.
 
 use crate::error::{JSError, Result};
 

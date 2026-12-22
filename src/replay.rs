@@ -1,6 +1,5 @@
 //! The deterministic replay log: an append-only record of every host answer
 //! in application order, so a run can be re-executed from source + log alone.
-//! See docs/superpowers/specs/2026-07-13-replay-log-design.md.
 
 use crate::error::{JSError, Result};
 use crate::host::{HostValue, RunOutcome};
