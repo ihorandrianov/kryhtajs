@@ -71,7 +71,6 @@ fn some(value: HostValue) -> HostValue {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_program_sends_structs_enums_and_maps() {
     for (source, expected) in [
         ("Point { y: 2, x: 1 }", point(&[("x", 1), ("y", 2)])),
@@ -112,7 +111,6 @@ fn a_program_sends_structs_enums_and_maps() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_host_answers_structs_enums_and_maps() {
     for (value, expected) in [
         (point(&[("x", 1), ("y", 2)]), "Point { x: 1, y: 2 }"),
@@ -145,7 +143,6 @@ fn a_host_answers_structs_enums_and_maps() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn an_answer_that_names_something_unknown_is_refused() {
     let one = || vec![HostValue::Int(1)];
     for (value, expected) in [
@@ -225,7 +222,6 @@ fn an_answer_that_names_something_unknown_is_refused() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_refused_answer_changes_nothing_and_is_not_recorded() {
     let dir = std::env::temp_dir().join(format!("vuzol-refused-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -262,7 +258,6 @@ fn a_refused_answer_changes_nothing_and_is_not_recorded() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_value_inside_itself_cannot_cross() {
     for source in [
         "{ let a = Node { id: 1, next: Option::None }; a.next = Option::Some(a); a }",
@@ -281,7 +276,6 @@ fn a_value_inside_itself_cannot_cross() {
 /// a value must not cross, or a run that waits for its answer could not be
 /// restored.
 #[test]
-#[ignore = "the next commit"]
 fn a_value_that_is_nested_too_deep_cannot_cross() {
     let nested = |levels: u32| {
         format!(

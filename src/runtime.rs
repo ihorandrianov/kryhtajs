@@ -567,6 +567,9 @@ impl Runtime {
                 fiber_id.0
             )));
         }
+        // Before the log has it: a wrong answer in the log would fail every
+        // replay.
+        crate::host::check_host_value(&self.interpreter, &value)?;
         if matches!(self.log, LogMode::Recording(_)) {
             // Only the recording path needs effect/args off the fiber — the
             // clone would be wasted work on every plain (non-logged) call.

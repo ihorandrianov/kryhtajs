@@ -1407,8 +1407,7 @@ impl CEKH {
             }
             Callee::NewMap => {
                 Arity::Exactly(0).check(args.len(), || "`Map::new`".to_string())?;
-                let id = self.alloc_object(Object::map(MapData::default()));
-                self.control = Control::Value(JSValue::Map(id));
+                self.control = Control::Value(self.new_map(MapData::default()));
                 self.cont = k;
                 Ok(())
             }
@@ -1763,7 +1762,7 @@ impl CEKH {
     }
 
     /// The variant that `scope::name` names. `None` if `scope` is no type.
-    fn find_variant(&self, scope: StrId, name: StrId) -> Result<Option<VariantId>> {
+    pub(crate) fn find_variant(&self, scope: StrId, name: StrId) -> Result<Option<VariantId>> {
         let Some(def) = self.types.find(scope) else {
             return Ok(None);
         };
@@ -1805,7 +1804,7 @@ impl CEKH {
     }
 
     /// The struct `name`, or the variant `scope::name` with named fields.
-    fn find_record(&self, scope: Option<StrId>, name: StrId) -> Result<RecordId> {
+    pub(crate) fn find_record(&self, scope: Option<StrId>, name: StrId) -> Result<RecordId> {
         let Some(scope) = scope else {
             let def = self
                 .types
@@ -1828,9 +1827,16 @@ impl CEKH {
         }
     }
 
+    pub(crate) fn record_name(&self, record: RecordId) -> String {
+        match record {
+            RecordId::Struct(def) => self.type_name(def).to_string(),
+            RecordId::Variant(variant) => self.variant_name(variant),
+        }
+    }
+
     /// The place of each field in `given`, or the fault that they are not the
     /// fields of `record`.
-    fn slots(
+    pub(crate) fn slots(
         &self,
         record: RecordId,
         given: impl IntoIterator<Item = StrId>,
@@ -1841,10 +1847,7 @@ impl CEKH {
             .field_names(record)
             .ok_or(JSError::InternalError("a literal of an unknown type"))?;
         field_slots(&fields, given, rest).map_err(|mismatch| {
-            let record = match record {
-                RecordId::Struct(def) => self.type_name(def).to_string(),
-                RecordId::Variant(variant) => self.variant_name(variant),
-            };
+            let record = self.record_name(record);
             JSError::Message(match mismatch {
                 FieldMismatch::Unknown(name) => {
                     format!("`{record}` has no field `{}`", self.name_text(name))
@@ -1860,7 +1863,7 @@ impl CEKH {
     }
 
     /// A variant is written in another way than its payload asks for.
-    fn variant_form_fault(&self, variant: VariantId) -> JSError {
+    pub(crate) fn variant_form_fault(&self, variant: VariantId) -> JSError {
         let name = self.variant_name(variant);
         JSError::Message(match self.payload_shape(variant) {
             Some(PayloadShape::Tuple(_)) => format!("`{name}` is written `{name}(..)`"),
@@ -1893,6 +1896,11 @@ impl CEKH {
         debug_assert_eq!(self.types.fields(def).map(<[_]>::len), Some(fields.len()));
         self.growth_bytes += crate::heap::PER_ENTRY * fields.len() as u64;
         JSValue::Struct(self.alloc_object(Object::structure(def, fields)))
+    }
+
+    pub(crate) fn new_map(&mut self, data: MapData) -> JSValue {
+        self.growth_bytes += 2 * crate::heap::PER_ENTRY * data.len() as u64;
+        JSValue::Map(self.alloc_object(Object::map(data)))
     }
 
     /// `payload` must have each value that `variant` holds, in declaration
