@@ -11,6 +11,8 @@
 //! `unify` does not treat `!` specially: `!` equals only itself, so `Vec<!>` is
 //! not a `Vec<i64>`. Only `coerce` lets `!` stand for any type.
 
+use std::collections::BTreeSet;
+
 use crate::types::{
     EffectDefId, EffectRow, FnType, Generics, HandlerType, RowParamId, RowTail, RowVarId, Scheme,
     Substitution, TyVarId, Type,
@@ -105,6 +107,19 @@ impl RowPart {
     }
 }
 
+/// The unsolved variables of some types, row tails included.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FreeVars {
+    pub types: BTreeSet<TyVarId>,
+    pub rows: BTreeSet<RowVarId>,
+}
+
+impl FreeVars {
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty() && self.rows.is_empty()
+    }
+}
+
 impl Solver {
     pub fn fresh_type(&mut self) -> Type {
         let id = u32::try_from(self.types.len()).expect("fewer than 2^32 type variables");
@@ -181,6 +196,49 @@ impl Solver {
     pub fn zonk(&self, ty: &Type) -> Type {
         self.resolve(ty)
             .map_children(&|child| self.zonk(child), &|row| self.zonk_row(row))
+    }
+
+    /// Replaces every solved variable in `ty` and keeps the others, so that
+    /// inference can go on with the result.
+    pub fn expand(&self, ty: &Type) -> Type {
+        self.resolve(ty)
+            .map_children(&|child| self.expand(child), &|row| self.resolve_row(row))
+    }
+
+    pub fn free_vars(&self, ty: &Type) -> FreeVars {
+        let mut free = FreeVars::default();
+        self.add_free_vars(ty, &mut free);
+        free
+    }
+
+    pub fn add_free_vars(&self, ty: &Type, free: &mut FreeVars) {
+        let ty = self.resolve(ty);
+        match &ty {
+            Type::Var(var) => {
+                free.types.insert(*var);
+            }
+            Type::Fn(function) => self.add_free_row_vars(&function.effects, free),
+            Type::Handler(handler) => self.add_free_row_vars(&handler.residual, free),
+            _ => {}
+        }
+        for child in ty.children() {
+            self.add_free_vars(child, free);
+        }
+    }
+
+    pub fn add_free_row_vars(&self, row: &EffectRow, free: &mut FreeVars) {
+        if let RowTail::Var(var) = self.resolve_row(row).tail() {
+            free.rows.insert(var);
+        }
+    }
+
+    /// Ends an open row, so that it takes no more effects.
+    pub fn close_row(&mut self, row: &EffectRow) {
+        let tail = self.resolve_row(row).tail();
+        if let RowTail::Var(var) = tail {
+            let end = self.param_of(tail).map_or(RowTail::Closed, RowTail::Param);
+            self.rows[var.0 as usize] = RowVar::Solved(EffectRow::new([], end));
+        }
     }
 
     /// Replaces the solved tail of `row`.
@@ -503,8 +561,6 @@ fn unmatched(left: &EffectRow, right: &EffectRow) -> (Vec<EffectDefId>, Vec<Effe
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
     use crate::types::{TypeDefId, TypeParamId};
 
@@ -543,6 +599,66 @@ mod tests {
 
     fn mismatch(expected: Type, found: Type) -> Cause {
         Cause::Mismatch { expected, found }
+    }
+
+    fn free(solver: &Solver, ty: &Type) -> (usize, usize) {
+        let free = solver.free_vars(ty);
+        (free.types.len(), free.rows.len())
+    }
+
+    #[test]
+    fn free_vars_are_the_unsolved_ones_and_include_row_tails() {
+        let mut solver = Solver::default();
+        let (a, b, tail) = (solver.fresh_type(), solver.fresh_type(), solver.fresh_row());
+        let ty = Type::function(
+            vec![a.clone(), Type::vec(b.clone())],
+            a.clone(),
+            tail.clone(),
+        );
+        assert_eq!(free(&solver, &ty), (2, 1));
+
+        solver.unify(&a, &Type::I64).unwrap();
+        assert_eq!(free(&solver, &ty), (1, 1));
+
+        // Solving a tail to a longer row leaves the new tail free.
+        solver.include_row(&closed([PRINT]), &tail).unwrap();
+        assert_eq!(free(&solver, &ty), (1, 1));
+        solver.unify_rows(&closed([PRINT]), &tail).unwrap();
+        assert_eq!(free(&solver, &ty), (1, 0));
+    }
+
+    #[test]
+    fn a_closed_row_takes_no_more_effects() {
+        let mut solver = Solver::default();
+        let ambient = solver.fresh_row();
+        solver.include_row(&closed([PRINT]), &ambient).unwrap();
+        solver.close_row(&ambient);
+        assert_eq!(solver.zonk_row(&ambient), closed([PRINT]));
+        assert!(solver.include_row(&closed([READ]), &ambient).is_err());
+        solver.close_row(&ambient);
+    }
+
+    #[test]
+    fn closing_a_row_keeps_the_parameter_it_must_include() {
+        let mut solver = Solver::default();
+        let ambient = solver.fresh_row();
+        solver.include_row(&row([], E), &ambient).unwrap();
+        solver.close_row(&ambient);
+        assert_eq!(solver.zonk_row(&ambient), row([], E));
+        assert!(solver.include_row(&closed([READ]), &ambient).is_err());
+    }
+
+    #[test]
+    fn expand_keeps_a_tail_that_can_still_grow() {
+        let mut solver = Solver::default();
+        let ambient = solver.fresh_row();
+        solver.include_row(&row([], E), &ambient).unwrap();
+        let ty = thunk(ambient.clone());
+        let expanded = solver.expand(&ty);
+        assert_eq!(solver.zonk(&ty), thunk(row([], E)));
+
+        solver.include_row(&closed([PRINT]), &ambient).unwrap();
+        assert_eq!(solver.zonk(&expanded), thunk(row([PRINT], E)));
     }
 
     fn missing(result: Result<(), Box<RowError>>) -> RowPart {
