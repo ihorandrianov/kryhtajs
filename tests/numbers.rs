@@ -284,12 +284,16 @@ fn casting_to_i64_faults_outside_its_range() {
 
 #[test]
 fn casting_nan_and_infinity_to_i64_faults() {
-    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    for (value, expected) in [
+        (f64::NAN, "NaN does not fit i64"),
+        (f64::INFINITY, "Infinity does not fit i64"),
+        (f64::NEG_INFINITY, "-Infinity does not fit i64"),
+    ] {
         let mut runtime = granted("Ask");
         let call = pending(runtime.eval_hosted("perform Ask!() as i64").unwrap());
         runtime.resume_with(call.id, HostValue::Float(value)).unwrap();
         let error = runtime.run_hosted_continue().unwrap_err().to_string();
-        assert!(error.contains("does not fit i64"), "{value}: {error}");
+        assert!(error.contains(expected), "{value}: {error}");
     }
 }
 

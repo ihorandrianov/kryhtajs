@@ -130,3 +130,35 @@ fn fuel_flag_works_in_any_position() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("more than once"));
 }
+
+#[test]
+fn printing_shows_the_kind_of_a_number() {
+    let dir = std::env::temp_dir().join("vuzol_cli_numbers");
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("number.js");
+    let bin = env!("CARGO_BIN_EXE_vuzol");
+
+    for (number, expected) in [
+        ("2", "2"),
+        ("2.0", "2.0"),
+        ("2.5", "2.5"),
+        ("-0.0", "-0.0"),
+        ("9007199254740993", "9007199254740993"),
+        ("9223372036854775808.0", "9.223372036854776e18"),
+        ("10.0 ** 16.0", "1e16"),
+        ("0.0 / 0.0", "NaN"),
+        ("1.0 / 0.0", "Infinity"),
+        ("-1.0 / 0.0", "-Infinity"),
+    ] {
+        // Print!, the program result, and a result nested in an array.
+        for (tail, shown) in [
+            ("perform Print!(x); x", format!("{expected}\n{expected}\n")),
+            ("[x]", format!("[{expected}]\n")),
+        ] {
+            std::fs::write(&script, format!("let x = {number}; {tail}")).unwrap();
+            let out = Command::new(bin).arg(&script).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), shown, "{number}; {tail}");
+        }
+    }
+}
