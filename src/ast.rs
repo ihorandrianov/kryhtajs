@@ -151,6 +151,10 @@ impl BinaryOp {
 pub enum UnaryOp {
     Neg,
     Not,
+    /// The cast `x as i64`.
+    ToI64,
+    /// The cast `x as f64`.
+    ToF64,
 }
 
 impl UnaryOp {
@@ -158,6 +162,8 @@ impl UnaryOp {
         match self {
             UnaryOp::Neg => "-",
             UnaryOp::Not => "!",
+            UnaryOp::ToI64 => "as i64",
+            UnaryOp::ToF64 => "as f64",
         }
     }
 }

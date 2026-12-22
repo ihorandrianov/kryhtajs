@@ -525,7 +525,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_multiplicative(&mut self) -> Result<ExprId> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_cast()?;
         loop {
             let op = match &self.current {
                 Token::Star => BinaryOp::Mul,
@@ -535,10 +535,30 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.advance()?;
-            let right = self.parse_unary()?;
+            let right = self.parse_cast()?;
             left = self.arena.alloc_expr(Expr::Binary { op, left, right });
         }
         Ok(left)
+    }
+
+    fn parse_cast(&mut self) -> Result<ExprId> {
+        let mut operand = self.parse_unary()?;
+        while self.check(&Token::As) {
+            self.advance()?;
+            let op = match self.advance()? {
+                Token::Identifier("i64") => UnaryOp::ToI64,
+                Token::Identifier("f64") => UnaryOp::ToF64,
+                _ => {
+                    return Err(JSError::syntax(
+                        "'as' casts to i64 or f64",
+                        self.lexer.line(),
+                        self.lexer.column(),
+                    ));
+                }
+            };
+            operand = self.arena.alloc_expr(Expr::Unary { op, operand });
+        }
+        Ok(operand)
     }
 
     fn parse_unary(&mut self) -> Result<ExprId> {

@@ -273,6 +273,7 @@ Supported operators, from lower to higher precedence, are:
 | Comparison | `<`, `<=`, `>`, `>=` |
 | Additive | `+`, `-` |
 | Multiplicative | `*`, `/`, `%`, `**` |
+| Cast | `as` |
 | Prefix | `-`, `!`, `++`, `--` |
 | Postfix | `++`, `--` |
 | Access and call | `.`, `[]`, `()` |
@@ -289,6 +290,11 @@ the fiber, and the message names the operator or the kinds involved:
   `perform Print!("total:", 3)`.
 - `-`, `*`, `/`, `%`, `**`, and unary `-` take numbers. For example,
   `"6" - 1` faults with `` `-` takes numbers, got string and number ``.
+- `x as i64` and `x as f64` convert a number. A cast to `i64` drops the
+  fraction. It faults when the value is NaN, infinite, or outside the `i64`
+  range, as in `NaN does not fit i64`. A cast to `f64` rounds to the nearest
+  `f64`, because integers past 2^53 may have no exact `f64`. `-1.5 as i64` is
+  `-1`, and `a * b as f64` casts only `b`.
 - `<`, `<=`, `>`, and `>=` take two numbers or two strings. Strings compare
   by Unicode code point, so `"10" < "9"` is `true`.
 - `==` and `!=` take two values of the same kind. Numbers compare by value,

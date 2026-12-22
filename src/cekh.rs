@@ -1544,6 +1544,16 @@ impl CEKH {
                     val.kind()
                 ))),
             },
+            UnaryOp::ToI64 => match val {
+                JSValue::Int(_) => Ok(val),
+                JSValue::Float(f) => truncate(f).map(JSValue::Int),
+                _ => Err(number_fault(op, val)),
+            },
+            UnaryOp::ToF64 => match val {
+                JSValue::Int(n) => Ok(JSValue::Float(n as f64)),
+                JSValue::Float(_) => Ok(val),
+                _ => Err(number_fault(op, val)),
+            },
         }
     }
 
@@ -2432,13 +2442,26 @@ fn boolean_operand(op: BinaryOp, val: JSValue) -> Result<bool> {
 }
 
 fn number_operand(op: UnaryOp, val: JSValue) -> Result<f64> {
-    val.as_float().ok_or_else(|| {
-        JSError::Message(format!(
-            "`{}` takes a number, got {}",
-            op.symbol(),
-            val.kind()
-        ))
-    })
+    val.as_float().ok_or_else(|| number_fault(op, val))
+}
+
+fn number_fault(op: UnaryOp, val: JSValue) -> JSError {
+    JSError::Message(format!(
+        "`{}` takes a number, got {}",
+        op.symbol(),
+        val.kind()
+    ))
+}
+
+/// The integer part of `f`. The upper bound is 2^63 itself, excluded, because
+/// `i64::MAX as f64` rounds up to it and Rust's `as` would then saturate.
+fn truncate(f: f64) -> Result<i64> {
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if (-TWO_POW_63..TWO_POW_63).contains(&f) {
+        Ok(f as i64)
+    } else {
+        Err(JSError::Message(format!("{f:?} does not fit i64")))
+    }
 }
 
 fn number_operands(op: BinaryOp, left: JSValue, right: JSValue) -> Result<(f64, f64)> {

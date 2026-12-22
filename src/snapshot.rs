@@ -713,6 +713,8 @@ fn read_unary_op(r: &mut ByteReader) -> Result<UnaryOp> {
     Ok(match r.u8()? {
         0 => UnaryOp::Neg,
         1 => UnaryOp::Not,
+        2 => UnaryOp::ToI64,
+        3 => UnaryOp::ToF64,
         tag => {
             return Err(JSError::Message(format!(
                 "snapshot: bad unary op tag {tag}"
@@ -2691,7 +2693,12 @@ mod tests {
         for op in bin_ops {
             write_binary_op(&mut w, op);
         }
-        let unary_ops = [UnaryOp::Neg, UnaryOp::Not];
+        let unary_ops = [
+            UnaryOp::Neg,
+            UnaryOp::Not,
+            UnaryOp::ToI64,
+            UnaryOp::ToF64,
+        ];
         for op in unary_ops {
             write_unary_op(&mut w, op);
         }
