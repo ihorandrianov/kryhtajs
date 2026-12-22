@@ -21,6 +21,22 @@ pub enum JSError {
     StackOverflow,
 }
 
+/// The causes of a failure that a program can tell apart. Everything else is
+/// `Internal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultKind {
+    OutOfFuel,
+    OutOfMemory,
+    IndexOutOfBounds,
+    DivisionByZero,
+    Overflow,
+    InvalidCast,
+    NoMatch,
+    /// The host could not do what the program asked for.
+    HostError,
+    Internal,
+}
+
 #[derive(Debug, Clone)]
 pub struct SyntaxError {
     pub message: Cow<'static, str>,
@@ -75,6 +91,10 @@ impl JSError {
 
     pub fn runtime_error(message: &'static str) -> Self {
         JSError::InternalError(message)
+    }
+
+    pub fn fault_kind(&self) -> FaultKind {
+        FaultKind::Internal
     }
 
     /// Shorthand: JSError::SyntaxError("message")
