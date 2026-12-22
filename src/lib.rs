@@ -27,6 +27,7 @@ pub mod parser;
 pub mod replay;
 pub mod runtime;
 pub mod snapshot;
+pub mod span;
 pub mod storage;
 pub mod string_pool;
 pub mod value;

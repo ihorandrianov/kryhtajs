@@ -428,10 +428,10 @@ fn math_functions_take_f64() {
 #[test]
 fn test_eval_survives_syntax_error() {
     let mut runtime = Runtime::new();
-    runtime.eval("let msg = 'hello'").unwrap();
+    runtime.eval("let msg = \"hello\"").unwrap();
     assert!(runtime.eval("let ] nonsense").is_err());
     assert_eq!(
-        runtime.eval("msg == 'hello'").unwrap(),
+        runtime.eval("msg == \"hello\"").unwrap(),
         JSValue::Bool(true),
         "session state must survive a failed parse"
     );
@@ -949,7 +949,7 @@ fn unit_literal_pattern_matches_only_unit() {
 fn nullish_coalescing_is_a_syntax_error() {
     match run_js("let a = 1; a ?? 2") {
         Err(JSError::SyntaxError(error)) => assert!(
-            error.message.contains("'??' is not supported"),
+            error.message.contains("`??` is not supported"),
             "{}",
             error.message
         ),

@@ -1,15 +1,20 @@
 //! JavaScript parser
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::ast::{AstArena, BinaryOp, Expr, ExprId, Pattern, PatternId, Stmt, StmtId, UnaryOp};
 use crate::error::{JSError, Result};
 use crate::lexer::{INT_OUT_OF_RANGE, Lexer, Token};
+use crate::span::{LineCol, Span};
 use crate::string_pool::{StrId, StringPool};
 
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
     current: Token<'a>,
+    current_span: Span,
+    /// The span of the last consumed token.
+    previous_span: Span,
     arena: AstArena,
     strings: StringPool,
 }
@@ -26,19 +31,36 @@ impl<'a> Parser<'a> {
     /// Parse into an existing arena so ids from earlier parses stay valid
     /// (functions defined in a previous eval keep working).
     pub fn with_state(source: &'a str, strings: StringPool, arena: AstArena) -> Result<Self> {
-        let mut lexer = Lexer::new(source);
-        let current = lexer.next_token()?;
+        let mut lexer = Lexer::new(source)?;
+        let (current, current_span) = lexer.next_token()?;
         Ok(Self {
             lexer,
             current,
+            current_span,
+            previous_span: Span::default(),
             arena,
             strings,
         })
     }
 
     fn advance(&mut self) -> Result<Token<'a>> {
-        let prev = std::mem::replace(&mut self.current, self.lexer.next_token()?);
-        Ok(prev)
+        let (next, span) = self.lexer.next_token()?;
+        self.previous_span = std::mem::replace(&mut self.current_span, span);
+        Ok(std::mem::replace(&mut self.current, next))
+    }
+
+    fn error_at(&self, span: Span, message: impl Into<Cow<'static, str>>) -> JSError {
+        JSError::syntax(message, LineCol::of(self.lexer.source(), span.start))
+    }
+
+    /// An error that points at the next token.
+    fn error(&self, message: impl Into<Cow<'static, str>>) -> JSError {
+        self.error_at(self.current_span, message)
+    }
+
+    /// An error that points at the token `advance` just returned.
+    fn error_at_previous(&self, message: impl Into<Cow<'static, str>>) -> JSError {
+        self.error_at(self.previous_span, message)
     }
 
     fn check(&self, token: &Token) -> bool {
@@ -47,11 +69,7 @@ impl<'a> Parser<'a> {
 
     fn consume(&mut self, expected: Token) -> Result<()> {
         if !self.check(&expected) {
-            return Err(JSError::syntax(
-                "Unexpected token",
-                self.lexer.line(),
-                self.lexer.column(),
-            ));
+            return Err(self.error("Unexpected token"));
         }
         self.advance()?;
         Ok(())
@@ -61,7 +79,7 @@ impl<'a> Parser<'a> {
     /// instead of wrapping.
     fn list_len(&self, len: usize, too_long: &'static str) -> Result<u16> {
         u16::try_from(len)
-            .map_err(|_| JSError::syntax(too_long, self.lexer.line(), self.lexer.column()))
+            .map_err(|_| self.error(too_long))
     }
 
     fn push_params(&mut self, params: &[StrId], too_long: &'static str) -> Result<(u32, u16)> {
@@ -73,11 +91,7 @@ impl<'a> Parser<'a> {
             .filter(|name| self.strings.get(**name) != Some("_"))
             .any(|name| !seen.insert(*name));
         if repeats {
-            return Err(JSError::syntax(
-                "duplicate parameter name",
-                self.lexer.line(),
-                self.lexer.column(),
-            ));
+            return Err(self.error("duplicate parameter name"));
         }
         let start = self.arena.start_param_list();
         for name in params {
@@ -129,16 +143,8 @@ impl<'a> Parser<'a> {
             // Exceptions are not part of the language: expected failures are
             // values ({ok}/{err} + match), recoverable ones are effects
             // (perform/handle), and faults kill the fiber (observed at Join).
-            Token::Throw => Err(JSError::syntax(
-                "'throw' is not supported — return an {err: ...} value or perform an effect",
-                self.lexer.line(),
-                self.lexer.column(),
-            )),
-            Token::Try => Err(JSError::syntax(
-                "'try' is not supported — use 'handle { ... } with { ... }' for recoverable errors",
-                self.lexer.line(),
-                self.lexer.column(),
-            )),
+            Token::Throw => Err(self.error("'throw' is not supported — return an {err: ...} value or perform an effect")),
+            Token::Try => Err(self.error("'try' is not supported — use 'handle { ... } with { ... }' for recoverable errors")),
             Token::LBrace => self.parse_block(),
             Token::Semicolon => {
                 self.advance()?;
@@ -159,19 +165,11 @@ impl<'a> Parser<'a> {
         let name = match self.advance()? {
             Token::Identifier(s) => self.strings.intern(s),
             _ => {
-                return Err(JSError::syntax(
-                    "Expected identifier",
-                    self.lexer.line(),
-                    self.lexer.column(),
-                ));
+                return Err(self.error_at_previous("Expected identifier"));
             }
         };
         if !self.check(&Token::Eq) {
-            return Err(JSError::syntax(
-                "'let' needs an initializer",
-                self.lexer.line(),
-                self.lexer.column(),
-            ));
+            return Err(self.error("'let' needs an initializer"));
         }
         self.advance()?;
         let init = self.parse_expression()?;
@@ -186,11 +184,7 @@ impl<'a> Parser<'a> {
         let name = match self.advance()? {
             Token::Identifier(s) => self.strings.intern(s),
             _ => {
-                return Err(JSError::syntax(
-                    "Expected identifier",
-                    self.lexer.line(),
-                    self.lexer.column(),
-                ));
+                return Err(self.error_at_previous("Expected identifier"));
             }
         };
         self.consume(Token::Eq)?;
@@ -277,11 +271,7 @@ impl<'a> Parser<'a> {
         let name = match self.advance()? {
             Token::Identifier(s) => self.strings.intern(s),
             _ => {
-                return Err(JSError::syntax(
-                    "Expected function name",
-                    self.lexer.line(),
-                    self.lexer.column(),
-                ));
+                return Err(self.error_at_previous("Expected function name"));
             }
         };
         let (params_start, params_count, body) = self.parse_function_params_body()?;
@@ -301,11 +291,7 @@ impl<'a> Parser<'a> {
                 match self.advance()? {
                     Token::Identifier(s) => params.push(self.strings.intern(s)),
                     _ => {
-                        return Err(JSError::syntax(
-                            "Expected parameter name",
-                            self.lexer.line(),
-                            self.lexer.column(),
-                        ));
+                        return Err(self.error_at_previous("Expected parameter name"));
                     }
                 }
                 if !self.check(&Token::Comma) {
@@ -549,11 +535,7 @@ impl<'a> Parser<'a> {
                 Token::Identifier("i64") => UnaryOp::ToI64,
                 Token::Identifier("f64") => UnaryOp::ToF64,
                 _ => {
-                    return Err(JSError::syntax(
-                        "'as' casts to i64 or f64",
-                        self.lexer.line(),
-                        self.lexer.column(),
-                    ));
+                    return Err(self.error_at_previous("'as' casts to i64 or f64"));
                 }
             };
             operand = self.arena.alloc_expr(Expr::Unary { op, operand });
@@ -565,19 +547,8 @@ impl<'a> Parser<'a> {
         let op = match &self.current {
             Token::Minus => UnaryOp::Neg,
             Token::Bang => UnaryOp::Not,
-            Token::Tilde => {
-                return Err(JSError::syntax(
-                    "unary '~' is not supported",
-                    self.lexer.line(),
-                    self.lexer.column(),
-                ));
-            }
             Token::Plus => {
-                return Err(JSError::syntax(
-                    "unary '+' is not supported",
-                    self.lexer.line(),
-                    self.lexer.column(),
-                ));
+                return Err(self.error("unary '+' is not supported"));
             }
             Token::PlusPlus | Token::MinusMinus => {
                 let is_inc = self.check(&Token::PlusPlus);
@@ -609,11 +580,7 @@ impl<'a> Parser<'a> {
 
     fn update(&mut self, operand: ExprId, is_pre: bool, is_inc: bool) -> Result<ExprId> {
         let Some(Expr::Identifier(name)) = self.arena.get_expr(operand) else {
-            return Err(JSError::syntax(
-                "'++' and '--' only update a variable",
-                self.lexer.line(),
-                self.lexer.column(),
-            ));
+            return Err(self.error("'++' and '--' only update a variable"));
         };
         Ok(self.arena.alloc_expr(Expr::Update {
             name,
@@ -662,11 +629,7 @@ impl<'a> Parser<'a> {
                     let property = match self.advance()? {
                         Token::Identifier(s) => self.strings.intern(s),
                         _ => {
-                            return Err(JSError::syntax(
-                                "Expected property name",
-                                self.lexer.line(),
-                                self.lexer.column(),
-                            ));
+                            return Err(self.error_at_previous("Expected property name"));
                         }
                     };
                     expr = self.arena.alloc_expr(Expr::Member {
@@ -696,22 +659,14 @@ impl<'a> Parser<'a> {
             Token::False => Ok(self.arena.alloc_expr(Expr::Bool(false))),
             Token::Int(n) => Ok(self.arena.alloc_expr(Expr::Int(n))),
             Token::Float(f) => Ok(self.arena.alloc_expr(Expr::Float(f))),
-            Token::I64MinMagnitude => Err(JSError::syntax(
-                INT_OUT_OF_RANGE,
-                self.lexer.line(),
-                self.lexer.column(),
-            )),
+            Token::I64MinMagnitude => Err(self.error_at_previous(INT_OUT_OF_RANGE)),
             Token::String(s) => {
                 let str_id = self.strings.intern(s);
                 Ok(self.arena.alloc_expr(Expr::String(str_id)))
             }
             Token::Identifier(s) => {
                 if s == "_" {
-                    return Err(JSError::syntax(
-                        "`_` cannot be read; it marks a binding nothing uses",
-                        self.lexer.line(),
-                        self.lexer.column(),
-                    ));
+                    return Err(self.error_at_previous("`_` cannot be read; it marks a binding nothing uses"));
                 }
                 let str_id = self.strings.intern(s);
                 Ok(self.arena.alloc_expr(Expr::Identifier(str_id)))
@@ -755,11 +710,7 @@ impl<'a> Parser<'a> {
                             Token::Identifier(s) => self.strings.intern(s),
                             Token::String(s) => self.strings.intern(s),
                             _ => {
-                                return Err(JSError::syntax(
-                                    "Expected property name",
-                                    self.lexer.line(),
-                                    self.lexer.column(),
-                                ));
+                                return Err(self.error_at_previous("Expected property name"));
                             }
                         };
                         self.consume(Token::Colon)?;
@@ -804,11 +755,7 @@ impl<'a> Parser<'a> {
             Token::Handler => self.parse_handler_expr(),
             Token::Handle => self.parse_handle_expr(),
             Token::Do => self.parse_block_expr(),
-            _ => Err(JSError::syntax(
-                "Unexpected token",
-                self.lexer.line(),
-                self.lexer.column(),
-            )),
+            _ => Err(self.error_at_previous("Unexpected token")),
         }
     }
 
@@ -829,13 +776,13 @@ impl<'a> Parser<'a> {
 
         // An arrow's parameter list is only known once `=>` follows the `)`,
         // so scan ahead and rewind to parse a parenthesized expression.
-        let rewind = (self.lexer.clone(), self.current.clone());
+        let rewind = (self.lexer.clone(), self.current.clone(), self.current_span);
         if let Some(params) = self.scan_arrow_params()? {
             let (params_start, params_count) =
                 self.push_params(&params, "a function takes at most 65535 parameters")?;
             return self.parse_arrow_body(params_start, params_count);
         }
-        (self.lexer, self.current) = rewind;
+        (self.lexer, self.current, self.current_span) = rewind;
         let expr = self.parse_expression()?;
         self.consume(Token::RParen)?;
         Ok(expr)
@@ -926,11 +873,7 @@ impl<'a> Parser<'a> {
         let pattern = self.parse_pattern()?;
 
         if self.check(&Token::If) {
-            return Err(JSError::syntax(
-                "match guards are not supported; test the condition inside the arm body",
-                self.lexer.line(),
-                self.lexer.column(),
-            ));
+            return Err(self.error("match guards are not supported; test the condition inside the arm body"));
         }
 
         self.consume(Token::Arrow)?;
@@ -979,11 +922,7 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
             }
-            Token::I64MinMagnitude => Err(JSError::syntax(
-                INT_OUT_OF_RANGE,
-                self.lexer.line(),
-                self.lexer.column(),
-            )),
+            Token::I64MinMagnitude => Err(self.error(INT_OUT_OF_RANGE)),
             Token::String(s) => {
                 let str_id = self.strings.intern(s);
                 self.advance()?;
@@ -1040,11 +979,7 @@ impl<'a> Parser<'a> {
                                 k
                             }
                             _ => {
-                                return Err(JSError::syntax(
-                                    "Expected property name in object pattern",
-                                    self.lexer.line(),
-                                    self.lexer.column(),
-                                ));
+                                return Err(self.error("Expected property name in object pattern"));
                             }
                         };
 
@@ -1078,11 +1013,7 @@ impl<'a> Parser<'a> {
                 }))
             }
 
-            _ => Err(JSError::syntax(
-                "Expected pattern",
-                self.lexer.line(),
-                self.lexer.column(),
-            )),
+            _ => Err(self.error("Expected pattern")),
         }
     }
 
@@ -1095,11 +1026,7 @@ impl<'a> Parser<'a> {
                 id
             }
             _ => {
-                return Err(JSError::syntax(
-                    "Expected effect name after 'perform'",
-                    self.lexer.line(),
-                    self.lexer.column(),
-                ));
+                return Err(self.error("Expected effect name after 'perform'"));
             }
         };
 
@@ -1167,11 +1094,7 @@ impl<'a> Parser<'a> {
                         id
                     }
                     _ => {
-                        return Err(JSError::syntax(
-                            "Expected parameter name in return clause",
-                            self.lexer.line(),
-                            self.lexer.column(),
-                        ));
+                        return Err(self.error("Expected parameter name in return clause"));
                     }
                 };
 
@@ -1186,11 +1109,7 @@ impl<'a> Parser<'a> {
                         id
                     }
                     _ => {
-                        return Err(JSError::syntax(
-                            "Expected effect name",
-                            self.lexer.line(),
-                            self.lexer.column(),
-                        ));
+                        return Err(self.error("Expected effect name"));
                     }
                 };
 
@@ -1209,11 +1128,7 @@ impl<'a> Parser<'a> {
                                 id
                             }
                             _ => {
-                                return Err(JSError::syntax(
-                                    "Expected parameter name",
-                                    self.lexer.line(),
-                                    self.lexer.column(),
-                                ));
+                                return Err(self.error("Expected parameter name"));
                             }
                         };
                         params.push(param);

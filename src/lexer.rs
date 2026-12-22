@@ -1,6 +1,7 @@
-//! JavaScript lexer
+//! Splits Vuzol source into tokens.
 
 use crate::error::{JSError, Result};
+use crate::span::{BytePos, LineCol, Span};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token<'a> {
@@ -25,8 +26,6 @@ pub enum Token<'a> {
     Continue,
     Throw,
     Try,
-    Catch,
-    Finally,
     Match,
     Perform,
     Handle,
@@ -34,10 +33,6 @@ pub enum Token<'a> {
     With,
     As,
     Do,
-    New,
-    InstanceOf,
-    In,
-    Of,
     Plus,
     Minus,
     Star,
@@ -56,27 +51,7 @@ pub enum Token<'a> {
     PipePipe,
     Bang,
     Question,
-    Amp,
-    Pipe,
-    Caret,
-    Tilde,
-    LtLt,
-    GtGt,
-    GtGtGt,
     Eq,
-    PlusEq,
-    MinusEq,
-    StarEq,
-    SlashEq,
-    PercentEq,
-    AmpEq,
-    PipeEq,
-    CaretEq,
-    LtLtEq,
-    GtGtEq,
-    GtGtGtEq,
-    AmpAmpEq,
-    PipePipeEq,
     LParen,
     RParen,
     LBrace,
@@ -89,7 +64,6 @@ pub enum Token<'a> {
     Semicolon,
     Arrow,     // =>
     ThinArrow, // ->
-    Spread,
     Eof,
 }
 
@@ -98,149 +72,192 @@ pub(crate) const INT_OUT_OF_RANGE: &str = "integer literal is out of range for i
 #[derive(Clone)]
 pub struct Lexer<'a> {
     source: &'a str,
-    chars: std::str::Chars<'a>,
-    current: Option<char>,
-    line: u32,
-    column: u32,
-    start_line: u32,
-    start_column: u32,
+    /// Offset of the next character to read.
+    pos: usize,
+    /// Offset where the token being read starts.
+    start: usize,
 }
 
 impl<'a> Lexer<'a> {
-    pub fn new(source: &'a str) -> Self {
-        let mut chars = source.chars();
-        let current = chars.next();
-        Self {
+    pub fn new(source: &'a str) -> Result<Self> {
+        if u32::try_from(source.len()).is_err() {
+            return Err(JSError::Message(
+                "source text is larger than 4 GiB".to_string(),
+            ));
+        }
+        Ok(Self {
             source,
-            chars,
-            current,
-            line: 1,
-            column: 1,
-            start_line: 1,
-            start_column: 1,
-        }
+            pos: 0,
+            start: 0,
+        })
     }
 
-    pub fn line(&self) -> u32 {
-        self.start_line
+    pub fn source(&self) -> &'a str {
+        self.source
     }
 
-    pub fn column(&self) -> u32 {
-        self.start_column
+    /// Reads one token and the span it covers. At the end of the text that is
+    /// `Eof` with an empty span, any number of times.
+    pub fn next_token(&mut self) -> Result<(Token<'a>, Span)> {
+        self.skip_whitespace()?;
+        self.start = self.pos;
+        let token = self.token()?;
+        Ok((token, Span::new(byte_pos(self.start), byte_pos(self.pos))))
     }
 
-    fn advance(&mut self) -> Option<char> {
-        let c = self.current;
-        self.current = self.chars.next();
-        if let Some(ch) = c {
-            if ch == '\n' {
-                self.line += 1;
-                self.column = 1;
-            } else {
-                self.column += 1;
-            }
-        }
-        c
+    /// An error that points at the token being read.
+    fn error(&self, message: impl Into<std::borrow::Cow<'static, str>>) -> JSError {
+        JSError::syntax(message, LineCol::of(self.source, byte_pos(self.start)))
     }
 
     fn peek(&self) -> Option<char> {
-        self.current
+        self.source[self.pos..].chars().next()
     }
 
     fn peek_next(&self) -> Option<char> {
-        self.chars.clone().next()
+        self.source[self.pos..].chars().nth(1)
     }
 
-    fn skip_whitespace(&mut self) {
-        while let Some(c) = self.peek() {
-            match c {
-                ' ' | '\t' | '\r' | '\n' => {
+    fn advance(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += c.len_utf8();
+        Some(c)
+    }
+
+    fn eat(&mut self, expected: char) -> bool {
+        let found = self.peek() == Some(expected);
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    fn skip_while(&mut self, wanted: impl Fn(char) -> bool) {
+        while self.peek().is_some_and(&wanted) {
+            self.advance();
+        }
+    }
+
+    fn skip_whitespace(&mut self) -> Result<()> {
+        loop {
+            match (self.peek(), self.peek_next()) {
+                (Some(' ' | '\t' | '\r' | '\n'), _) => {
                     self.advance();
                 }
-                '/' if self.peek_next() == Some('/') => {
-                    while let Some(c) = self.peek() {
-                        if c == '\n' {
-                            break;
-                        }
-                        self.advance();
-                    }
+                (Some('/'), Some('/')) => self.skip_while(|c| c != '\n'),
+                (Some('/'), Some('*')) => {
+                    self.start = self.pos;
+                    let body = self.pos + "/*".len();
+                    let Some(length) = self.source[body..].find("*/") else {
+                        return Err(self.error("unterminated comment"));
+                    };
+                    self.pos = body + length + "*/".len();
                 }
-                '/' if self.peek_next() == Some('*') => {
-                    self.advance();
-                    self.advance();
-                    while let Some(c) = self.peek() {
-                        if c == '*' && self.peek_next() == Some('/') {
-                            self.advance();
-                            self.advance();
-                            break;
-                        }
-                        self.advance();
-                    }
-                }
-                _ => break,
+                _ => return Ok(()),
             }
         }
     }
 
-    fn offset(&self) -> usize {
-        self.source.len()
-            - self.chars.as_str().len()
-            - self.current.map(|c| c.len_utf8()).unwrap_or(0)
-    }
-
-    fn skip_digits(&mut self) {
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.advance();
+    fn token(&mut self) -> Result<Token<'a>> {
+        let Some(c) = self.advance() else {
+            return Ok(Token::Eof);
+        };
+        if matches!(c, '+' | '-' | '*' | '/' | '%') && self.peek() == Some('=') {
+            return Err(self.error(format!(
+                "`{c}=` is not supported, write the assignment out as in `x = x + 1`"
+            )));
         }
+        Ok(match c {
+            '(' => Token::LParen,
+            ')' => Token::RParen,
+            '{' => Token::LBrace,
+            '}' => Token::RBrace,
+            '[' => Token::LBracket,
+            ']' => Token::RBracket,
+            ',' => Token::Comma,
+            ':' => Token::Colon,
+            ';' => Token::Semicolon,
+            '.' => Token::Dot,
+            '/' => Token::Slash,
+            '%' => Token::Percent,
+            '+' if self.eat('+') => Token::PlusPlus,
+            '+' => Token::Plus,
+            '-' if self.eat('-') => Token::MinusMinus,
+            '-' if self.eat('>') => Token::ThinArrow,
+            '-' => Token::Minus,
+            '*' if self.eat('*') => Token::StarStar,
+            '*' => Token::Star,
+            '=' if self.eat('=') => {
+                if self.peek() == Some('=') {
+                    return Err(self.error("`===` is not supported, use `==`"));
+                }
+                Token::EqEq
+            }
+            '=' if self.eat('>') => Token::Arrow,
+            '=' => Token::Eq,
+            '!' if self.eat('=') => {
+                if self.peek() == Some('=') {
+                    return Err(self.error("`!==` is not supported, use `!=`"));
+                }
+                Token::BangEq
+            }
+            '!' => Token::Bang,
+            '<' if self.eat('=') => Token::LtEq,
+            '<' => Token::Lt,
+            '>' if self.eat('=') => Token::GtEq,
+            '>' => Token::Gt,
+            '&' if self.eat('&') => Token::AmpAmp,
+            '|' if self.eat('|') => Token::PipePipe,
+            '~' => return Err(self.error("`~` is not supported")),
+            '?' if self.peek() == Some('?') => {
+                return Err(
+                    self.error("`??` is not supported, there is no null to fall back from")
+                );
+            }
+            '?' => Token::Question,
+            '"' => self.string()?,
+            '\'' => return Err(self.error("a string is written in double quotes")),
+            '0'..='9' => self.number()?,
+            'a'..='z' | 'A'..='Z' | '_' => self.identifier_or_keyword()?,
+            _ => return Err(self.error(format!("unexpected character `{c}`"))),
+        })
     }
 
-    fn number(&mut self, start_pos: usize) -> Result<Token<'a>> {
-        self.skip_digits();
+    fn number(&mut self) -> Result<Token<'a>> {
+        let is_digit = |c: char| c.is_ascii_digit();
+        self.skip_while(is_digit);
         // The point needs a digit after it, so `a..b` keeps both its dots.
-        let is_float =
-            self.peek() == Some('.') && self.peek_next().is_some_and(|c| c.is_ascii_digit());
+        let is_float = self.peek() == Some('.') && self.peek_next().is_some_and(is_digit);
         if is_float {
             self.advance();
-            self.skip_digits();
+            self.skip_while(is_digit);
         }
-        let text = &self.source[start_pos..self.offset()];
-
-        let out_of_range =
-            |message| Err(JSError::syntax(message, self.start_line, self.start_column));
+        let text = &self.source[self.start..self.pos];
 
         if is_float {
             return match text.parse::<f64>() {
                 Ok(value) if value.is_finite() => Ok(Token::Float(value)),
-                _ => out_of_range("float literal is out of range for f64"),
+                _ => Err(self.error("float literal is out of range for f64")),
             };
         }
         match text.parse::<i64>() {
             Ok(value) => Ok(Token::Int(value)),
             Err(_) if text.parse() == Ok(i64::MIN.unsigned_abs()) => Ok(Token::I64MinMagnitude),
-            Err(_) => out_of_range(INT_OUT_OF_RANGE),
+            Err(_) => Err(self.error(INT_OUT_OF_RANGE)),
         }
     }
 
-    fn identifier_or_keyword(&mut self, start_pos: usize) -> Result<Token<'a>> {
-        while let Some(c) = self.peek() {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
-                self.advance();
-            } else {
-                break;
+    fn identifier_or_keyword(&mut self) -> Result<Token<'a>> {
+        self.skip_while(|c| c.is_ascii_alphanumeric() || c == '_');
+        Ok(match &self.source[self.start..self.pos] {
+            "var" => return Err(self.error("`var` is not supported, use `let`")),
+            "this" => return Err(self.error("`this` is not supported")),
+            "typeof" => return Err(self.error("`typeof` is not supported")),
+            word @ ("undefined" | "null") => {
+                return Err(self.error(format!(
+                    "`{word}` is not supported, use `()` for the unit value"
+                )));
             }
-        }
-
-        let end_pos = self.offset();
-        let text = &self.source[start_pos..end_pos];
-
-        let unsupported =
-            |message| Err(JSError::syntax(message, self.start_line, self.start_column));
-        Ok(match text {
-            "var" => return unsupported("'var' is not supported — use 'let'"),
-            "this" => return unsupported("'this' is not supported"),
-            "typeof" => return unsupported("'typeof' is not supported"),
-            "undefined" => return unsupported("'undefined' is not supported — use '()' for the unit value"),
-            "null" => return unsupported("'null' is not supported — use '()' for the unit value"),
             "true" => Token::True,
             "false" => Token::False,
             "let" => Token::Let,
@@ -255,8 +272,6 @@ impl<'a> Lexer<'a> {
             "continue" => Token::Continue,
             "throw" => Token::Throw,
             "try" => Token::Try,
-            "catch" => Token::Catch,
-            "finally" => Token::Finally,
             "match" => Token::Match,
             "perform" => Token::Perform,
             "handle" => Token::Handle,
@@ -264,276 +279,30 @@ impl<'a> Lexer<'a> {
             "with" => Token::With,
             "as" => Token::As,
             "do" => Token::Do,
-            "new" => Token::New,
-            "instanceof" => Token::InstanceOf,
-            "in" => Token::In,
-            "of" => Token::Of,
-            _ => Token::Identifier(text),
+            name => Token::Identifier(name),
         })
     }
 
-    fn string(&mut self, quote: char) -> Result<Token<'a>> {
-        // Position of current char (first string content char)
-        let start_pos = self.offset();
-
-        while let Some(c) = self.peek() {
-            if c == quote {
-                let end_pos = self.offset();
-                self.advance(); // consume closing quote
-                return Ok(Token::String(&self.source[start_pos..end_pos]));
-            }
-            if c == '\\' {
-                self.advance(); // skip backslash
-                self.advance(); // skip escaped char
-            } else if c == '\n' {
-                return Err(JSError::syntax(
-                    "Unterminated string",
-                    self.line,
-                    self.column,
-                ));
-            } else {
-                self.advance();
+    fn string(&mut self) -> Result<Token<'a>> {
+        let content = self.pos;
+        loop {
+            match self.advance() {
+                Some('"') => return Ok(Token::String(&self.source[content..self.pos - 1])),
+                // The escaped character may be a quote.
+                Some('\\') => {
+                    self.advance();
+                }
+                Some('\n') | None => return Err(self.error("unterminated string")),
+                Some(_) => {}
             }
         }
-
-        Err(JSError::syntax(
-            "Unterminated string",
-            self.line,
-            self.column,
-        ))
     }
+}
 
-    pub fn next_token(&mut self) -> Result<Token<'a>> {
-        self.skip_whitespace();
-        self.start_line = self.line;
-        self.start_column = self.column;
-
-        let c = match self.advance() {
-            Some(c) => c,
-            None => return Ok(Token::Eof),
-        };
-
-        match c {
-            '(' => Ok(Token::LParen),
-            ')' => Ok(Token::RParen),
-            '{' => Ok(Token::LBrace),
-            '}' => Ok(Token::RBrace),
-            '[' => Ok(Token::LBracket),
-            ']' => Ok(Token::RBracket),
-            ',' => Ok(Token::Comma),
-            ':' => Ok(Token::Colon),
-            ';' => Ok(Token::Semicolon),
-            '~' => Ok(Token::Tilde),
-
-            '.' => {
-                if self.peek() == Some('.') && self.peek_next() == Some('.') {
-                    self.advance();
-                    self.advance();
-                    Ok(Token::Spread)
-                } else {
-                    Ok(Token::Dot)
-                }
-            }
-
-            '+' => {
-                if self.peek() == Some('+') {
-                    self.advance();
-                    Ok(Token::PlusPlus)
-                } else if self.peek() == Some('=') {
-                    self.advance();
-                    Ok(Token::PlusEq)
-                } else {
-                    Ok(Token::Plus)
-                }
-            }
-
-            '-' => {
-                if self.peek() == Some('-') {
-                    self.advance();
-                    Ok(Token::MinusMinus)
-                } else if self.peek() == Some('=') {
-                    self.advance();
-                    Ok(Token::MinusEq)
-                } else if self.peek() == Some('>') {
-                    self.advance();
-                    Ok(Token::ThinArrow)
-                } else {
-                    Ok(Token::Minus)
-                }
-            }
-
-            '*' => {
-                if self.peek() == Some('*') {
-                    self.advance();
-                    Ok(Token::StarStar)
-                } else if self.peek() == Some('=') {
-                    self.advance();
-                    Ok(Token::StarEq)
-                } else {
-                    Ok(Token::Star)
-                }
-            }
-
-            '/' => {
-                if self.peek() == Some('=') {
-                    self.advance();
-                    Ok(Token::SlashEq)
-                } else {
-                    Ok(Token::Slash)
-                }
-            }
-
-            '%' => {
-                if self.peek() == Some('=') {
-                    self.advance();
-                    Ok(Token::PercentEq)
-                } else {
-                    Ok(Token::Percent)
-                }
-            }
-
-            '=' => {
-                if self.peek() == Some('=') {
-                    self.advance();
-                    if self.peek() == Some('=') {
-                        return Err(JSError::syntax(
-                            "'===' is not supported, use '=='",
-                            self.start_line,
-                            self.start_column,
-                        ));
-                    }
-                    Ok(Token::EqEq)
-                } else if self.peek() == Some('>') {
-                    self.advance();
-                    Ok(Token::Arrow)
-                } else {
-                    Ok(Token::Eq)
-                }
-            }
-
-            '!' => {
-                if self.peek() == Some('=') {
-                    self.advance();
-                    if self.peek() == Some('=') {
-                        return Err(JSError::syntax(
-                            "'!==' is not supported, use '!='",
-                            self.start_line,
-                            self.start_column,
-                        ));
-                    }
-                    Ok(Token::BangEq)
-                } else {
-                    Ok(Token::Bang)
-                }
-            }
-
-            '<' => {
-                if self.peek() == Some('<') {
-                    self.advance();
-                    if self.peek() == Some('=') {
-                        self.advance();
-                        Ok(Token::LtLtEq)
-                    } else {
-                        Ok(Token::LtLt)
-                    }
-                } else if self.peek() == Some('=') {
-                    self.advance();
-                    Ok(Token::LtEq)
-                } else {
-                    Ok(Token::Lt)
-                }
-            }
-
-            '>' => {
-                if self.peek() == Some('>') {
-                    self.advance();
-                    if self.peek() == Some('>') {
-                        self.advance();
-                        if self.peek() == Some('=') {
-                            self.advance();
-                            Ok(Token::GtGtGtEq)
-                        } else {
-                            Ok(Token::GtGtGt)
-                        }
-                    } else if self.peek() == Some('=') {
-                        self.advance();
-                        Ok(Token::GtGtEq)
-                    } else {
-                        Ok(Token::GtGt)
-                    }
-                } else if self.peek() == Some('=') {
-                    self.advance();
-                    Ok(Token::GtEq)
-                } else {
-                    Ok(Token::Gt)
-                }
-            }
-
-            '&' => {
-                if self.peek() == Some('&') {
-                    self.advance();
-                    if self.peek() == Some('=') {
-                        self.advance();
-                        Ok(Token::AmpAmpEq)
-                    } else {
-                        Ok(Token::AmpAmp)
-                    }
-                } else if self.peek() == Some('=') {
-                    self.advance();
-                    Ok(Token::AmpEq)
-                } else {
-                    Ok(Token::Amp)
-                }
-            }
-
-            '|' => {
-                if self.peek() == Some('|') {
-                    self.advance();
-                    if self.peek() == Some('=') {
-                        self.advance();
-                        Ok(Token::PipePipeEq)
-                    } else {
-                        Ok(Token::PipePipe)
-                    }
-                } else if self.peek() == Some('=') {
-                    self.advance();
-                    Ok(Token::PipeEq)
-                } else {
-                    Ok(Token::Pipe)
-                }
-            }
-
-            '^' => {
-                if self.peek() == Some('=') {
-                    self.advance();
-                    Ok(Token::CaretEq)
-                } else {
-                    Ok(Token::Caret)
-                }
-            }
-
-            '?' if self.peek() == Some('?') => Err(JSError::syntax(
-                "'??' is not supported — there is no null to fall back from",
-                self.start_line,
-                self.start_column,
-            )),
-            '?' => Ok(Token::Question),
-
-            '"' | '\'' => self.string(c),
-
-            '0'..='9' => self.number(self.offset() - c.len_utf8()),
-
-            'a'..='z' | 'A'..='Z' | '_' | '$' => {
-                self.identifier_or_keyword(self.offset() - c.len_utf8())
-            }
-
-            _ => Err(JSError::syntax(
-                "Unexpected character",
-                self.line,
-                self.column,
-            )),
-        }
-    }
+/// `Lexer::new` rejects a text whose offsets do not fit.
+fn byte_pos(offset: usize) -> BytePos {
+    debug_assert!(u32::try_from(offset).is_ok(), "offset {offset} past 4 GiB");
+    BytePos(offset as u32)
 }
 
 #[cfg(test)]
@@ -541,12 +310,16 @@ mod tests {
     use super::*;
 
     fn tokens(source: &str) -> Vec<Token<'_>> {
-        let mut lexer = Lexer::new(source);
+        spanned(source).into_iter().map(|(token, _)| token).collect()
+    }
+
+    fn spanned(source: &str) -> Vec<(Token<'_>, &str)> {
+        let mut lexer = Lexer::new(source).unwrap();
         let mut tokens = Vec::new();
         loop {
             match lexer.next_token().unwrap() {
-                Token::Eof => return tokens,
-                token => tokens.push(token),
+                (Token::Eof, _) => return tokens,
+                (token, span) => tokens.push((token, span.text(source))),
             }
         }
     }
@@ -557,5 +330,19 @@ mod tests {
         assert_eq!(tokens("1..5"), [Int(1), Dot, Dot, Int(5)]);
         assert_eq!(tokens("1.5..2.5"), [Float(1.5), Dot, Dot, Float(2.5)]);
         assert_eq!(tokens("n.."), [Identifier("n"), Dot, Dot]);
+    }
+
+    #[test]
+    fn a_token_span_covers_the_token_and_nothing_around_it() {
+        use Token::*;
+        assert_eq!(
+            spanned(" n /* c */ == \"a\\\"b\" // end\n;"),
+            [
+                (Identifier("n"), "n"),
+                (EqEq, "=="),
+                (String("a\\\"b"), "\"a\\\"b\""),
+                (Semicolon, ";"),
+            ]
+        );
     }
 }

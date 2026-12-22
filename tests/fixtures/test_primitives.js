@@ -22,7 +22,7 @@ let t12 = 15000000000.5 == 15000000000.5;
 
 // Strings
 let t13 = "hello" == "hello";
-let t14 = 'world' == 'world';
+let t14 = "world" == "world";
 let t15 = "" == "";
 
 // Final result - all tests must pass
