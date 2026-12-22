@@ -1,0 +1,139 @@
+//! `i64` and `f64` as programs and embedders observe them.
+
+use vuzol::{HostValue, JSValue, PendingCall, RunOutcome, Runtime};
+
+/// 2^53 + 1, the first integer an `f64` cannot hold.
+const PAST_F64: i64 = 9_007_199_254_740_993;
+const WIDE: [i64; 3] = [PAST_F64, i64::MAX, i64::MIN];
+
+fn granted(effect: &str) -> Runtime {
+    let mut runtime = Runtime::new();
+    runtime.grant(effect).unwrap();
+    runtime
+}
+
+fn pending(outcome: RunOutcome) -> PendingCall {
+    let RunOutcome::Pending(mut calls) = outcome else {
+        panic!("expected a pending host call, got {outcome:?}");
+    };
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    calls.remove(0)
+}
+
+fn done(outcome: RunOutcome) -> JSValue {
+    let RunOutcome::Done(value) = outcome else {
+        panic!("expected the run to finish, got {outcome:?}");
+    };
+    value
+}
+
+/// Answers the one pending call and runs on.
+fn answer(runtime: &mut Runtime, outcome: RunOutcome, value: HostValue) -> RunOutcome {
+    runtime.resume_with(pending(outcome).id, value).unwrap();
+    runtime.run_hosted_continue().unwrap()
+}
+
+fn temp_file(name: &str) -> String {
+    std::env::temp_dir()
+        .join(format!("vuzol_numbers_{}_{name}", std::process::id()))
+        .to_string_lossy()
+        .to_string()
+}
+
+const ECHO: &str = "let n = perform Ask!(); perform Ask!(n); n";
+
+#[test]
+fn wide_integers_cross_the_host_boundary_unchanged() {
+    for n in WIDE {
+        let mut runtime = granted("Ask");
+        let first = runtime.eval_hosted(ECHO).unwrap();
+        let second = answer(&mut runtime, first, HostValue::Int(n));
+        assert_eq!(pending(second.clone()).args, vec![HostValue::Int(n)]);
+        let last = answer(&mut runtime, second, HostValue::Unit);
+        assert_eq!(done(last), JSValue::Int(n));
+    }
+}
+
+#[test]
+fn wide_integers_survive_a_snapshot() {
+    for n in WIDE {
+        let mut runtime = granted("Ask");
+        let first = runtime.eval_hosted(ECHO).unwrap();
+        answer(&mut runtime, first, HostValue::Int(n));
+
+        let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
+        let mut restored = Runtime::from_snapshot(&bytes).unwrap();
+        let second = restored.run_resumed().unwrap();
+        assert_eq!(pending(second.clone()).args, vec![HostValue::Int(n)]);
+        let last = answer(&mut restored, second, HostValue::Unit);
+        assert_eq!(done(last), JSValue::Int(n));
+    }
+}
+
+#[test]
+fn wide_integers_survive_record_and_replay() {
+    let log = temp_file("wide.vlog");
+    for n in WIDE {
+        let mut runtime = granted("Ask");
+        runtime.record_to(&log).unwrap();
+        let first = runtime.eval_hosted(ECHO).unwrap();
+        let second = answer(&mut runtime, first, HostValue::Int(n));
+        let last = answer(&mut runtime, second, HostValue::Unit);
+        assert_eq!(done(last), JSValue::Int(n));
+
+        let (_, replayed) = Runtime::resume_from_log(&log).unwrap();
+        assert_eq!(done(replayed), JSValue::Int(n));
+    }
+    std::fs::remove_file(&log).ok();
+}
+
+#[test]
+fn snapshots_and_logs_from_before_i64_are_unsupported() {
+    let mut runtime = Runtime::new();
+    let mut bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
+    bytes[4] = 10;
+    let error = Runtime::from_snapshot(&bytes).err().unwrap().to_string();
+    assert!(error.contains("unsupported version 10"), "{error}");
+
+    let log = temp_file("old.vlog");
+    runtime.record_to(&log).unwrap();
+    runtime.eval_hosted("1").unwrap();
+    let mut bytes = std::fs::read(&log).unwrap();
+    bytes[4] = 7;
+    std::fs::write(&log, &bytes).unwrap();
+    let error = Runtime::resume_from_log(&log).err().unwrap().to_string();
+    std::fs::remove_file(&log).ok();
+    assert!(error.contains("unsupported version 7"), "{error}");
+}
+
+#[test]
+fn a_fiber_id_past_u32_names_no_fiber() {
+    let source = "let id = perform Ask!(); perform Fork!(() => 7); perform Join!(id)";
+    // Both truncate to fiber 1, which is the forked child.
+    for id in [1 + (1_i64 << 32), 1 - (1_i64 << 32)] {
+        let mut runtime = granted("Ask");
+        let call = pending(runtime.eval_hosted(source).unwrap());
+        runtime.resume_with(call.id, HostValue::Int(id)).unwrap();
+        let error = runtime.run_hosted_continue().unwrap_err().to_string();
+        assert!(error.contains("fiber not found"), "{id}: {error}");
+    }
+}
+
+#[test]
+fn fuel_past_u32_is_carved_whole() {
+    let fuel = 1_i64 << 40;
+    let source = "let fuel = perform Ask!();\n\
+                  let f = perform Fork!(() => 7, { fuel: fuel });\n\
+                  let r = perform Join!(f);\n\
+                  r.ok";
+    let run = |budget: u64| {
+        let mut runtime = granted("Ask");
+        runtime.set_fuel(Some(budget)).unwrap();
+        let call = pending(runtime.eval_hosted(source).unwrap());
+        runtime.resume_with(call.id, HostValue::Int(fuel)).unwrap();
+        runtime.run_hosted_continue()
+    };
+    assert_eq!(done(run(1 << 41).unwrap()), JSValue::Int(7));
+    let error = run(1 << 39).unwrap_err().to_string();
+    assert!(error.contains("insufficient fuel (requested 1099511627776"), "{error}");
+}

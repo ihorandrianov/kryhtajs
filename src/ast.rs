@@ -167,8 +167,8 @@ pub enum Expr {
     Empty,
     Unit,
     Bool(bool),
-    Int(i32),
-    Float(u32),
+    Int(i64),
+    Float(f64),
     String(StrId),
     Identifier(StrId),
     Binary {
@@ -344,7 +344,6 @@ pub struct AstArena {
     pub pattern_fields: Vec<PatternField>,
     pub arms: Vec<MatchArm>,
     pub effect_clauses: Vec<EffectClause>,
-    pub floats: Vec<f64>,
     pub root_start: u32,
     pub root_count: u32,
 }
@@ -363,7 +362,6 @@ impl AstArena {
             pattern_fields: Vec::new(),
             arms: Vec::new(),
             effect_clauses: Vec::new(),
-            floats: Vec::new(),
             root_start: 0,
             root_count: 0,
         }
@@ -393,21 +391,6 @@ impl AstArena {
             return None;
         }
         self.stmts.get(id.index()).copied()
-    }
-
-    pub fn add_float(&mut self, f: f64) -> u32 {
-        for (i, existing) in self.floats.iter().enumerate() {
-            if *existing == f || (existing.is_nan() && f.is_nan()) {
-                return i as u32;
-            }
-        }
-        let id = self.floats.len() as u32;
-        self.floats.push(f);
-        id
-    }
-
-    pub fn get_float(&self, idx: u32) -> Option<f64> {
-        self.floats.get(idx as usize).copied()
     }
 
     pub fn start_expr_list(&self) -> u32 {
@@ -590,7 +573,6 @@ impl AstArena {
         self.pattern_fields.clear();
         self.arms.clear();
         self.effect_clauses.clear();
-        self.floats.clear();
         self.root_start = 0;
         self.root_count = 0;
     }

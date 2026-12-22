@@ -28,7 +28,7 @@ pub enum JSValue {
     /// The unit value, written `()`.
     Unit,
     Bool(bool),
-    Int(i32),
+    Int(i64),
     Float(f64),
     String(StrId),
     Object(ObjId),
@@ -92,7 +92,7 @@ impl JSValue {
         }
     }
 
-    pub fn as_int(&self) -> Option<i32> {
+    pub fn as_int(&self) -> Option<i64> {
         match self {
             JSValue::Int(n) => Some(*n),
             _ => None,
@@ -121,8 +121,8 @@ impl From<bool> for JSValue {
     }
 }
 
-impl From<i32> for JSValue {
-    fn from(n: i32) -> Self {
+impl From<i64> for JSValue {
+    fn from(n: i64) -> Self {
         JSValue::Int(n)
     }
 }
@@ -130,7 +130,7 @@ impl From<i32> for JSValue {
 impl From<f64> for JSValue {
     fn from(f: f64) -> Self {
         if f.fract() == 0.0 && f >= i32::MIN as f64 && f <= i32::MAX as f64 {
-            JSValue::Int(f as i32)
+            JSValue::Int(i64::from(f as i32))
         } else {
             JSValue::Float(f)
         }

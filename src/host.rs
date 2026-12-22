@@ -41,7 +41,7 @@ pub enum HostValue {
     /// or a shape the program can match, such as an object without the key.
     Unit,
     Bool(bool),
-    Int(i32),
+    Int(i64),
     Float(f64),
     Str(String),
     Array(Vec<HostValue>),

@@ -210,8 +210,7 @@ impl CEKH {
             Expr::Int(n) => {
                 self.control = Control::Value(JSValue::Int(n));
             }
-            Expr::Float(idx) => {
-                let f = ast.get_float(idx).unwrap_or(0.0);
+            Expr::Float(f) => {
                 self.control = Control::Value(JSValue::Float(f));
             }
             Expr::String(str_id) => {
@@ -1656,7 +1655,7 @@ impl CEKH {
                     .strings
                     .get(text)
                     .ok_or(JSError::InternalError("dangling string id"))?;
-                return Ok(JSValue::Int(text.chars().count() as i32));
+                return length_value(text.chars().count());
             }
             _ => return Err(self.property_fault(obj, property)),
         };
@@ -1672,7 +1671,7 @@ impl CEKH {
                 "set_property refuses named writes on arrays"
             );
             if self.is_length(property) {
-                return Ok(JSValue::Int(data.elements.len() as i32));
+                return length_value(data.elements.len());
             }
             return Err(self.property_fault(obj, property));
         }
@@ -1817,7 +1816,7 @@ impl CEKH {
 
     fn number_value(&self, n: f64) -> JSValue {
         if n.fract() == 0.0 && n >= i32::MIN as f64 && n <= i32::MAX as f64 {
-            JSValue::Int(n as i32)
+            JSValue::Int(i64::from(n as i32))
         } else {
             JSValue::Float(n)
         }
@@ -1960,10 +1959,7 @@ impl CEKH {
             Expr::Unit => Ok(JSValue::Unit),
             Expr::Bool(b) => Ok(JSValue::Bool(b)),
             Expr::Int(n) => Ok(JSValue::Int(n)),
-            Expr::Float(idx) => {
-                let f = ast.get_float(idx).unwrap_or(0.0);
-                Ok(JSValue::Float(f))
-            }
+            Expr::Float(f) => Ok(JSValue::Float(f)),
             Expr::String(str_id) => Ok(JSValue::String(str_id)),
             _ => Err(JSError::InternalError("Expected literal in pattern")),
         }
@@ -2462,7 +2458,7 @@ fn number_operands(op: BinaryOp, left: JSValue, right: JSValue) -> Result<(f64, 
 /// length appends and there are no holes.
 fn array_slot(key: JSValue, len: usize, limit: usize) -> Result<usize> {
     let index = match key {
-        JSValue::Int(n) => f64::from(n),
+        JSValue::Int(n) => n as f64,
         JSValue::Float(f) if f.fract() == 0.0 => f,
         JSValue::Float(f) => {
             return Err(JSError::Message(format!(
@@ -2483,6 +2479,12 @@ fn array_slot(key: JSValue, len: usize, limit: usize) -> Result<usize> {
             "index {index} is out of range for an array of length {len}"
         )))
     }
+}
+
+fn length_value(length: usize) -> Result<JSValue> {
+    i64::try_from(length)
+        .map(JSValue::Int)
+        .map_err(|_| JSError::InternalError("length does not fit i64"))
 }
 
 fn object_key(key: JSValue) -> Result<StrId> {

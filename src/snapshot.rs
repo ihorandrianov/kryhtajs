@@ -55,7 +55,7 @@ impl ByteWriter {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    pub fn i32(&mut self, v: i32) {
+    pub fn i64(&mut self, v: i64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -112,8 +112,8 @@ impl<'a> ByteReader<'a> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
 
-    pub fn i32(&mut self) -> Result<i32> {
-        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    pub fn i64(&mut self) -> Result<i64> {
+        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
 
     pub fn f64(&mut self) -> Result<f64> {
@@ -149,7 +149,7 @@ fn write_value(w: &mut ByteWriter, v: JSValue) {
         }
         JSValue::Int(n) => {
             w.u8(3);
-            w.i32(n);
+            w.i64(n);
         }
         JSValue::Float(f) => {
             w.u8(4);
@@ -188,7 +188,7 @@ fn read_value(r: &mut ByteReader) -> Result<JSValue> {
     Ok(match r.u8()? {
         0 => JSValue::Unit,
         2 => JSValue::Bool(r.bool_()?),
-        3 => JSValue::Int(r.i32()?),
+        3 => JSValue::Int(r.i64()?),
         4 => JSValue::Float(r.f64()?),
         5 => JSValue::String(StrId(r.u32()?)),
         6 => JSValue::Object(ObjId(r.u32()?)),
@@ -232,7 +232,7 @@ pub(crate) fn write_host_value(w: &mut ByteWriter, v: &HostValue) {
         }
         HostValue::Int(n) => {
             w.u8(3);
-            w.i32(*n);
+            w.i64(*n);
         }
         HostValue::Float(f) => {
             w.u8(4);
@@ -279,7 +279,7 @@ fn read_host_value_at(r: &mut ByteReader, depth: u32) -> Result<HostValue> {
     Ok(match r.u8()? {
         0 => HostValue::Unit,
         2 => HostValue::Bool(r.bool_()?),
-        3 => HostValue::Int(r.i32()?),
+        3 => HostValue::Int(r.i64()?),
         4 => HostValue::Float(r.f64()?),
         5 => HostValue::Str(r.str_()?),
         6 => {
@@ -1335,11 +1335,11 @@ fn write_expr(w: &mut ByteWriter, e: &Expr) {
         }
         Expr::Int(n) => {
             w.u8(4);
-            w.i32(*n);
+            w.i64(*n);
         }
-        Expr::Float(idx) => {
+        Expr::Float(f) => {
             w.u8(5);
-            w.u32(*idx);
+            w.f64(*f);
         }
         Expr::String(s) => {
             w.u8(6);
@@ -1514,8 +1514,8 @@ fn read_expr(r: &mut ByteReader) -> Result<Expr> {
         0 => Expr::Empty,
         1 => Expr::Unit,
         3 => Expr::Bool(r.bool_()?),
-        4 => Expr::Int(r.i32()?),
-        5 => Expr::Float(r.u32()?),
+        4 => Expr::Int(r.i64()?),
+        5 => Expr::Float(r.f64()?),
         6 => Expr::String(StrId(r.u32()?)),
         7 => Expr::Identifier(StrId(r.u32()?)),
         8 => Expr::Binary {
@@ -1837,10 +1837,6 @@ fn write_ast(w: &mut ByteWriter, ast: &AstArena) {
         w.u16(c.params_count);
         w.u32(c.body.0);
     }
-    w.u32(ast.floats.len() as u32);
-    for f in &ast.floats {
-        w.f64(*f);
-    }
     w.u32(ast.root_start);
     w.u32(ast.root_count);
 }
@@ -1929,12 +1925,6 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
         });
     }
 
-    let n = r.u32()? as usize;
-    ast.floats = Vec::with_capacity(n.min(1 << 16));
-    for _ in 0..n {
-        ast.floats.push(r.f64()?);
-    }
-
     ast.root_start = r.u32()?;
     ast.root_count = r.u32()?;
 
@@ -1944,7 +1934,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 10;
+pub const VERSION: u8 = 11;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();
@@ -2311,7 +2301,7 @@ mod tests {
         w.u16(65_000);
         w.u32(4_000_000_000);
         w.u64(u64::MAX);
-        w.i32(-42);
+        w.i64(i64::MIN);
         w.f64(-0.5);
         w.bool_(true);
         w.str_("крихта");
@@ -2322,7 +2312,7 @@ mod tests {
         assert_eq!(r.u16().unwrap(), 65_000);
         assert_eq!(r.u32().unwrap(), 4_000_000_000);
         assert_eq!(r.u64().unwrap(), u64::MAX);
-        assert_eq!(r.i32().unwrap(), -42);
+        assert_eq!(r.i64().unwrap(), i64::MIN);
         assert_eq!(r.f64().unwrap(), -0.5);
         assert!(r.bool_().unwrap());
         assert_eq!(r.str_().unwrap(), "крихта");
@@ -2947,8 +2937,8 @@ mod tests {
             Expr::Empty,
             Expr::Unit,
             Expr::Bool(true),
-            Expr::Int(42),
-            Expr::Float(3),
+            Expr::Int(i64::MIN),
+            Expr::Float(2.5),
             Expr::String(name),
             Expr::Identifier(name),
             Expr::Binary {

@@ -668,10 +668,9 @@ impl<'a> Parser<'a> {
             Token::False => Ok(self.arena.alloc_expr(Expr::Bool(false))),
             Token::Number(n) => {
                 if n.fract() == 0.0 && n >= i32::MIN as f64 && n <= i32::MAX as f64 {
-                    Ok(self.arena.alloc_expr(Expr::Int(n as i32)))
+                    Ok(self.arena.alloc_expr(Expr::Int(i64::from(n as i32))))
                 } else {
-                    let idx = self.arena.add_float(n);
-                    Ok(self.arena.alloc_expr(Expr::Float(idx)))
+                    Ok(self.arena.alloc_expr(Expr::Float(n)))
                 }
             }
             Token::String(s) => {
@@ -946,10 +945,9 @@ impl<'a> Parser<'a> {
                 let n = *n;
                 self.advance()?;
                 let expr_id = if n.fract() == 0.0 && n >= i32::MIN as f64 && n <= i32::MAX as f64 {
-                    self.arena.alloc_expr(Expr::Int(n as i32))
+                    self.arena.alloc_expr(Expr::Int(i64::from(n as i32)))
                 } else {
-                    let idx = self.arena.add_float(n);
-                    self.arena.alloc_expr(Expr::Float(idx))
+                    self.arena.alloc_expr(Expr::Float(n))
                 };
                 Ok(self.arena.alloc_pattern(Pattern::Literal(expr_id)))
             }

@@ -683,7 +683,7 @@ impl Runtime {
                             self.current = None;
                         }
                         Ok(EffectResult::Spawned(id)) => {
-                            self.interpreter.control = Control::Value(JSValue::Int(id.0 as i32));
+                            self.interpreter.control = Control::Value(JSValue::Int(i64::from(id.0)));
                         }
                         Err(err) => {
                             // Contain like the interpreter-error arm below:
@@ -954,13 +954,11 @@ impl Runtime {
                     .ok_or(JSError::InternalError("Invalid options object"))?;
                 match obj.get(fuel_key) {
                     None => parent_meter,
-                    Some(JSValue::Int(n)) if n >= 0 => {
-                        self.meters.carve(parent_meter, n as u64)?
-                    }
-                    Some(_) => {
-                        return Err(JSError::type_error(
-                            "Fork: fuel must be a non-negative integer",
-                        ));
+                    Some(fuel) => {
+                        let amount = fuel.as_int().and_then(|n| u64::try_from(n).ok()).ok_or(
+                            JSError::type_error("Fork: fuel must be a non-negative integer"),
+                        )?;
+                        self.meters.carve(parent_meter, amount)?
                     }
                 }
             }
@@ -978,14 +976,14 @@ impl Runtime {
             return Err(JSError::type_error("Join: expected fiber id"));
         };
 
-        let target_id = FiberId(id as u32);
         let current_id = self.current.expect("No current fiber");
 
-        let target = self
-            .fibers
-            .iter()
-            .find(|f| f.id == target_id)
+        // An id past u32 names no fiber. Truncating it would join another one.
+        let target = u32::try_from(id)
+            .ok()
+            .and_then(|id| self.fibers.iter().find(|f| f.id == FiberId(id)))
             .ok_or(JSError::runtime_error("Join: fiber not found"))?;
+        let target_id = target.id;
 
         match &target.status {
             FiberStatus::Completed(value) => {

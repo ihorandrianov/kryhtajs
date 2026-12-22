@@ -10,7 +10,7 @@ use crate::value::JSValue;
 /// Helper to return a numeric result (Int or Float)
 fn num_result(n: f64) -> JSValue {
     if n.fract() == 0.0 && n >= i32::MIN as f64 && n <= i32::MAX as f64 {
-        JSValue::Int(n as i32)
+        JSValue::Int(i64::from(n as i32))
     } else {
         JSValue::Float(n)
     }
