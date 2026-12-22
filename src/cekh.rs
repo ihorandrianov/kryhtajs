@@ -24,6 +24,7 @@ use crate::error::{FaultKind, JSError, Result};
 use crate::object::{FunctionData, Object, ObjectKind, Property};
 use crate::runtime::Outcome;
 use crate::string_pool::{StrId, StringPool};
+use crate::type_table::TypeTable;
 use crate::value::{JSValue, ObjId, float_text};
 use crate::{Handler, HandlerArena};
 
@@ -63,6 +64,8 @@ pub struct CEKH {
     pub objects: Arena<Object>,
     /// String pool
     pub strings: StringPool,
+    /// The structs and enums that programs have declared.
+    pub types: TypeTable,
 
     /// Steps executed by the most recent `run` call. Valid after both Ok
     /// and Err returns so the scheduler can charge fuel on every path.
@@ -82,6 +85,8 @@ impl CEKH {
         let handlers = HandlerArena::new();
         let env = envs.global();
         let cont = conts.halt();
+        let mut strings = StringPool::new();
+        let types = TypeTable::with_prelude(&mut strings);
 
         Self {
             control: Control::Value(JSValue::Unit),
@@ -91,7 +96,8 @@ impl CEKH {
             handlers,
             conts,
             objects: Arena::new(),
-            strings: StringPool::new(),
+            strings,
+            types,
             steps_spent: 0,
             heap: crate::heap::HeapMeter::new(),
             array_growth_bytes: 0,

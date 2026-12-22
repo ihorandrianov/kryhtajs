@@ -31,6 +31,7 @@ pub mod span;
 pub mod storage;
 pub mod string_pool;
 pub mod surface;
+pub mod type_table;
 pub mod typecheck;
 pub mod types;
 pub mod value;

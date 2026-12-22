@@ -23,6 +23,7 @@ use crate::object::{
 };
 use crate::runtime::{BuiltinEffect, EffectKind, Fiber, FiberId, FiberStatus, Runtime};
 use crate::string_pool::{StrId, StringPool};
+use crate::type_table::TypeTable;
 use crate::value::{JSValue, ObjId};
 use crate::{ContId, HandlerId};
 
@@ -2169,7 +2170,8 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         )));
     }
 
-    let strings = read_strings(&mut r)?;
+    let mut strings = read_strings(&mut r)?;
+    let types = TypeTable::with_prelude(&mut strings);
     let ast = read_ast(&mut r)?;
 
     let objects = read_arena(&mut r, read_object)?;
@@ -2299,6 +2301,7 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         handlers,
         objects,
         strings,
+        types,
         // Transient per-slice state; not part of the snapshot.
         steps_spent: 0,
         heap,

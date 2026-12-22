@@ -78,6 +78,9 @@ impl GC {
         for key in effects.keys() {
             self.work_list.push(WorkItem::Value(JSValue::String(*key)));
         }
+        for name in interpreter.types.names() {
+            self.work_list.push(WorkItem::Value(JSValue::String(name)));
+        }
         let control = interpreter.control.clone();
         let env = interpreter.env;
         let cont = interpreter.cont;
