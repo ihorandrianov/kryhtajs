@@ -12,7 +12,9 @@
 use std::fmt;
 
 use crate::string_pool::StrId;
-use crate::types::{Declarations, Named, Names, Payload, TypeBody, TypeDefId, VariantIndex};
+use crate::types::{
+    Declarations, Named, Names, Payload, TypeBody, TypeDefId, Variant, VariantIndex,
+};
 
 /// A match that misses more than this reports only the first ones.
 pub const MAX_WITNESSES: usize = 3;
@@ -64,14 +66,291 @@ pub struct MatchReport {
     pub unreachable: Vec<ArmIndex>,
 }
 
+static WILDCARD: Pattern = Pattern::Wildcard;
+
+/// The outermost part of a pattern, without its subpatterns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Constructor {
+    kind: ConstructorKind,
+    arity: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ConstructorKind {
+    Literal(Literal),
+    Tuple,
+    Struct(TypeDefId),
+    Variant(TypeDefId, VariantIndex),
+    Array,
+}
+
 pub fn check_match(declarations: &Declarations, arms: &[Arm]) -> MatchReport {
-    todo!()
+    let mut rows: Vec<Vec<&Pattern>> = vec![];
+    let mut unreachable = vec![];
+    for (index, arm) in arms.iter().enumerate() {
+        if uncovered(declarations, &rows, &[&arm.pattern], 1).is_empty() {
+            unreachable.push(ArmIndex(index));
+        } else if !arm.guarded {
+            rows.push(vec![&arm.pattern]);
+        }
+    }
+    MatchReport {
+        missing: uncovered(declarations, &rows, &[&WILDCARD], MAX_WITNESSES).concat(),
+        unreachable,
+    }
+}
+
+/// Finds values that `query` matches and no row does. Returns at most `limit`
+/// witnesses, each with one pattern per column.
+fn uncovered(
+    declarations: &Declarations,
+    rows: &[Vec<&Pattern>],
+    query: &[&Pattern],
+    limit: usize,
+) -> Vec<Vec<Pattern>> {
+    debug_assert!(rows.iter().all(|row| row.len() == query.len()));
+    let Some((first, rest)) = query.split_first() else {
+        return if rows.is_empty() {
+            vec![vec![]]
+        } else {
+            vec![]
+        };
+    };
+    if let Some((constructor, _)) = first.split() {
+        return uncovered_under(constructor, declarations, rows, query, limit);
+    }
+
+    let present: Vec<Constructor> = rows
+        .iter()
+        .filter_map(|row| row[0].split())
+        .map(|(constructor, _)| constructor)
+        .collect();
+    let siblings = present
+        .first()
+        .and_then(|constructor| constructor.siblings(declarations));
+
+    // Only rows that start with a wildcard cover the other constructors.
+    let under_others = || {
+        let wildcard_rows: Vec<Vec<&Pattern>> = rows
+            .iter()
+            .filter(|row| *row[0] == Pattern::Wildcard)
+            .map(|row| row[1..].to_vec())
+            .collect();
+        uncovered(declarations, &wildcard_rows, rest, limit)
+    };
+    let prepend = |first: Pattern, rest: &Vec<Pattern>| {
+        let mut witness = vec![first];
+        witness.extend_from_slice(rest);
+        witness
+    };
+
+    let Some(siblings) = siblings else {
+        return under_others()
+            .iter()
+            .map(|rest| prepend(Pattern::Wildcard, rest))
+            .collect();
+    };
+    debug_assert!(
+        present
+            .iter()
+            .all(|constructor| siblings.contains(constructor)),
+        "patterns in one position have one type"
+    );
+    let others = if siblings.iter().all(|sibling| present.contains(sibling)) {
+        vec![]
+    } else {
+        let others = under_others();
+        // Wildcard rows that cover the other constructors cover these too.
+        if others.is_empty() {
+            return vec![];
+        }
+        others
+    };
+
+    let mut witnesses = vec![];
+    for sibling in siblings {
+        let room = limit - witnesses.len();
+        if room == 0 {
+            break;
+        }
+        if present.contains(&sibling) {
+            witnesses.extend(uncovered_under(sibling, declarations, rows, query, room));
+        } else {
+            let first = sibling.apply(vec![Pattern::Wildcard; sibling.arity]);
+            witnesses.extend(
+                others
+                    .iter()
+                    .take(room)
+                    .map(|rest| prepend(first.clone(), rest)),
+            );
+        }
+    }
+    witnesses
+}
+
+/// [`uncovered`] for the values whose first column is built by `constructor`.
+fn uncovered_under(
+    constructor: Constructor,
+    declarations: &Declarations,
+    rows: &[Vec<&Pattern>],
+    query: &[&Pattern],
+    limit: usize,
+) -> Vec<Vec<Pattern>> {
+    let rows: Vec<Vec<&Pattern>> = rows
+        .iter()
+        .filter_map(|row| constructor.open(row))
+        .collect();
+    let Some(query) = constructor.open(query) else {
+        return vec![];
+    };
+    uncovered(declarations, &rows, &query, limit)
+        .into_iter()
+        .map(|mut witness| {
+            let rest = witness.split_off(constructor.arity);
+            let mut columns = vec![constructor.apply(witness)];
+            columns.extend(rest);
+            columns
+        })
+        .collect()
+}
+
+impl Pattern {
+    /// `None` for a wildcard.
+    fn split(&self) -> Option<(Constructor, &[Pattern])> {
+        let (kind, args): (_, &[Pattern]) = match self {
+            Pattern::Wildcard => return None,
+            Pattern::Literal(literal) => (ConstructorKind::Literal(*literal), &[]),
+            Pattern::Tuple(items) => (ConstructorKind::Tuple, items),
+            Pattern::Struct(id, fields) => (ConstructorKind::Struct(*id), fields),
+            Pattern::Variant(id, index, payload) => {
+                (ConstructorKind::Variant(*id, *index), payload)
+            }
+            Pattern::Array(items) => (ConstructorKind::Array, items),
+        };
+        let arity = args.len();
+        Some((Constructor { kind, arity }, args))
+    }
+}
+
+impl Constructor {
+    fn apply(self, args: Vec<Pattern>) -> Pattern {
+        debug_assert_eq!(args.len(), self.arity);
+        match self.kind {
+            ConstructorKind::Literal(literal) => Pattern::Literal(literal),
+            ConstructorKind::Tuple => Pattern::Tuple(args),
+            ConstructorKind::Struct(id) => Pattern::Struct(id, args),
+            ConstructorKind::Variant(id, index) => Pattern::Variant(id, index, args),
+            ConstructorKind::Array => Pattern::Array(args),
+        }
+    }
+
+    /// Replaces the first pattern of `row` with its subpatterns. `None` if that
+    /// pattern does not match values built by this constructor.
+    fn open<'p>(self, row: &[&'p Pattern]) -> Option<Vec<&'p Pattern>> {
+        let (first, rest) = row.split_first()?;
+        let mut columns: Vec<&Pattern> = match first.split() {
+            None => vec![&WILDCARD; self.arity],
+            Some((constructor, args)) if constructor == self => args.iter().collect(),
+            Some(_) => return None,
+        };
+        columns.extend_from_slice(rest);
+        Some(columns)
+    }
+
+    /// Every constructor of this one's type, in declaration order. `None` if
+    /// there are too many to list.
+    fn siblings(self, declarations: &Declarations) -> Option<Vec<Constructor>> {
+        match self.kind {
+            ConstructorKind::Literal(Literal::Unit)
+            | ConstructorKind::Tuple
+            | ConstructorKind::Struct(_) => Some(vec![self]),
+            ConstructorKind::Literal(Literal::Bool(_)) => Some(
+                [false, true]
+                    .map(|value| Constructor {
+                        kind: ConstructorKind::Literal(Literal::Bool(value)),
+                        arity: 0,
+                    })
+                    .to_vec(),
+            ),
+            ConstructorKind::Literal(Literal::I64(_) | Literal::F64(_) | Literal::Str(_))
+            | ConstructorKind::Array => None,
+            ConstructorKind::Variant(id, _) => Some(
+                variants(declarations, id)
+                    .iter()
+                    .zip(0..)
+                    .map(|(variant, index)| Constructor {
+                        kind: ConstructorKind::Variant(id, VariantIndex(index)),
+                        arity: variant.payload.types().len(),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
+fn variants(declarations: &Declarations, id: TypeDefId) -> &[Variant] {
+    match declarations.type_def(id).body() {
+        TypeBody::Enum(variants) => variants,
+        TypeBody::Struct(_) => unreachable!("a variant pattern names an enum"),
+    }
 }
 
 impl fmt::Display for Named<'_, Pattern> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        let names = self.names;
+        let list = |patterns: &[Pattern]| {
+            let shown: Vec<String> = patterns.iter().map(|p| names.of(p).to_string()).collect();
+            shown.join(", ")
+        };
+        let type_name = |id| names.resolve(names.declarations.type_def(id).name);
+        match self.item {
+            Pattern::Wildcard => f.write_str("_"),
+            Pattern::Literal(Literal::Unit) => f.write_str("()"),
+            Pattern::Literal(Literal::Bool(value)) => write!(f, "{value}"),
+            Pattern::Literal(Literal::I64(value)) => write!(f, "{value}"),
+            Pattern::Literal(Literal::F64(value)) => write!(f, "{value:?}"),
+            Pattern::Literal(Literal::Str(value)) => write!(f, "{:?}", names.resolve(*value)),
+            Pattern::Tuple(items) => match items.as_slice() {
+                [only] => write!(f, "({},)", names.of(only)),
+                items => write!(f, "({})", list(items)),
+            },
+            Pattern::Array(items) => write!(f, "[{}]", list(items)),
+            Pattern::Struct(id, patterns) => {
+                let TypeBody::Struct(fields) = names.declarations.type_def(*id).body() else {
+                    unreachable!("a struct pattern names a struct");
+                };
+                f.write_str(type_name(*id))?;
+                write_fields(f, names, fields.iter().map(|field| field.name), patterns)
+            }
+            Pattern::Variant(id, index, patterns) => {
+                let variant = &variants(names.declarations, *id)[index.0 as usize];
+                write!(f, "{}::{}", type_name(*id), names.resolve(variant.name))?;
+                match &variant.payload {
+                    Payload::Unit => Ok(()),
+                    Payload::Tuple(_) => write!(f, "({})", list(patterns)),
+                    Payload::Named(fields) => {
+                        write_fields(f, names, fields.iter().map(|field| field.name), patterns)
+                    }
+                }
+            }
+        }
     }
+}
+
+fn write_fields(
+    f: &mut fmt::Formatter<'_>,
+    names: Names<'_>,
+    fields: impl Iterator<Item = StrId>,
+    patterns: &[Pattern],
+) -> fmt::Result {
+    let shown: Vec<String> = fields
+        .zip(patterns)
+        .map(|(field, pattern)| format!("{}: {}", names.resolve(field), names.of(pattern)))
+        .collect();
+    if shown.is_empty() {
+        return f.write_str(" {}");
+    }
+    write!(f, " {{ {} }}", shown.join(", "))
 }
 
 #[cfg(test)]
@@ -418,6 +697,11 @@ mod tests {
     #[test]
     fn patterns_display_in_source_syntax() {
         let mut world = World::new();
+        let marker = world.strings.intern("Marker");
+        let marker = world.declarations.declare_type(marker, vec![]);
+        world
+            .declarations
+            .define_type(marker, TypeBody::Struct(vec![]));
         let text = Pattern::Literal(Literal::Str(world.strings.intern("say \"hi\"")));
         let cases = [
             (Pattern::Literal(Literal::Unit), "()"),
@@ -427,6 +711,7 @@ mod tests {
             (Pattern::Tuple(vec![ANY]), "(_,)"),
             (Pattern::Array(vec![TRUE, ANY]), "[true, _]"),
             (world.none(), "Option::None"),
+            (Pattern::Struct(marker, vec![]), "Marker {}"),
         ];
         for (pattern, expected) in cases {
             assert_eq!(world.show(&pattern), expected);
