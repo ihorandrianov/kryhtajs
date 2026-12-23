@@ -2217,6 +2217,8 @@ impl CEKH {
                         k = other.outer().unwrap();
                     }
                 }
+            } else {
+                return Err(JSError::InternalError("a stack ends without a halt frame"));
             }
         }
     }

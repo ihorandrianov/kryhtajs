@@ -99,10 +99,13 @@ impl GC {
         self.work_list.push(WorkItem::Env(env));
         self.work_list.push(WorkItem::Cont(cont));
 
-        // Root the top level directly: a restored or idle machine's env need
-        // not chain to it.
+        // Root the top level and the halt frame directly: the env and the stack
+        // of a restored or idle machine need not chain to them, and the next
+        // program starts from both.
         self.work_list
             .push(WorkItem::Env(interpreter.envs.top_level()));
+        self.work_list
+            .push(WorkItem::Cont(interpreter.conts.halt()));
 
         for fiber in fibers {
             match &fiber.control {
@@ -473,5 +476,27 @@ impl GC {
 impl Default for GC {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::runtime::Runtime;
+
+    #[test]
+    fn a_collection_keeps_the_halt_frame_that_no_stack_needs() {
+        let mut runtime = Runtime::new();
+        runtime.eval("perform Fork!(|| 1); 2").unwrap();
+        let bytes = crate::snapshot::write_runtime(&runtime, &runtime.ready_queue);
+        let restored = Runtime::from_snapshot(&bytes).unwrap();
+        let conts = &restored.interpreter.conts;
+        assert!(
+            !conts
+                .arena()
+                .free_list()
+                .contains(&(conts.halt().index() as u32)),
+            "a frame of the next program would take its place, and then the search \
+             for a handler never ends"
+        );
     }
 }
