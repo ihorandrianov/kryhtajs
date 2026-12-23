@@ -48,6 +48,12 @@ impl<'p> Checker<'p> {
     }
 
     pub(super) fn record(&mut self, id: ExprId, ty: Type) -> Type {
+        let ty = if self.solver.fits(&ty) {
+            ty
+        } else {
+            self.report_too_large(self.span(id));
+            Type::Error
+        };
         if self.solver.resolve(&ty) == Type::Never {
             self.body_mut().diverges = true;
         }

@@ -107,7 +107,17 @@ impl Checker<'_> {
     }
 
     fn check_coverage(&mut self, scrutinee: ExprId, arms: &[MatchArm], checked: &[Arm]) {
-        let report = check_match(&self.session.declarations, checked);
+        let Ok(report) = check_match(&self.session.declarations, checked) else {
+            return self.report(
+                Diagnostic::new(
+                    Code::TooLarge,
+                    "a `match` is too large",
+                    self.span(scrutinee),
+                    "the patterns of this `match` have too many combinations",
+                )
+                .with_help("match one part first, and the others in its arms"),
+            );
+        };
         self.report_missing(scrutinee, &report.missing);
         for index in report.unreachable {
             self.report(Diagnostic::new(

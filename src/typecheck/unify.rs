@@ -11,12 +11,21 @@
 //! `unify` does not treat `!` specially: `!` equals only itself, so `Vec<!>` is
 //! not a `Vec<i64>`. Only `coerce` lets `!` stand for any type.
 
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::types::{
     EffectDefId, EffectRow, FnType, Generics, HandlerType, RowParamId, RowTail, RowVarId, Scheme,
     Substitution, TyVarId, Type,
 };
+
+/// How many parts a type has at most, each effect of a row included. A type can
+/// refer to one variable many times, so a short program can make a type that no
+/// memory holds.
+pub const MAX_TYPE_SIZE: usize = 1000;
+
+/// How many types can be inside of each other. The solver calls itself for each.
+pub const MAX_TYPE_DEPTH: usize = 100;
 
 /// Two types that do not fit, as they were before the failed call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +38,8 @@ pub struct UnifyError {
 /// The innermost disagreement, with the variables solved up to that point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cause {
+    /// The type that both would become does not fit the limits.
+    TooLarge,
     Mismatch {
         expected: Type,
         found: Type,
@@ -73,6 +84,18 @@ pub struct Solver {
     rows: Vec<RowVar>,
     /// Variables solved by the current call. Empty between calls.
     trail: Vec<Undo>,
+    /// How many pairs of types the current call has compared. Each pair is one
+    /// part of the type that both sides become.
+    compared: usize,
+    /// How many types are around the pair that is compared now.
+    depth: usize,
+    was_cut: Cell<bool>,
+}
+
+/// How much more of a type can be built.
+struct Room {
+    parts: Cell<usize>,
+    depth: Cell<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +157,15 @@ pub struct FreeVars {
 impl FreeVars {
     pub fn is_empty(&self) -> bool {
         self.types.is_empty() && self.rows.is_empty()
+    }
+}
+
+impl Room {
+    fn full() -> Self {
+        Self {
+            parts: Cell::new(MAX_TYPE_SIZE),
+            depth: Cell::new(MAX_TYPE_DEPTH),
+        }
     }
 }
 
@@ -210,6 +242,10 @@ impl Solver {
 
     /// Follows a solved variable to its type, leaving inner types as they are.
     pub fn resolve(&self, ty: &Type) -> Type {
+        self.known(ty).clone()
+    }
+
+    fn known<'t>(&'t self, ty: &'t Type) -> &'t Type {
         let mut ty = ty;
         while let Type::Var(var) = ty {
             match &self.types[var.0 as usize] {
@@ -217,21 +253,81 @@ impl Solver {
                 None => break,
             }
         }
-        ty.clone()
+        ty
+    }
+
+    /// `ty`, or a variable that stands for it if it has parts. A type can contain
+    /// that many times and stay small.
+    pub fn share(&mut self, ty: &Type) -> Type {
+        if ty.children().is_empty() {
+            return ty.clone();
+        }
+        let var = self.fresh_type();
+        let slot = self.types.last_mut().expect("made above");
+        *slot = Some(ty.clone());
+        var
+    }
+
+    /// Whether `ty` is within [`MAX_TYPE_SIZE`] and [`MAX_TYPE_DEPTH`] once its
+    /// variables are replaced.
+    pub fn fits(&self, ty: &Type) -> bool {
+        let mut size = 0;
+        let mut waiting = vec![(ty, 1)];
+        while let Some((ty, depth)) = waiting.pop() {
+            let ty = self.known(ty);
+            size += 1 + self.effects_in(ty);
+            if size + waiting.len() > MAX_TYPE_SIZE || depth > MAX_TYPE_DEPTH {
+                return false;
+            }
+            waiting.extend(ty.children().into_iter().map(|child| (child, depth + 1)));
+        }
+        true
+    }
+
+    /// The number of effects in the row of `ty` itself.
+    fn effects_in(&self, ty: &Type) -> usize {
+        match ty {
+            Type::Fn(function) => self.resolve_row(&function.effects).effects().len(),
+            Type::Handler(handler) => {
+                handler.handled.len() + self.resolve_row(&handler.residual).effects().len()
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether a type was too large for [`Solver::zonk`] or [`Solver::expand`].
+    /// Part of it is then missing from the result, so the program must not pass.
+    pub fn was_cut(&self) -> bool {
+        self.was_cut.get()
     }
 
     /// Replaces every solved variable in `ty`. Unsolved ones stay, except as
     /// described at [`Solver::zonk_row`].
     pub fn zonk(&self, ty: &Type) -> Type {
-        self.resolve(ty)
-            .map_children(&|child| self.zonk(child), &|row| self.zonk_row(row))
+        self.replace(ty, &Room::full(), &|row| self.zonk_row(row))
     }
 
     /// Replaces every solved variable in `ty` and keeps the others, so that
     /// inference can go on with the result.
     pub fn expand(&self, ty: &Type) -> Type {
-        self.resolve(ty)
-            .map_children(&|child| self.expand(child), &|row| self.resolve_row(row))
+        self.replace(ty, &Room::full(), &|row| self.resolve_row(row))
+    }
+
+    fn replace(&self, ty: &Type, room: &Room, on_row: &dyn Fn(&EffectRow) -> EffectRow) -> Type {
+        let ty = self.known(ty);
+        let Some(parts) = room.parts.get().checked_sub(1 + self.effects_in(ty)) else {
+            self.was_cut.set(true);
+            return Type::Error;
+        };
+        let Some(depth) = room.depth.get().checked_sub(1) else {
+            self.was_cut.set(true);
+            return Type::Error;
+        };
+        room.parts.set(parts);
+        room.depth.set(depth);
+        let replaced = ty.map_children(&|child| self.replace(child, room, on_row), on_row);
+        room.depth.set(depth + 1);
+        replaced
     }
 
     pub fn free_vars(&self, ty: &Type) -> FreeVars {
@@ -241,17 +337,37 @@ impl Solver {
     }
 
     pub fn add_free_vars(&self, ty: &Type, free: &mut FreeVars) {
-        let ty = self.resolve(ty);
-        match &ty {
+        self.visit(ty, |ty| match ty {
             Type::Var(var) => {
                 free.types.insert(*var);
             }
             Type::Fn(function) => self.add_free_row_vars(&function.effects, free),
             Type::Handler(handler) => self.add_free_row_vars(&handler.residual, free),
             _ => {}
-        }
-        for child in ty.children() {
-            self.add_free_vars(child, free);
+        });
+    }
+
+    /// Calls `look` for the parts of `ty`, with variables replaced. What a
+    /// variable stands for is visited once, so this ends soon for a type that is
+    /// too large too.
+    fn visit<'t>(&'t self, ty: &'t Type, mut look: impl FnMut(&'t Type)) {
+        let mut seen = HashSet::new();
+        let mut waiting = vec![ty];
+        while let Some(ty) = waiting.pop() {
+            if let Type::Var(var) = ty
+                && !seen.insert(*var)
+            {
+                continue;
+            }
+            match ty {
+                Type::Var(var) if let Some(solution) = &self.types[var.0 as usize] => {
+                    waiting.push(solution);
+                }
+                ty => {
+                    look(ty);
+                    waiting.extend(ty.children());
+                }
+            }
         }
     }
 
@@ -289,6 +405,8 @@ impl Solver {
         found: &Type,
         rule: fn(&mut Self, &Type, &Type) -> Result<(), Box<Cause>>,
     ) -> Result<(), Box<UnifyError>> {
+        self.compared = 0;
+        self.depth = 0;
         let result = self.or_undo(|solver| rule(solver, expected, found));
         result.map_err(|cause| {
             Box::new(UnifyError {
@@ -333,6 +451,17 @@ impl Solver {
     }
 
     fn unify_types(&mut self, expected: &Type, found: &Type) -> Result<(), Box<Cause>> {
+        if self.compared == MAX_TYPE_SIZE || self.depth == MAX_TYPE_DEPTH {
+            return Err(Box::new(Cause::TooLarge));
+        }
+        self.compared += 1;
+        self.depth += 1;
+        let result = self.unify_pair(expected, found);
+        self.depth -= 1;
+        result
+    }
+
+    fn unify_pair(&mut self, expected: &Type, found: &Type) -> Result<(), Box<Cause>> {
         let (expected, found) = (self.resolve(expected), self.resolve(found));
         match (&expected, &found) {
             (Type::Var(left), Type::Var(right)) if left == right => Ok(()),
@@ -419,13 +548,9 @@ impl Solver {
 
     /// Rows need no search, because they hold no types.
     fn occurs(&self, var: TyVarId, ty: &Type) -> bool {
-        match self.resolve(ty) {
-            Type::Var(other) => other == var,
-            ty => ty
-                .children()
-                .into_iter()
-                .any(|child| self.occurs(var, child)),
-        }
+        let mut occurs = false;
+        self.visit(ty, |ty| occurs |= *ty == Type::Var(var));
+        occurs
     }
 
     fn equate_rows(

@@ -280,9 +280,14 @@ impl<'p> Checker<'p> {
             ret: Box::new(ret),
             effects,
         };
+        let mut whole = Type::Fn(ty.clone());
+        if !self.solver.fits(&whole) {
+            self.report_too_large(signature.name);
+            whole = Type::Error;
+        }
         let scheme = Scheme {
             generics,
-            ty: Type::Fn(ty.clone()),
+            ty: whole,
         };
         let mut binding = Binding::new(scheme, BindingKind::Fn, signature.name);
         binding.params = params

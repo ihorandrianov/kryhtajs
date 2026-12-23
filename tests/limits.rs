@@ -9,7 +9,8 @@ use std::thread;
 use vuzol::parser::{MAX_NESTING, Parser};
 use vuzol::string_pool::StringPool;
 use vuzol::typecheck::Session;
-use vuzol::typecheck::diagnostics::Diagnostic;
+use vuzol::typecheck::diagnostics::{Code, Diagnostic};
+use vuzol::typecheck::unify::{MAX_TYPE_DEPTH, MAX_TYPE_SIZE};
 
 /// The stack of a Rust thread, unless the program asks for more.
 const STACK: usize = 2 * 1024 * 1024;
@@ -24,6 +25,11 @@ enum Answer {
 impl Answer {
     fn is_too_deep(&self) -> bool {
         matches!(self, Answer::Syntax(text) if text.contains("nested deeper than"))
+    }
+
+    fn is_too_large(&self) -> bool {
+        matches!(self, Answer::Rejected(diagnostics)
+            if diagnostics.iter().any(|diagnostic| diagnostic.code == Code::TooLarge))
     }
 
     fn describe(&self) -> String {
@@ -195,8 +201,8 @@ fn a_long_chain_of_calls_is_a_syntax_error() {
     assert!(check(format!("{DECLARATIONS}{chain}")).is_too_deep());
 }
 
-/// The levels that need the most stack, with a deep type or pattern in the
-/// innermost one.
+/// The levels that need the most stack, with something in the innermost one that
+/// needs more of it.
 #[test]
 fn the_deepest_programs_fit_on_the_stack() {
     let limit = MAX_NESTING as usize;
@@ -230,13 +236,21 @@ fn the_deepest_programs_fit_on_the_stack() {
                 }
             }
         }
-        for around in [deepest, deepest / 2] {
-            let pattern = nested(limit / 2, "Tree::Node(", "z", ")");
-            let inside = format!("match Tree::Leaf {{ {pattern} => 1, _ => 2 }}");
-            check(format!(
-                "{DECLARATIONS}{}",
-                nested(around, open, &inside, close)
-            ));
+        // As many elements as the search for missing values takes, and more.
+        let elements = |count: usize| {
+            let elements = "1, ".repeat(count);
+            format!("match [1] {{ [{elements}] => 1, _ => 2 }}")
+        };
+        let deep_value = format!(
+            "{{ let a = 1; {}a == a }}",
+            "let a = (a,); ".repeat(MAX_TYPE_DEPTH - 1)
+        );
+        for inside in [elements(190), elements(210), deep_value] {
+            for around in [deepest - 3, deepest / 2] {
+                let nest = nested(around, open, &inside, close);
+                let answer = check(format!("{DECLARATIONS}{nest}"));
+                assert!(!answer.is_too_deep(), "{open}: {}", answer.describe());
+            }
         }
     }
 }
@@ -261,4 +275,217 @@ fn a_long_chain_of_operators_is_fine() {
     }
     let source = format!("|x, y| x{}", " + y".repeat(10_000));
     assert!(matches!(check(source), Answer::Rejected(_)));
+}
+
+/// `text` for each number below `count`, with `#` as that number and `$` as the
+/// next one.
+fn numbered(count: usize, text: &str) -> String {
+    (0..count)
+        .map(|index| {
+            text.replace('#', &index.to_string())
+                .replace('$', &(index + 1).to_string())
+        })
+        .collect()
+}
+
+/// `Wide0<T>` contains `Wide1<(T, T)>`, and so on.
+fn doubling_structs(count: usize) -> String {
+    let structs = numbered(count, "struct Wide#<T> { x: Wide$<(T, T)> }\n");
+    format!("{structs}struct Wide{count}<T> {{ x: T }}\n")
+}
+
+/// A `match` on whether `holes + 1` pigeons fit into `holes` holes. They never
+/// do, but there is no short way to see that from its arms.
+fn pigeons(holes: usize) -> String {
+    let columns = holes * (holes + 1);
+    let arm = |wanted: &dyn Fn(usize) -> Option<bool>| {
+        let cells: Vec<String> = (0..columns)
+            .map(|column| wanted(column).map_or("_".to_string(), |value| value.to_string()))
+            .collect();
+        format!("    ({}) => 1,\n", cells.join(", "))
+    };
+    let mut arms = String::new();
+    for pigeon in 0..=holes {
+        arms += &arm(&|column| (column / holes == pigeon).then_some(false));
+    }
+    for hole in 0..holes {
+        for first in 0..=holes {
+            for second in first + 1..=holes {
+                arms += &arm(&|column| {
+                    let pigeon = column / holes;
+                    let is_pair = pigeon == first || pigeon == second;
+                    (column % holes == hole && is_pair).then_some(true)
+                });
+            }
+        }
+    }
+    let subject = vec!["true"; columns].join(", ");
+    format!("match ({subject}) {{\n{arms}}}")
+}
+
+/// Programs whose types or matches grow much faster than their text.
+fn growing_programs() -> Vec<(&'static str, String)> {
+    let twice = "fn two<T>(x: T) -> (T, T) { (x, x) }\n";
+    let names = |letter: &str, count: usize| -> Vec<String> {
+        (0..count).map(|index| format!("{letter}{index}")).collect()
+    };
+    let pairs = |letter: &str| -> Vec<String> {
+        (1..60)
+            .map(|index| format!("({letter}{index}, {letter}{index})"))
+            .collect()
+    };
+    let params = [names("p", 60), names("q", 60)].concat().join(", ");
+    vec![
+        (
+            "a tuple of two tuples",
+            format!("let a = 1; {}", "let a = (a, a); ".repeat(60)),
+        ),
+        (
+            "a tuple in a tuple",
+            format!("let a = 1; {}", "let a = (a,); ".repeat(5_000)),
+        ),
+        (
+            "calls inside of each other",
+            format!("{twice}{}", nested(60, "two(", "1", ")")),
+        ),
+        (
+            "closures that call the one before twice",
+            format!(
+                "let f0 = |x| (x, x); {}",
+                numbered(60, "let f$ = |x| f#(f#(x)); ")
+            ),
+        ),
+        ("a function that takes itself", {
+            format!("{DECLARATIONS}id{}", "(id)".repeat(60))
+        }),
+        (
+            "parameters that are known only later",
+            format!(
+                "|{}| {{ {} }}",
+                names("p", 61).join(", "),
+                numbered(60, "[p#, (p$, p$)]; ")
+            ),
+        ),
+        (
+            "two types that grow while they are compared",
+            format!(
+                "|{params}| [({}, {}, p0), ({}, {}, q0)]",
+                names("p", 59).join(", "),
+                names("q", 59).join(", "),
+                pairs("p").join(", "),
+                pairs("q").join(", "),
+            ),
+        ),
+        (
+            "fields of fields",
+            format!(
+                "{}fn f(a: Wide0<i64>) {{ a{}; }}",
+                doubling_structs(60),
+                ".x".repeat(60)
+            ),
+        ),
+        (
+            "`==` on fields of fields",
+            format!(
+                "{}fn f(a: Wide0<i64>) -> bool {{ a == a }}",
+                doubling_structs(60)
+            ),
+        ),
+        (
+            "`==` on many different types",
+            format!(
+                "{}struct Fork60<T> {{ x: T }}\nfn f(a: Fork0<i64>) -> bool {{ a == a }}",
+                numbered(
+                    60,
+                    "struct Fork#<T> { l: Fork$<(T, i64)>, r: Fork$<(i64, T)> }\n"
+                )
+            ),
+        ),
+        (
+            "a function with many parameters",
+            format!("fn f({}) {{ }}", numbered(5_000, "p#: i64, ")),
+        ),
+        ("a written type", {
+            format!("fn f(a: ({})) {{ }}", "i64, ".repeat(5_000))
+        }),
+        ("a match without a short proof", pigeons(12)),
+        (
+            "a pattern with many elements",
+            format!("match [1] {{ [{}] => 1, _ => 2 }}", "1, ".repeat(5_000)),
+        ),
+    ]
+}
+
+#[test]
+fn types_that_grow_too_fast_are_reported() {
+    let mut wrong = vec![];
+    for (name, source) in growing_programs() {
+        let answer = check(source);
+        if !answer.is_too_large() {
+            wrong.push(format!("{name}: {}", answer.describe()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_program_that_is_too_large_is_reported_once() {
+    for (name, source) in growing_programs() {
+        if let Answer::Rejected(diagnostics) = check(source) {
+            let count = diagnostics.iter().filter(|it| it.code == Code::TooLarge);
+            assert_eq!(count.count(), 1, "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_type_can_be_as_large_as_the_limit() {
+    let tuple = |count: usize| format!("let a = ({});", "1, ".repeat(count));
+    let deep = |depth: usize| format!("let a = 1; {}", "let a = (a,); ".repeat(depth));
+    // The tuple itself and the `i64` inside count too.
+    assert!(matches!(check(tuple(MAX_TYPE_SIZE - 1)), Answer::Accepted));
+    assert!(check(tuple(MAX_TYPE_SIZE)).is_too_large());
+    assert!(matches!(check(deep(MAX_TYPE_DEPTH - 1)), Answer::Accepted));
+    assert!(check(deep(MAX_TYPE_DEPTH)).is_too_large());
+}
+
+#[test]
+fn long_programs_are_fine() {
+    let last = "struct Last { x: i64 }\n";
+    let chain = numbered(20_000, "struct Link# { x: Option<Link$> }\n");
+    for (name, source) in [
+        ("bindings", "let a = 1; ".repeat(20_000)),
+        // One handler catches both, so the row has the effect once.
+        (
+            "the same effect in each type",
+            format!(
+                "effect A() -> ();\nfn more<effect E>(f: fn() -> () / E) -> fn() -> () / {{A, ..E}} {{ f }}
+let f = || (); {}",
+                "let f = more(f); ".repeat(2_000)
+            ),
+        ),
+        ("generic bindings", "let f = |x| x; ".repeat(2_000)),
+        ("elements", format!("[{}]", "1, ".repeat(50_000))),
+        (
+            "a chain of structs",
+            format!(
+                "{chain}struct Link20000 {{ x: i64 }}\n{last}host effect Send(x: Link0) -> ();"
+            ),
+        ),
+        (
+            "arms",
+            format!("match 1 {{ {} _ => 1 }}", numbered(2_000, "# => 1, ")),
+        ),
+        (
+            "ignored elements",
+            format!("match [1] {{ [{}] => 1, _ => 2 }}", "_, ".repeat(5_000)),
+        ),
+    ] {
+        let answer = check(source);
+        assert!(
+            matches!(answer, Answer::Accepted),
+            "{name}: {}",
+            answer.describe()
+        );
+    }
 }

@@ -19,6 +19,18 @@ use crate::types::{
 /// A match that misses more than this reports only the first ones.
 pub const MAX_WITNESSES: usize = 3;
 
+/// How many patterns the search for one missing value may go through. A short
+/// match can have more combinations than anything can look at.
+const MAX_STEPS: usize = 2_000_000;
+
+/// How many patterns of one value can be open at once. The search calls itself
+/// for each.
+const MAX_OPEN: usize = 200;
+
+/// The search for missing values takes too long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooComplex;
+
 /// What a pattern tests. A binding is a [`Pattern::Wildcard`]. Structs and
 /// variants have one pattern per declared field, in declaration order.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,134 +96,185 @@ enum ConstructorKind {
     Array,
 }
 
-pub fn check_match(declarations: &Declarations, arms: &[Arm]) -> MatchReport {
+pub fn check_match(declarations: &Declarations, arms: &[Arm]) -> Result<MatchReport, TooComplex> {
+    let search = |rows: &[Vec<&Pattern>], query, limit| {
+        let mut search = Search {
+            declarations,
+            steps: 0,
+            open: 0,
+        };
+        search.uncovered(rows, &[query], limit)
+    };
     let mut rows: Vec<Vec<&Pattern>> = vec![];
     let mut unreachable = vec![];
     for (index, arm) in arms.iter().enumerate() {
-        if uncovered(declarations, &rows, &[&arm.pattern], 1).is_empty() {
+        if search(&rows, &arm.pattern, 1)?.is_empty() {
             unreachable.push(ArmIndex(index));
         } else if !arm.guarded {
             rows.push(vec![&arm.pattern]);
         }
     }
-    MatchReport {
-        missing: uncovered(declarations, &rows, &[&WILDCARD], MAX_WITNESSES).concat(),
+    Ok(MatchReport {
+        missing: search(&rows, &WILDCARD, MAX_WITNESSES)?.concat(),
         unreachable,
-    }
+    })
 }
 
-/// Finds values that `query` matches and no row does. Returns at most `limit`
-/// witnesses, each with one pattern per column.
-fn uncovered(
-    declarations: &Declarations,
-    rows: &[Vec<&Pattern>],
-    query: &[&Pattern],
-    limit: usize,
-) -> Vec<Vec<Pattern>> {
-    debug_assert!(rows.iter().all(|row| row.len() == query.len()));
-    let Some((first, rest)) = query.split_first() else {
-        return if rows.is_empty() {
-            vec![vec![]]
-        } else {
-            vec![]
+struct Search<'d> {
+    declarations: &'d Declarations,
+    steps: usize,
+    open: usize,
+}
+
+impl Search<'_> {
+    /// Finds values that `query` matches and no row does. Returns at most `limit`
+    /// witnesses, each with one pattern per column.
+    fn uncovered(
+        &mut self,
+        rows: &[Vec<&Pattern>],
+        query: &[&Pattern],
+        limit: usize,
+    ) -> Result<Vec<Vec<Pattern>>, TooComplex> {
+        self.steps += (rows.len() + 1) * (query.len() + 1);
+        if self.steps > MAX_STEPS || self.open == MAX_OPEN {
+            return Err(TooComplex);
+        }
+        self.open += 1;
+        let found = self.uncovered_in(rows, query, limit);
+        self.open -= 1;
+        found
+    }
+
+    fn uncovered_in(
+        &mut self,
+        rows: &[Vec<&Pattern>],
+        query: &[&Pattern],
+        limit: usize,
+    ) -> Result<Vec<Vec<Pattern>>, TooComplex> {
+        debug_assert!(rows.iter().all(|row| row.len() == query.len()));
+        // Columns that test nothing are skipped together, because a pattern can
+        // have thousands of them.
+        let untested = (0..query.len())
+            .take_while(|column| {
+                *query[*column] == Pattern::Wildcard
+                    && rows.iter().all(|row| *row[*column] == Pattern::Wildcard)
+            })
+            .count();
+        if untested > 0 {
+            let rows: Vec<Vec<&Pattern>> =
+                rows.iter().map(|row| row[untested..].to_vec()).collect();
+            let found = self.uncovered(&rows, &query[untested..], limit)?;
+            return Ok(found
+                .into_iter()
+                .map(|rest| [vec![Pattern::Wildcard; untested], rest].concat())
+                .collect());
+        }
+        let Some((first, rest)) = query.split_first() else {
+            return Ok(if rows.is_empty() {
+                vec![vec![]]
+            } else {
+                vec![]
+            });
         };
-    };
-    if let Some((constructor, _)) = first.split() {
-        return uncovered_under(constructor, declarations, rows, query, limit);
-    }
-
-    let present: Vec<Constructor> = rows
-        .iter()
-        .filter_map(|row| row[0].split())
-        .map(|(constructor, _)| constructor)
-        .collect();
-    let siblings = present
-        .first()
-        .and_then(|constructor| constructor.siblings(declarations));
-
-    // Only rows that start with a wildcard cover the other constructors.
-    let under_others = || {
-        let wildcard_rows: Vec<Vec<&Pattern>> = rows
-            .iter()
-            .filter(|row| *row[0] == Pattern::Wildcard)
-            .map(|row| row[1..].to_vec())
-            .collect();
-        uncovered(declarations, &wildcard_rows, rest, limit)
-    };
-    let prepend = |first: Pattern, rest: &Vec<Pattern>| {
-        let mut witness = vec![first];
-        witness.extend_from_slice(rest);
-        witness
-    };
-
-    let Some(siblings) = siblings else {
-        return under_others()
-            .iter()
-            .map(|rest| prepend(Pattern::Wildcard, rest))
-            .collect();
-    };
-    debug_assert!(
-        present
-            .iter()
-            .all(|constructor| siblings.contains(constructor)),
-        "patterns in one position have one type"
-    );
-    let others = if siblings.iter().all(|sibling| present.contains(sibling)) {
-        vec![]
-    } else {
-        let others = under_others();
-        // Wildcard rows that cover the other constructors cover these too.
-        if others.is_empty() {
-            return vec![];
+        if let Some((constructor, _)) = first.split() {
+            return self.uncovered_under(constructor, rows, query, limit);
         }
-        others
-    };
 
-    let mut witnesses = vec![];
-    for sibling in siblings {
-        let room = limit - witnesses.len();
-        if room == 0 {
-            break;
-        }
-        if present.contains(&sibling) {
-            witnesses.extend(uncovered_under(sibling, declarations, rows, query, room));
+        let present: Vec<Constructor> = rows
+            .iter()
+            .filter_map(|row| row[0].split())
+            .map(|(constructor, _)| constructor)
+            .collect();
+        let siblings = present
+            .first()
+            .and_then(|constructor| constructor.siblings(self.declarations));
+
+        // Only rows that start with a wildcard cover the other constructors.
+        let mut under_others = || {
+            let wildcard_rows: Vec<Vec<&Pattern>> = rows
+                .iter()
+                .filter(|row| *row[0] == Pattern::Wildcard)
+                .map(|row| row[1..].to_vec())
+                .collect();
+            self.uncovered(&wildcard_rows, rest, limit)
+        };
+        let prepend = |first: Pattern, rest: &Vec<Pattern>| {
+            let mut witness = vec![first];
+            witness.extend_from_slice(rest);
+            witness
+        };
+
+        let Some(siblings) = siblings else {
+            return Ok(under_others()?
+                .iter()
+                .map(|rest| prepend(Pattern::Wildcard, rest))
+                .collect());
+        };
+        debug_assert!(
+            present
+                .iter()
+                .all(|constructor| siblings.contains(constructor)),
+            "patterns in one position have one type"
+        );
+        let others = if siblings.iter().all(|sibling| present.contains(sibling)) {
+            vec![]
         } else {
-            let first = sibling.apply(vec![Pattern::Wildcard; sibling.arity]);
-            witnesses.extend(
-                others
-                    .iter()
-                    .take(room)
-                    .map(|rest| prepend(first.clone(), rest)),
-            );
-        }
-    }
-    witnesses
-}
+            let others = under_others()?;
+            // Wildcard rows that cover the other constructors cover these too.
+            if others.is_empty() {
+                return Ok(vec![]);
+            }
+            others
+        };
 
-/// [`uncovered`] for the values whose first column is built by `constructor`.
-fn uncovered_under(
-    constructor: Constructor,
-    declarations: &Declarations,
-    rows: &[Vec<&Pattern>],
-    query: &[&Pattern],
-    limit: usize,
-) -> Vec<Vec<Pattern>> {
-    let rows: Vec<Vec<&Pattern>> = rows
-        .iter()
-        .filter_map(|row| constructor.open(row))
-        .collect();
-    let Some(query) = constructor.open(query) else {
-        return vec![];
-    };
-    uncovered(declarations, &rows, &query, limit)
-        .into_iter()
-        .map(|mut witness| {
-            let rest = witness.split_off(constructor.arity);
-            let mut columns = vec![constructor.apply(witness)];
-            columns.extend(rest);
-            columns
-        })
-        .collect()
+        let mut witnesses = vec![];
+        for sibling in siblings {
+            let room = limit - witnesses.len();
+            if room == 0 {
+                break;
+            }
+            if present.contains(&sibling) {
+                witnesses.extend(self.uncovered_under(sibling, rows, query, room)?);
+            } else {
+                let first = sibling.apply(vec![Pattern::Wildcard; sibling.arity]);
+                witnesses.extend(
+                    others
+                        .iter()
+                        .take(room)
+                        .map(|rest| prepend(first.clone(), rest)),
+                );
+            }
+        }
+        Ok(witnesses)
+    }
+
+    /// [`Search::uncovered`] for the values whose first column is built by
+    /// `constructor`.
+    fn uncovered_under(
+        &mut self,
+        constructor: Constructor,
+        rows: &[Vec<&Pattern>],
+        query: &[&Pattern],
+        limit: usize,
+    ) -> Result<Vec<Vec<Pattern>>, TooComplex> {
+        let rows: Vec<Vec<&Pattern>> = rows
+            .iter()
+            .filter_map(|row| constructor.open(row))
+            .collect();
+        let Some(query) = constructor.open(query) else {
+            return Ok(vec![]);
+        };
+        let found = self.uncovered(&rows, &query, limit)?;
+        Ok(found
+            .into_iter()
+            .map(|mut witness| {
+                let rest = witness.split_off(constructor.arity);
+                let mut columns = vec![constructor.apply(witness)];
+                columns.extend(rest);
+                columns
+            })
+            .collect())
+    }
 }
 
 impl Pattern {
@@ -484,7 +547,7 @@ mod tests {
         }
 
         fn check(&self, arms: &[Arm]) -> MatchReport {
-            check_match(&self.declarations, arms)
+            check_match(&self.declarations, arms).expect("a small match")
         }
 
         fn show(&self, pattern: &Pattern) -> String {

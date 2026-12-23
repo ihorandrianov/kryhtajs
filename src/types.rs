@@ -554,7 +554,7 @@ impl Declarations {
     /// inference variable or a rigid parameter. [`Type::Error`] passes, because
     /// it was already reported.
     pub fn check_host_data(&self, ty: &Type) -> Result<(), NotHostData> {
-        match self.find_non_host_data(ty, &[], &mut HashSet::new()) {
+        match self.find_non_host_data(ty) {
             None => Ok(()),
             Some(offending) => Err(NotHostData {
                 offending: offending.clone(),
@@ -566,39 +566,39 @@ impl Declarations {
     /// each argument where it is written. Expanding definitions at their
     /// arguments would not terminate for `enum Nest<T> { Deep(Nest<Vec<T>>) }`.
     /// An argument therefore counts even if the definition never stores it.
-    fn find_non_host_data<'a>(
-        &'a self,
-        ty: &'a Type,
-        assumed: &[TypeParamId],
-        checked: &mut HashSet<TypeDefId>,
-    ) -> Option<&'a Type> {
-        match ty {
-            Type::Unit | Type::Bool | Type::I64 | Type::F64 | Type::Str | Type::Error => None,
-            Type::Param(param) if assumed.contains(param) => None,
-            Type::Never
-            | Type::Fn(_)
-            | Type::Handler(_)
-            | Type::Fiber(_)
-            | Type::Param(_)
-            | Type::Var(_) => Some(ty),
-            Type::Tuple(_) | Type::Vec(_) | Type::Map(..) => ty
-                .children()
-                .into_iter()
-                .find_map(|child| self.find_non_host_data(child, assumed, checked)),
-            Type::Nominal(id, args) => {
-                let in_args = args
-                    .iter()
-                    .find_map(|arg| self.find_non_host_data(arg, assumed, checked));
-                if in_args.is_some() || !checked.insert(*id) {
-                    return in_args;
+    ///
+    /// Definitions can refer to each other in a chain of any length, so this does
+    /// not call itself.
+    fn find_non_host_data<'a>(&'a self, ty: &'a Type) -> Option<&'a Type> {
+        let mut checked = HashSet::new();
+        // The next type is the last one. Each has the parameters of the
+        // definition that it is written in.
+        let mut waiting: Vec<(&Type, &[TypeParamId])> = vec![(ty, &[])];
+        while let Some((ty, assumed)) = waiting.pop() {
+            match ty {
+                Type::Unit | Type::Bool | Type::I64 | Type::F64 | Type::Str | Type::Error => {}
+                Type::Param(param) if assumed.contains(param) => {}
+                Type::Never
+                | Type::Fn(_)
+                | Type::Handler(_)
+                | Type::Fiber(_)
+                | Type::Param(_)
+                | Type::Var(_) => return Some(ty),
+                Type::Tuple(_) | Type::Vec(_) | Type::Map(..) => {
+                    let children = ty.children().into_iter().rev();
+                    waiting.extend(children.map(|child| (child, assumed)));
                 }
-                let def = self.type_def(*id);
-                def.body()
-                    .component_types()
-                    .into_iter()
-                    .find_map(|ty| self.find_non_host_data(ty, &def.type_params, checked))
+                Type::Nominal(id, args) => {
+                    if checked.insert(*id) {
+                        let def = self.type_def(*id);
+                        let parts = def.body().component_types().into_iter().rev();
+                        waiting.extend(parts.map(|part| (part, &*def.type_params)));
+                    }
+                    waiting.extend(args.iter().rev().map(|arg| (arg, assumed)));
+                }
             }
         }
+        None
     }
 }
 

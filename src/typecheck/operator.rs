@@ -41,7 +41,13 @@ enum Verdict {
     /// operand.
     Refuses(Type),
     Unknown,
+    /// The operand has more than [`MAX_COMPARED`] parts of different types.
+    TooLarge,
 }
+
+/// How many parts of an operand of `==` the checker looks at. Structs can
+/// contain each other in many more combinations than a program can write.
+const MAX_COMPARED: usize = 10_000;
 
 impl Operands {
     fn describe(self) -> &'static str {
@@ -182,6 +188,10 @@ impl Checker<'_> {
                 self.report_operand(operator, &operand, &part, span);
                 Type::Error
             }
+            Verdict::TooLarge => {
+                self.report_too_large(span);
+                Type::Error
+            }
             Verdict::Unknown => {
                 self.pending.push(PendingOperator {
                     operator,
@@ -193,7 +203,7 @@ impl Checker<'_> {
         }
     }
 
-    fn verdict(&self, operator: Operator, operand: &Type) -> Verdict {
+    fn verdict(&mut self, operator: Operator, operand: &Type) -> Verdict {
         match (self.solver.resolve(operand), operator.takes) {
             (Type::Error | Type::Never | Type::I64 | Type::F64, _) => Verdict::Takes,
             (Type::Str, Operands::NumbersAndStrings) => Verdict::Takes,
@@ -206,11 +216,16 @@ impl Checker<'_> {
     /// Whether values of type `ty` have `==`. A type can contain itself, so each
     /// one is looked at once. There are finitely many, because a recursive type
     /// contains itself only with the same type arguments.
-    fn compares(&self, ty: &Type) -> Verdict {
+    fn compares(&mut self, ty: &Type) -> Verdict {
         let mut seen = HashSet::new();
+        let mut looked_at = 0;
         let mut waiting = vec![ty.clone()];
         let mut verdict = Verdict::Takes;
         while let Some(ty) = waiting.pop() {
+            looked_at += 1;
+            if looked_at > MAX_COMPARED || !self.solver.fits(&ty) {
+                return Verdict::TooLarge;
+            }
             match self.solver.resolve(&ty) {
                 Type::Error
                 | Type::Never
@@ -224,8 +239,8 @@ impl Checker<'_> {
                 Type::Nominal(def, args) => {
                     let ty = self.solver.expand(&Type::Nominal(def, args.clone()));
                     if seen.insert(ty) {
+                        let substitution = self.shared_args(def, &args);
                         let def = self.session.declarations.type_def(def);
-                        let substitution = def.substitution(&args);
                         let parts = def.body().component_types().into_iter().rev();
                         waiting.extend(parts.map(|part| part.substitute(&substitution)));
                     }
@@ -249,6 +264,7 @@ impl Checker<'_> {
                 Verdict::Refuses(part) => {
                     self.report_operand(waiting.operator, &waiting.operand, &part, waiting.span);
                 }
+                Verdict::TooLarge => self.report_too_large(waiting.span),
                 Verdict::Unknown => {
                     self.report_unknown_operand(waiting.span);
                     self.poison(&waiting.operand);

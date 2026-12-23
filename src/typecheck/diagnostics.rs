@@ -36,6 +36,8 @@ pub enum Code {
     LeavesHandle,
     /// A type that cannot be the key of a `Map`.
     WrongKey,
+    /// A type or a `match` that would take too long to check.
+    TooLarge,
     AnnotationNeeded,
     TypeMismatch,
     /// A type contains itself with other type arguments.
@@ -111,6 +113,7 @@ impl Code {
             | Code::LeavesHandle
             | Code::CannotHandle
             | Code::WrongKey
+            | Code::TooLarge
             | Code::AnnotationNeeded
             | Code::TypeMismatch
             | Code::IrregularRecursion
@@ -159,6 +162,7 @@ impl fmt::Display for Code {
             Code::DuplicateClause => "E0201",
             Code::NotHostData => "E0204",
             Code::LeavesHandle => "E0267",
+            Code::TooLarge => "E0275",
             Code::WrongKey => "E0277",
             Code::AnnotationNeeded => "E0282",
             Code::TypeMismatch => "E0308",

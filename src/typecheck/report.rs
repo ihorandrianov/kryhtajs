@@ -4,7 +4,7 @@ use super::context::{Function, FunctionKind, HandlePart, Reason, ReasonKind};
 use super::diagnostics::{Code, Diagnostic};
 use super::effect::RefusedEffects;
 use super::scope::UnknownName;
-use super::unify::{Cause, RowError, RowPart, UnifyError};
+use super::unify::{Cause, MAX_TYPE_DEPTH, MAX_TYPE_SIZE, RowError, RowPart, UnifyError};
 use super::{Checker, Unknown, UnknownOrigin};
 use crate::ast::{Block, Expr, ExprId, Stmt, StmtId};
 use crate::span::Span;
@@ -26,6 +26,27 @@ impl Checker<'_> {
 
     pub(super) fn show(&self, ty: &Type) -> String {
         self.names().of(&self.solver.zonk(ty)).to_string()
+    }
+
+    /// Reports a type that is too large. One report is enough: what is built from
+    /// that type is too large as well.
+    pub(super) fn report_too_large(&mut self, span: Span) {
+        let is_too_large = |diagnostic: &Diagnostic| diagnostic.code == Code::TooLarge;
+        if self.diagnostics.iter().any(is_too_large) {
+            return;
+        }
+        self.report(
+            Diagnostic::new(
+                Code::TooLarge,
+                "a type is too large",
+                span,
+                format!(
+                    "a type has at most {MAX_TYPE_SIZE} parts, inside of each other at most \
+                     {MAX_TYPE_DEPTH} deep"
+                ),
+            )
+            .with_help("a `struct` or `enum` counts as one part, however much is in it"),
+        );
     }
 
     /// `what` is a plural or singular with its verb, as in "struct literals are".
@@ -74,6 +95,10 @@ impl Checker<'_> {
         reason: Option<Reason>,
         help: Option<String>,
     ) {
+        if error.cause == Cause::TooLarge {
+            self.report_too_large(span);
+            return self.poison(&error.found);
+        }
         let names = self.names();
         let expected = names.of(&error.expected).to_string();
         let found = names.of(&error.found).to_string();

@@ -9,7 +9,7 @@ use crate::span::Span;
 use crate::string_pool::StrId;
 use crate::surface::Name;
 use crate::type_table::{PayloadShape, RecordId, VariantId, field_slots, is_built_in};
-use crate::types::{EffectRow, StructField, Type, TypeBody, TypeDefId};
+use crate::types::{EffectRow, StructField, Substitution, Type, TypeBody, TypeDefId};
 
 /// What names the fields of a struct or a variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,9 +198,9 @@ impl Checker<'_> {
 
     /// The types of the fields or the payload of `record`, in a type with the
     /// type arguments `args`.
-    pub(super) fn parts(&self, record: RecordId, args: &[Type]) -> Vec<Type> {
+    pub(super) fn parts(&mut self, record: RecordId, args: &[Type]) -> Vec<Type> {
+        let substitution = self.shared_args(record.def(), args);
         let def = self.session.declarations.type_def(record.def());
-        let substitution = def.substitution(args);
         let types: Vec<&Type> = match (record, def.body()) {
             (RecordId::Struct(_), TypeBody::Struct(fields)) => {
                 fields.iter().map(|field| &field.ty).collect()
@@ -214,10 +214,17 @@ impl Checker<'_> {
         types.map(|ty| ty.substitute(&substitution)).collect()
     }
 
+    /// Puts `args` in place of the parameters of `def`. Its parts share them, so
+    /// a part that has a parameter many times stays small.
+    pub(super) fn shared_args(&mut self, def: TypeDefId, args: &[Type]) -> Substitution {
+        let args: Vec<Type> = args.iter().map(|arg| self.solver.share(arg)).collect();
+        self.session.declarations.type_def(def).substitution(&args)
+    }
+
     /// [`Checker::parts`] for the place of each part in a literal.
-    fn expected_parts(&self, record: RecordId, args: &[Type]) -> Vec<Expected> {
-        let places = self.places.get(&record);
+    fn expected_parts(&mut self, record: RecordId, args: &[Type]) -> Vec<Expected> {
         let parts = self.parts(record, args).into_iter().enumerate();
+        let places = self.places.get(&record);
         parts
             .map(|(slot, ty)| Expected {
                 ty,
@@ -493,17 +500,18 @@ impl Checker<'_> {
     // Fields
 
     /// The field `name` of a struct type, with its place in the declaration.
-    pub(super) fn struct_field(&self, ty: &Type, name: StrId) -> Option<(usize, StructField)> {
+    pub(super) fn struct_field(&mut self, ty: &Type, name: StrId) -> Option<(usize, StructField)> {
         let Type::Nominal(def, args) = ty else {
             return None;
         };
+        let substitution = self.shared_args(*def, args);
         let def = self.session.declarations.type_def(*def);
         let TypeBody::Struct(fields) = def.body() else {
             return None;
         };
         let slot = fields.iter().position(|field| field.name == name)?;
         let field = &fields[slot];
-        let ty = field.ty.substitute(&def.substitution(args));
+        let ty = field.ty.substitute(&substitution);
         Some((slot, StructField { ty, ..*field }))
     }
 

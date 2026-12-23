@@ -69,20 +69,29 @@ impl Checker<'_> {
     }
 
     pub(super) fn lower_type(&mut self, ty: &TypeExpr) -> Type {
+        let lowered = self.lower_part(ty);
+        if self.solver.fits(&lowered) {
+            return lowered;
+        }
+        self.report_too_large(ty.span);
+        Type::Error
+    }
+
+    fn lower_part(&mut self, ty: &TypeExpr) -> Type {
         match &ty.kind {
             TypeKind::Unit => Type::Unit,
             TypeKind::Never => Type::Never,
             TypeKind::Named { name, args } => self.lower_named(*name, args, ty.span),
             TypeKind::Tuple(items) => {
-                Type::Tuple(items.iter().map(|item| self.lower_type(item)).collect())
+                Type::Tuple(items.iter().map(|item| self.lower_part(item)).collect())
             }
             TypeKind::Fn {
                 params,
                 ret,
                 effects,
             } => {
-                let params = params.iter().map(|param| self.lower_type(param)).collect();
-                let ret = ret.as_ref().map_or(Type::Unit, |ret| self.lower_type(ret));
+                let params = params.iter().map(|param| self.lower_part(param)).collect();
+                let ret = ret.as_ref().map_or(Type::Unit, |ret| self.lower_part(ret));
                 let effects = self.lower_row(effects.as_ref());
                 Type::function(params, ret, effects)
             }
@@ -92,8 +101,8 @@ impl Checker<'_> {
                 handled,
                 residual,
             } => Type::Handler(HandlerType {
-                input: Box::new(self.lower_type(input)),
-                output: Box::new(self.lower_type(output)),
+                input: Box::new(self.lower_part(input)),
+                output: Box::new(self.lower_part(output)),
                 handled: self.lower_handled(&handled.effects),
                 residual: self.lower_row(Some(residual)),
             }),
@@ -198,7 +207,7 @@ impl Checker<'_> {
         wanted: usize,
         span: Span,
     ) -> Option<Vec<Type>> {
-        let lowered: Vec<Type> = args.iter().map(|arg| self.lower_type(arg)).collect();
+        let lowered: Vec<Type> = args.iter().map(|arg| self.lower_part(arg)).collect();
         if lowered.len() == wanted {
             return Some(lowered);
         }

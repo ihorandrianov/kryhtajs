@@ -254,6 +254,7 @@ impl<'p> Checker<'p> {
             None if self.body().diverges => Scheme::monomorphic(Type::Never),
             None => Scheme::monomorphic(Type::Unit),
         };
+        self.check_sizes();
         self.decide_unknowns();
         let effects = self.program_effects();
 
@@ -267,6 +268,20 @@ impl<'p> Checker<'p> {
             return Err(self.diagnostics);
         }
         Ok(self.finish(value, effects))
+    }
+
+    /// Reports a type that got too large after its expression was checked. The
+    /// solver leaves out a part of such a type, so the program must not pass.
+    fn check_sizes(&mut self) {
+        let mut types = self.surface.expr_ids().map(|id| (id, self.types.of(id)));
+        let grown = types.find(|(_, ty)| ty.is_some_and(|ty| !self.solver.fits(ty)));
+        if let Some((id, _)) = grown {
+            self.report_too_large(self.span(id));
+        }
+        debug_assert!(
+            !self.solver.was_cut() || !self.diagnostics.is_empty(),
+            "a type is only too large if an expression has it"
+        );
     }
 
     /// Reports the type variables that nothing decided.

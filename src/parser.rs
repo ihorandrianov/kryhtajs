@@ -20,8 +20,8 @@ use crate::surface::{Binding, Declaration, ExprDetail, Name, Param, StmtDetail, 
 
 /// How deep a program can nest. The parser and the checker call themselves for
 /// each level, and a debug build takes up to 10 KiB of stack for one. A thread
-/// has 2 MiB, and the innermost level can hold a type or a pattern that nests as
-/// deep again.
+/// has 2 MiB, and the innermost level needs some of it to compare deep types and
+/// to look for the values that a `match` misses.
 pub const MAX_NESTING: u32 = 100;
 
 /// Everything one parse produces.
