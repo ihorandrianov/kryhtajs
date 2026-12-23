@@ -44,17 +44,21 @@ fn return_leaves_a_half_evaluated_expression() {
         "for i in 0..{ return 5 } { 1; } 0",
         "for x in [1, 2] { [x, return 5]; } 0",
         "for i in 0..9 { [i, return 5]; } 0",
-        "perform Never!(1, return 5)",
         "return return 5",
         "{ { 1 + { return 5; 2 } } }",
         "handle { sum(1, return 5, 3); 0 } with { return(v) -> 9 }",
     ] {
         let source = format!(
-            "struct Pair {{ a: i64, b: i64 }} effect Never(a: i64, b: i64) -> i64;
-             {SUM} fn f() -> i64 {{ {body} }} f() * 10 + 1"
+            "struct Pair {{ a: i64, b: i64 }} {SUM} fn f() -> i64 {{ {body} }} f() * 10 + 1"
         );
         assert_eq!(eval(&source), JSValue::Int(51), "{body}");
     }
+    assert_ints(&[(
+        "effect Never(a: i64, b: i64) -> i64;
+         fn f() -> i64 / {Never} { perform Never!(1, return 5) }
+         handle { f() * 10 + 1 } with { Never!(_, _, _) -> 0 }",
+        51,
+    )]);
 }
 
 #[test]
@@ -67,14 +71,14 @@ fn return_leaves_only_the_function_it_is_written_in() {
         ("fn f() -> i64 { let g = |x| x + { return 10 }; g(1) + 2 } f()", 12),
     ]);
     assert_eq!(eval("fn f() { return; } f()"), JSValue::Unit);
-    assert_eq!(eval("fn f() { [return] } f()"), JSValue::Unit);
+    assert_eq!(eval("fn f() { [return]; } f()"), JSValue::Unit);
 }
 
 #[test]
 fn break_leaves_a_half_evaluated_expression() {
     assert_ints(&[
         (
-            "fn sum(a, b, c) { a + b + c }
+            "fn sum(a: i64, b: i64, c: i64) -> i64 { a + b + c }
              let mut n = 0;
              while true { n = n + 1; sum(1, if n == 3 { break } else { 2 }, 3); }
              n",
@@ -221,7 +225,7 @@ fn a_loop_goes_on_after_a_snapshot() {
         "host effect Ask() -> i64; let mut s = 0; for i in 1..{ perform Ask!() + 4 } { s = s * 10 + i; } s",
         "host effect Ask() -> i64; let mut s = 0; for i in { perform Ask!() + 1 }..4 { s = s * 10 + i; } s",
         "host effect Ask() -> i64; let mut s = 0; for x in { perform Ask!(); [1, 2, 3] } { s = s * 10 + x; } s",
-        "host effect Ask() -> i64; fn f() -> i64 { [1, return 123 + perform Ask!()]; 0 } f()",
+        "host effect Ask() -> i64; fn f() -> i64 / {Ask} { [1, return 123 + perform Ask!()]; 0 } f()",
     ] {
         let mut runtime = Runtime::new();
         runtime.grant("Ask").unwrap();
@@ -266,7 +270,7 @@ fn return_ends_a_forked_function() {
     };
     for function in [
         "|| { if true { return 7; } 8 }",
-        "|| [1, return 7]",
+        "|| { [1, return 7]; 8 }",
         "|| handle { return 7; } with { A!(k) -> k(1) }",
         "{ fn work() -> i64 { return 7; } work }",
     ] {

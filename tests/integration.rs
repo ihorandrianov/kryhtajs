@@ -374,8 +374,8 @@ fn i64_and_f64_do_not_compare() {
 
 #[test]
 fn logical_operators_skip_the_right_operand_when_the_left_decides() {
-    assert_eq!(run_js("false && 1").unwrap(), JSValue::Bool(false));
-    assert_eq!(run_js("true || 1").unwrap(), JSValue::Bool(true));
+    assert_eq!(run_js("false && 1 / 0 == 0").unwrap(), JSValue::Bool(false));
+    assert_eq!(run_js("true || 1 / 0 == 0").unwrap(), JSValue::Bool(true));
 }
 
 #[test]
@@ -493,8 +493,8 @@ fn test_match_tells_variants_apart() {
     run_test_file(
         r#"
         enum Outcome { Ok(i64), Err(str), Other }
-        let a = match Outcome::Err("boom") { Outcome::Ok(_) => 1, Outcome::Err(_) => 2 };
-        let b = match Outcome::Ok(5) { Outcome::Ok(v) => v, Outcome::Err(_) => 0 };
+        let a = match Outcome::Err("boom") { Outcome::Ok(_) => 1, Outcome::Err(_) => 2, _ => 3 };
+        let b = match Outcome::Ok(5) { Outcome::Ok(v) => v, Outcome::Err(_) => 0, _ => 3 };
         let c = match Outcome::Other { Outcome::Ok(_) => 1, Outcome::Err(_) => 2, _ => 3 };
         a == 2 && b == 5 && c == 3
         "#,
@@ -682,7 +682,6 @@ fn test_snapshot_saved_and_restored() {
 
     let source = format!(
         r#"
-        let log = [];
         struct State {{ mut count: i64 }}
         let state = State {{ count: 41 }};
         let outcome = perform Snapshot!("{path_str}");
@@ -1280,7 +1279,7 @@ fn parenthesized_expressions_may_start_with_a_name() {
         "let x = 1; (x + 1) * 2 == 4",
         "let x = 3; (x) == 3",
         "let f = |a| a; (f(2)) == 2",
-        "let f = |a, b| a - b; f(5, 2) == 3",
+        "let f = |a: i64, b: i64| a - b; f(5, 2) == 3",
     ] {
         assert_eq!(run_js(source).unwrap(), JSValue::Bool(true), "{source}");
     }
@@ -1307,8 +1306,8 @@ fn lists_of_65535_entries_still_parse() {
     let array = format!("[{}].len() == 65535", listed(n, |_| "0".to_string()));
     assert_eq!(run_js(&array).unwrap(), JSValue::Bool(true));
     let call = format!(
-        "fn f({}) {{ p65534 }} f({})",
-        listed(n, |i| format!("p{i}")),
+        "fn f({}) -> i64 {{ p65534 }} f({})",
+        listed(n, |i| format!("p{i}: i64")),
         listed(n, |i| i.to_string())
     );
     assert_eq!(run_js(&call).unwrap(), JSValue::Int(65534));

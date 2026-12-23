@@ -109,8 +109,8 @@ fn a_printed_float_reads_back_as_the_same_literal() {
 #[test]
 fn a_pattern_can_be_a_negative_number() {
     for (source, expected) in [
-        ("match -1 { 1 => 10, -1 => 20 }", 20),
-        ("match -2.5 { 2.5 => 10, -2.5 => 20 }", 20),
+        ("match -1 { 1 => 10, -1 => 20, _ => 0 }", 20),
+        ("match -2.5 { 2.5 => 10, -2.5 => 20, _ => 0 }", 20),
         ("match 1 { -1 => 10, _ => 20 }", 20),
         (
             "match -9223372036854775807 - 1 { -9223372036854775808 => 10, _ => 20 }",
@@ -205,10 +205,10 @@ fn a_block_without_a_last_expression_is_unit() {
         "1;",
         "{ 1; }",
         "let x = 1;",
-        "if false { 1 }",
+        "if false { 1; }",
         "while false {}",
-        "for x in [1] { x }",
-        "for i in 0..2 { i }",
+        "for x in [1] { x; }",
+        "for i in 0..2 { i; }",
         "fn f() { 1; } f()",
         "fn f() {} f()",
         "fn f() {}",
@@ -236,12 +236,12 @@ fn a_block_keeps_its_names_to_itself() {
 #[test]
 fn a_statement_that_ends_in_a_block_needs_no_semicolon() {
     assert_ints(&[
-        ("if true { 1 } else { 2 } 3", 3),
-        ("match 1 { _ => 5 } -3", -3),
-        ("{ 1 } (2)", 2),
+        ("if true { 1; } else { 2; } 3", 3),
+        ("match 1 { _ => {} } -3", -3),
+        ("{ 1; } (2)", 2),
         ("let mut n = 0; while n < 3 { n = n + 1; } [n][0]", 3),
         ("for x in [1] {} -7", -7),
-        ("handle { 1 } with {} 7", 7),
+        ("handle { 1; } with {} 7", 7),
         ("fn f() {} 4", 4),
         // A dot goes on with the expression, as in Rust.
         ("if true { [1, 2] } else { [3] }.len()", 2),
@@ -290,7 +290,7 @@ fn a_struct_literal_parses_outside_of_a_head_or_inside_brackets() {
         ("let p = Point { x: 3 }; p.x", 3),
         ("if (Point { x: 1 }) == (Point { x: 1 }) { 4 } else { 0 }", 4),
         ("match [Point { x: 5 }] { [Point { x }] => x, _ => 0 }", 5),
-        ("let f = |p| p.x < 1; while f(Point { x: 1 }) { 1; } 6", 6),
+        ("let f = |p: Point| p.x < 1; while f(Point { x: 1 }) { 1; } 6", 6),
         ("let mut n = 0; for x in { let p = Point { x: 7 }; [p] } { n = x.x; } n", 7),
     ] {
         let program = format!("struct Point {{ x: i64 }} enum Shape {{ Dot {{ at: i64 }} }} {source}");
@@ -331,7 +331,7 @@ fn a_closing_angle_bracket_can_touch_the_next_token() {
         ("let x: Vec<Vec<i64>>= [[2]]; x[0][0]", 2),
         ("let x: Vec<i64>= [3]; x[0]", 3),
         ("let x: Vec<Vec<Vec<i64>>>= [[[4]]]; x[0][0][0]", 4),
-        ("fn f(x: Map<str, Vec<Option<i64>>>) -> i64 { 5 } f(0)", 5),
+        ("fn f(x: Map<str, Vec<Option<i64>>>) -> i64 { 5 } f(Map::new())", 5),
         ("fn f<T,>(x: Vec<T,>) -> T { x[0] } f([6])", 6),
     ]);
 }
@@ -497,7 +497,7 @@ fn every_list_takes_a_trailing_comma() {
     assert_ints(&[
         ("fn f(a: i64, b: i64,) -> i64 { a - b } f(3, 1,)", 2),
         ("[1, 2,].len()", 2),
-        ("match [1, 2] { [a, b,] => a + b, }", 3),
+        ("match [1, 2] { [a, b,] => a + b, _ => 0, }", 3),
         (
             "struct P { a: i64 } match (P { a: 1, }) { P { a, } => a, }",
             1,

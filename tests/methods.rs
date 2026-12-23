@@ -27,7 +27,7 @@ fn assert_faults(cases: &[(&str, &str)]) {
 #[test]
 fn push_appends_one_element_and_len_counts() {
     assert_values(&[
-        ("[].len()", JSValue::Int(0)),
+        ("let xs: Vec<i64> = []; xs.len()", JSValue::Int(0)),
         (
             "let xs = []; xs.push(1); xs.push(2); xs.len()",
             JSValue::Int(2),

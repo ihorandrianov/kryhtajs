@@ -5,11 +5,13 @@ perform Print!("result:", 1 + 2 * 3);
 let x = 42;
 perform Print!("x is", x);
 
-// Test shadowing
+// Only the runtime handles Print!, so an effect of its own stands in front.
+effect Log(msg: str);
+
 handle {
-    perform Print!("this is shadowed")
+    perform Log!("this goes through the handler")
 } with {
-    Print!(msg, resume) -> {
+    Log!(msg, resume) -> {
         perform Print!("[CUSTOM]", msg);
         resume(())
     }

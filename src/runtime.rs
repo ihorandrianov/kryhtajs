@@ -1631,7 +1631,7 @@ mod fuel_fork_tests {
         // (proving the eventual refund is a distinct, later event).
         let outcome = rt
             .eval_hosted(
-                "effect Probe() -> ();\n\
+                "host effect Probe() -> ();\n\
                  let f = perform ForkWith!(|| 42, ForkOptions { fuel: Option::Some(50000) });\n\
                  perform Probe!();\n\
                  perform Join!(f)",

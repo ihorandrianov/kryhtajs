@@ -20,7 +20,9 @@ fn fault(source: &str) -> String {
 /// The fate of a fiber that runs `body`, when it ends before the `Join!` and
 /// when the `Join!` waits for it.
 fn fates(body: &str) -> [String; 2] {
-    let fork = format!("let f = perform Fork!(|| {{ {body} }});");
+    let fork = format!(
+        "struct Slot {{ mut item: Option<i64> }} let f = perform Fork!(|| {{ {body} }});"
+    );
     [
         printed(&format!("{fork} perform Join!(f)")),
         printed(&format!(
@@ -47,7 +49,15 @@ fn join_answers_the_fault_that_ended_the_fiber() {
         ("9223372036854775807 + 1", "Fault::Overflow"),
         ("1e300 as i64", "Fault::InvalidCast"),
         ("[1][1]", "Fault::IndexOutOfBounds"),
-        ("match 1 { 2 => 3 }", "Fault::NoMatch"),
+        (
+            "let slot = Slot { item: Option::None };
+             match slot {
+                 Slot { item: Option::Some(n) } => n,
+                 _ if { slot.item = Option::Some(1); false } => 0,
+                 Slot { item: Option::None } => 0,
+             }",
+            "Fault::NoMatch",
+        ),
         ("nobody", "Fault::Internal(\"unknown name `nobody`\")"),
     ] {
         let expected = format!("Result::Err({expected})");

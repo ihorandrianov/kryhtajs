@@ -26,7 +26,7 @@ fn a_false_guard_moves_on_to_the_next_arm() {
 #[test]
 fn a_guard_sees_only_the_bindings_of_its_own_arm() {
     assert_eq!(
-        eval("let a = 100; match [1, 2] { [a, b] if a > b => 0, [_, b] => a + b }"),
+        eval("let a = 100; match [1, 2] { [a, b] if a > b => 0, [_, b] => a + b, _ => 0 }"),
         JSValue::Int(102)
     );
     assert_eq!(
@@ -83,9 +83,9 @@ fn a_guard_can_be_resumed_twice() {
         eval("effect Flip() -> bool;
                   let r = handle {
                   match 5 { x if perform Flip!() => x, x if perform Flip!() => x * 10, x => x * 100 }
-              } with { Flip!(resume) -> [resume(true), resume(false)] };
-              r[0] == 5 && r[1][0] == 50 && r[1][1] == 500"),
-        JSValue::Bool(true)
+              } with { Flip!(resume) -> resume(true) * 10 + resume(false) };
+              r"),
+        JSValue::Int(5 * 10 + (50 * 10 + 500))
     );
 }
 
@@ -93,7 +93,7 @@ fn a_guard_can_be_resumed_twice() {
 fn the_scrutinee_survives_a_collection_in_a_guard_that_fails() {
     assert_eq!(
         eval("let refuse = || { perform Gc!(); false };
-              match [\"a\" + \"b\"] { _ if refuse() => false, [s] => s == \"ab\" }"),
+              match [\"a\" + \"b\"] { _ if refuse() => false, [s] => s == \"ab\", _ => false }"),
         JSValue::Bool(true)
     );
 }
@@ -105,7 +105,7 @@ fn a_snapshot_inside_a_guard_resumes_the_match() {
         runtime.grant("Ask").unwrap();
         runtime
             .eval_hosted(
-                "host effect Ask() -> bool; match [\"lo\" + \"w\", \"high\"] { [a, _] if perform Ask!() => a, [_, b] => b }",
+                "host effect Ask() -> bool; match [\"lo\" + \"w\", \"high\"] { [a, _] if perform Ask!() => a, [_, b] => b, _ => \"none\" }",
             )
             .unwrap();
         let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);

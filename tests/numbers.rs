@@ -118,7 +118,7 @@ fn numbers_survive_a_snapshot() {
 fn number_literals_survive_a_snapshot() {
     let source = "host effect Ask() -> i64;
                   let n = perform Ask!();
-                  match n { 9007199254740992 => 1, 9007199254740993 => 2.0, _ => 3 }";
+                  match n { 9007199254740992 => 1, 9007199254740993 => 2, _ => 3 }";
     let mut runtime = granted("Ask");
     runtime.eval_hosted(source).unwrap();
 
@@ -126,7 +126,7 @@ fn number_literals_survive_a_snapshot() {
     let mut restored = Runtime::from_snapshot(&bytes).unwrap();
     let call = restored.run_resumed().unwrap();
     let last = answer(&mut restored, call, HostValue::Int(PAST_F64));
-    assert_eq!(done(last), JSValue::Float(2.0));
+    assert_eq!(done(last), JSValue::Int(2));
 }
 
 #[test]

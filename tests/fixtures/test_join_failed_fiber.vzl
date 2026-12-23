@@ -1,7 +1,7 @@
 // Joining a failed fiber yields `Result::Err(fault)` — a value to match on,
 // not an exception.
 let f = perform Fork!(|| {
-    boom();
+    1 / 0;
 });
 let g = perform Fork!(|| {
     0

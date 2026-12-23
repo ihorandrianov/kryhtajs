@@ -32,7 +32,7 @@ fn functions_without_a_return_value_return_unit() {
 #[test]
 fn a_forked_function_without_a_return_value_joins_with_unit() {
     let source = "let f = perform Fork!(|| { 5; });\n\
-                  match perform Join!(f) { Result::Ok(v) => v, Result::Err(fault) => fault }";
+                  match perform Join!(f) { Result::Ok(v) => v, Result::Err(_) => perform Print!(\"failed\") }";
     assert_eq!(eval(source), JSValue::Unit);
 }
 

@@ -32,8 +32,8 @@ fn factorial(n: i64) -> i64 {
 let t8 = factorial(5) == 120;
 
 // Array destructuring
-let t9 = match [1, 2] { [a, b] => a + b } == 3;
-let t10 = match [1, 2, 3] { [x, y, z] => x + y + z } == 6;
+let t9 = match [1, 2] { [a, b] => a + b, _ => 0 } == 3;
+let t10 = match [1, 2, 3] { [x, y, z] => x + y + z, _ => 0 } == 6;
 
 // Struct destructuring
 struct Point { x: i64, y: i64 }
@@ -45,10 +45,10 @@ let t12 = match (Three { a: 1, b: 2, c: 3 }) { Three { a, c, .. } => a + c } == 
 // Nested patterns
 let place = Place { point: Point { x: 3, y: 4 } };
 let t13 = match place { Place { point: Point { x, y } } => x + y } == 7;
-let t14 = match [[1, 2], [3, 4]] { [[a, b], [c, d]] => a + b + c + d } == 10;
+let t14 = match [[1, 2], [3, 4]] { [[a, b], [c, d]] => a + b + c + d, _ => 0 } == 10;
 
 // Mixed array/struct
 let points = [Point { x: 1, y: 0 }, Point { x: 2, y: 0 }];
-let t15 = match points { [Point { x: a, .. }, Point { x: b, .. }] => a + b } == 3;
+let t15 = match points { [Point { x: a, .. }, Point { x: b, .. }] => a + b, _ => 0 } == 3;
 
 t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8 && t9 && t10 && t11 && t12 && t13 && t14 && t15

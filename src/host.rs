@@ -469,7 +469,12 @@ mod tests {
     #[test]
     fn a_cycle_errors_instead_of_hanging() {
         let mut rt = Runtime::new();
-        let v = rt.eval("let a = []; a.push(a); a").unwrap();
+        let v = rt
+            .eval(
+                "struct Node { mut next: Option<Node> }
+                 let a = Node { next: Option::None }; a.next = Option::Some(a); a",
+            )
+            .unwrap();
         let err = to_host_value(&rt.interpreter, v).unwrap_err();
         assert!(err.to_string().contains("cyclic"), "{err}");
     }

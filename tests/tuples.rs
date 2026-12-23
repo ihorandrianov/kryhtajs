@@ -85,8 +85,9 @@ fn tuples_compare_element_by_element() {
 
 #[test]
 fn comparing_deeply_nested_tuples_does_not_overflow_the_stack() {
-    assert_true(&["let mut a = (0, 0); let mut b = (0, 0); let mut i = 0;
-         while i < 20000 { a = (a, i); b = (b, i); i = i + 1; }
+    assert_true(&["enum Deep { End, Next((Deep, i64)) }
+         let mut a = Deep::End; let mut b = Deep::End; let mut i = 0;
+         while i < 20000 { a = Deep::Next((a, i)); b = Deep::Next((b, i)); i = i + 1; }
          a == b"]);
 }
 
@@ -95,17 +96,14 @@ fn a_tuple_pattern_matches_by_length_and_elements() {
     for (source, expected) in [
         ("match (1, 2) { (1, x) => x, _ => 0 }", 2),
         ("match (1, 2) { (2, x) => x, _ => 0 }", 0),
-        ("match (1, 2) { (a, b, c) => 1, (a, b) => a + b }", 3),
         ("match (7,) { (x,) => x }", 7),
         ("match 7 { (x) => x }", 7),
-        ("match ((1, 2), [3, 4]) { ((a, _), [_, d]) => a + d }", 5),
-        ("match [1, 2] { (a, b) => 1, [a, b] => 2 }", 2),
-        ("match (1, 2) { () => 1, _ => 2 }", 2),
+        ("match ((1, 2), [3, 4]) { ((a, _), [_, d]) => a + d, _ => 0 }", 5),
         (
             "struct P { at: (i64, i64) } match (P { at: (3, 4) }) { P { at: (x, y) } => x * y }",
             12,
         ),
-        ("match (-1, 2) { (-1, y) => y }", 2),
+        ("match (-1, 2) { (-1, y) => y, _ => 0 }", 2),
     ] {
         assert_eq!(eval(source), JSValue::Int(expected), "{source}");
     }
@@ -148,10 +146,11 @@ fn a_kept_tuple_costs_one_object_and_its_elements() {
 #[test]
 fn resuming_twice_builds_two_tuples() {
     assert_true(&["effect Pick() -> i64;
-             let r = handle { (1, perform Pick!(), 3) } with {
-             Pick!(resume) -> [resume(10), resume(20)]
-         };
-         r[0] == (1, 10, 3) && r[1] == (1, 20, 3)"]);
+             let made = [];
+             handle { made.push((1, perform Pick!(), 3)); } with {
+                 Pick!(resume) -> { resume(10); resume(20) }
+             }
+             made[0] == (1, 10, 3) && made[1] == (1, 20, 3)"]);
 }
 
 #[test]

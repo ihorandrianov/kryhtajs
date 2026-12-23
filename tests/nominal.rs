@@ -359,11 +359,6 @@ fn a_struct_pattern_takes_fields_by_name() {
                 "match (Point { x: 1, y: 2 }) { Point { x: 2, y } => y, _ => 6 }",
                 JSValue::Int(6),
             ),
-            // A value of another kind is no match, as for every pattern.
-            (
-                "match 1 { Point { .. } => 1, Shape::Dot => 2, _ => 3 }",
-                JSValue::Int(3),
-            ),
         ],
     );
     for (source, expected) in [
@@ -496,9 +491,10 @@ fn equality_ends_on_cyclic_and_shared_values() {
             ),
             // Each level holds the one below twice, so there are 2^60 paths.
             (
-                "let tower = || {
-                     let mut t = (1, 1);
-                     for i in 0..60 { t = (t, t); }
+                "enum Tree { Leaf, Fork(Tree, Tree) }
+                 let tower = || {
+                     let mut t = Tree::Leaf;
+                     for i in 0..60 { t = Tree::Fork(t, t); }
                      t
                  };
                  tower() == tower()",
@@ -521,7 +517,7 @@ fn print_shows_a_value_as_the_program_writes_it() {
         ("[1.0, 2.5]", "[1.0, 2.5]"),
         ("(1,)", "(1,)"),
         ("(1, ())", "(1, ())"),
-        ("[]", "[]"),
+        ("let xs: Vec<i64> = []; xs", "[]"),
         ("[|| 1]", "[<function>]"),
     ] {
         assert_eq!(printed(&format!("{SHAPES} {source}")), expected, "{source}");
@@ -543,8 +539,10 @@ fn printing_ends_on_cyclic_shared_and_deep_values() {
         "(Point { x: 1, y: 2 }, Point { x: 1, y: 2 })"
     );
     for source in [
-        "let mut t = (1, 1); for i in 0..60 { t = (t, t); } t",
-        "let mut t = Option::None; for i in 0..100000 { t = Option::Some(t); } t",
+        "enum Tree { Leaf, Fork(Tree, Tree) }
+         let mut t = Tree::Leaf; for i in 0..60 { t = Tree::Fork(t, t); } t",
+        "enum Deep { End, Next(Deep) }
+         let mut t = Deep::End; for i in 0..100000 { t = Deep::Next(t); } t",
         "let xs = []; for i in 0..100000 { xs.push(i); } xs",
     ] {
         let text = printed(source);
@@ -674,10 +672,12 @@ fn a_literal_can_be_finished_twice() {
         printed(&format!(
             "effect Pick() -> i64;
              {SHAPES}
-             handle {{ Point {{ x: perform Pick!(), y: 5 }} }} with {{
-                 Pick!(resume) -> (resume(1), resume(2)),
-             }}"
+             let made = [];
+             handle {{ made.push(Point {{ x: perform Pick!(), y: 5 }}); }} with {{
+                 Pick!(resume) -> {{ resume(1); resume(2) }},
+             }}
+             made"
         )),
-        "(Point { x: 1, y: 5 }, Point { x: 2, y: 5 })"
+        "[Point { x: 1, y: 5 }, Point { x: 2, y: 5 }]"
     );
 }

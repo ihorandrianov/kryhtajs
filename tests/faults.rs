@@ -23,6 +23,16 @@ fn failure(runtime: &Runtime) -> (FaultKind, String) {
         .expect("a failed fiber")
 }
 
+/// Every value has an arm, but the second guard changes the value after the
+/// first arm refused it.
+const EVADES_EVERY_ARM: &str = "struct Slot { mut item: Option<i64> }
+    let slot = Slot { item: Option::None };
+    match slot {
+        Slot { item: Option::Some(n) } => n,
+        _ if { slot.item = Option::Some(1); false } => 0,
+        Slot { item: Option::None } => 0,
+    }";
+
 #[test]
 fn a_fault_carries_its_kind() {
     for (source, expected) in [
@@ -34,7 +44,7 @@ fn a_fault_carries_its_kind() {
         ("1e300 as i64", FaultKind::InvalidCast),
         ("[1][1]", FaultKind::IndexOutOfBounds),
         ("let xs = [1]; xs[-1] = 2;", FaultKind::IndexOutOfBounds),
-        ("match 1 { 2 => 3 }", FaultKind::NoMatch),
+        (EVADES_EVERY_ARM, FaultKind::NoMatch),
         ("1 + true", FaultKind::Internal),
         ("nobody", FaultKind::Internal),
     ] {

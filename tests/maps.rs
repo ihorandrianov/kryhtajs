@@ -35,8 +35,8 @@ fn restored(runtime: &Runtime) -> Runtime {
 #[test]
 fn a_map_gives_back_what_was_put_in() {
     assert_printed(&[
-        ("Map::new()", "Map {}"),
-        ("Map::new().len()", "0"),
+        ("let m: Map<str, i64> = Map::new(); m", "Map {}"),
+        ("let m: Map<str, i64> = Map::new(); m.len()", "0"),
         ("let m = Map::new(); m.insert(\"a\", 1)", "Option::None"),
         (
             "let m = Map::new(); m.insert(\"a\", 1); m.insert(\"a\", 2)",
@@ -138,8 +138,9 @@ fn what_a_map_cannot_do_is_a_fault() {
 #[test]
 fn a_map_can_hold_itself() {
     assert_printed(&[(
-        "let m = Map::new(); m.insert(1, m); m",
-        "Map { 1: Map { .. } }",
+        "struct Folder { items: Map<i64, Folder> }
+         let f = Folder { items: Map::new() }; f.items.insert(1, f); f",
+        "Folder { items: Map { 1: Folder { .. } } }",
     )]);
 }
 
@@ -152,7 +153,9 @@ fn a_map_and_its_keys_survive_collection() {
             "Map { \"ab\": \"cd\" }",
         ),
         (
-            "let m = Map::new(); m.insert(1, m); perform Gc!(); m.len()",
+            "struct Folder { items: Map<i64, Folder> }
+             let f = Folder { items: Map::new() }; f.items.insert(1, f);
+             perform Gc!(); f.items.len()",
             "1",
         ),
     ]);
@@ -166,13 +169,13 @@ fn a_map_costs_one_object_and_two_entries_for_each_key() {
         runtime.eval("perform Gc!()").unwrap();
         runtime.interpreter.heap.live_at_gc
     };
-    let base = live_after("let keep = Map::new();");
+    let base = live_after("let keep: Map<i64, i64> = Map::new();");
     assert_eq!(
         base - live_after("let keep = 0;"),
         vuzol::heap::OBJECT_BASE + names_cost(&["Map", "new"])
     );
     assert_eq!(
-        live_after("let keep = Map::new(); { keep.insert(1, 2); }") - base,
+        live_after("let keep: Map<i64, i64> = Map::new(); { keep.insert(1, 2); }") - base,
         2 * vuzol::heap::PER_ENTRY + names_cost(&["insert"])
     );
 }

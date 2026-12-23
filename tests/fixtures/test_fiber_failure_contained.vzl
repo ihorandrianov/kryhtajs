@@ -1,6 +1,6 @@
 // A crashed child fiber must not take down the whole runtime.
 perform Fork!(|| {
-    boom();
+    1 / 0;
 });
 
 let f = perform Fork!(|| {

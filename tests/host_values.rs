@@ -15,9 +15,10 @@ fn asking(source: &str) -> (Runtime, RunOutcome) {
     (runtime, outcome)
 }
 
-fn sent(source: &str) -> HostValue {
+/// What the host gets when the program sends `source`, which has type `ty`.
+fn sent(ty: &str, source: &str) -> HostValue {
     let (_, outcome) = asking(&format!(
-        "host effect Ask(value: i64) -> i64; perform Ask!({source})"
+        "host effect Ask(value: {ty}) -> i64; perform Ask!({source})"
     ));
     let RunOutcome::Pending(mut calls) = outcome else {
         panic!("{source}: {outcome:?}");
@@ -74,10 +75,19 @@ fn some(value: HostValue) -> HostValue {
 
 #[test]
 fn a_program_sends_structs_enums_and_maps() {
-    for (source, expected) in [
-        ("Point { y: 2, x: 1 }", point(&[("x", 1), ("y", 2)])),
-        ("Shape::Dot", variant("Shape", "Dot", HostPayload::Unit)),
+    for (ty, source, expected) in [
         (
+            "Point",
+            "Point { y: 2, x: 1 }",
+            point(&[("x", 1), ("y", 2)]),
+        ),
+        (
+            "Shape",
+            "Shape::Dot",
+            variant("Shape", "Dot", HostPayload::Unit),
+        ),
+        (
+            "Shape",
             "Shape::Circle(3)",
             variant(
                 "Shape",
@@ -86,6 +96,7 @@ fn a_program_sends_structs_enums_and_maps() {
             ),
         ),
         (
+            "Shape",
             "Shape::Rect { h: 2, w: 1 }",
             variant(
                 "Shape",
@@ -94,6 +105,7 @@ fn a_program_sends_structs_enums_and_maps() {
             ),
         ),
         (
+            "Map<str, Option<i64>>",
             "{ let m = Map::new(); m.insert(\"b\", Option::Some(1)); m.insert(\"a\", Option::None); m }",
             HostValue::Map(vec![
                 (HostKey::Str("b".to_string()), some(HostValue::Int(1))),
@@ -104,11 +116,12 @@ fn a_program_sends_structs_enums_and_maps() {
             ]),
         ),
         (
+            "Map<i64, bool>",
             "{ let m = Map::new(); m.insert(2, true); m }",
             HostValue::Map(vec![(HostKey::Int(2), HostValue::Bool(true))]),
         ),
     ] {
-        assert_eq!(sent(source), expected, "{source}");
+        assert_eq!(sent(ty, source), expected, "{source}");
     }
 }
 
@@ -261,15 +274,22 @@ fn a_refused_answer_changes_nothing_and_is_not_recorded() {
 
 #[test]
 fn a_value_inside_itself_cannot_cross() {
-    for source in [
-        "{ let a = Node { id: 1, next: Option::None }; a.next = Option::Some(a); a }",
-        "{ let m = Map::new(); m.insert(1, m); m }",
+    for (ty, source) in [
+        (
+            "Node",
+            "{ let a = Node { id: 1, next: Option::None }; a.next = Option::Some(a); a }",
+        ),
+        (
+            "Folder",
+            "{ let f = Folder { items: Map::new() }; f.items.insert(1, f); f }",
+        ),
     ] {
         let mut runtime = Runtime::new();
         runtime.grant("Ask").unwrap();
         let error = runtime
             .eval_hosted(&format!(
-                "host effect Ask(value: i64) -> i64; {TYPES} perform Ask!({source})"
+                "{TYPES} struct Folder {{ items: Map<i64, Folder> }}
+                 host effect Ask(value: {ty}) -> i64; perform Ask!({source})"
             ))
             .unwrap_err();
         assert!(error.to_string().contains("cyclic"), "{source}: {error}");
@@ -281,11 +301,12 @@ fn a_value_inside_itself_cannot_cross() {
 /// restored.
 #[test]
 fn a_value_that_is_nested_too_deep_cannot_cross() {
+    // A value of `Deep` that holds `levels` others inside of it.
     let nested = |levels: u32| {
         format!(
-            "host effect Ask(value: Option<i64>) -> i64;
-             {TYPES} let mut v = Option::None;
-             for i in 0..{levels} {{ v = Option::Some(v); }} perform Ask!(v)"
+            "enum Deep {{ End, Next(Deep) }} host effect Ask(value: Deep) -> i64;
+             let mut v = Deep::End;
+             for i in 0..{levels} {{ v = Deep::Next(v); }} perform Ask!(v)"
         )
     };
     let mut runtime = Runtime::new();

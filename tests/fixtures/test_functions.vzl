@@ -9,11 +9,11 @@ let mul = |a: i64, b: i64| -> i64 { a * b };
 let t2 = mul(4, 5) == 20;
 
 // Closure
-let sub = |a, b| a - b;
+let sub = |a: i64, b: i64| a - b;
 let t3 = sub(10, 3) == 7;
 
 // Closure with a block
-let div = |a, b| { a / b };
+let div = |a: i64, b: i64| { a / b };
 let t4 = div(20, 4) == 5;
 
 // Nested calls
