@@ -786,13 +786,10 @@ impl Runtime {
                     self.save_current_fiber_state();
                     let id = self.current.take().expect("preempted without current");
                     self.ready_queue.push_back(id);
-                    // The new GC opportunity: fiber state is fully saved,
-                    // no loose values in flight (unlike the Suspended arm,
-                    // whose taken args are not GC roots — that check stays
-                    // in handle_effect untouched).
+                    // The state of the fiber is saved, so nothing else holds a value.
                     if self.gc.should_collect(&self.interpreter) {
                         self.gc
-                            .collect(&mut self.interpreter, &self.fibers, &self.effects);
+                            .collect(&mut self.interpreter, &self.fibers, &self.effects, &[]);
                     }
                 }
                 Ok(Outcome::MemoryPressure) => {
@@ -803,7 +800,7 @@ impl Runtime {
                     let id = self.current.take().expect("memory pressure without current");
                     self.ready_queue.push_front(id);
                     self.gc
-                        .collect(&mut self.interpreter, &self.fibers, &self.effects);
+                        .collect(&mut self.interpreter, &self.fibers, &self.effects, &[]);
                     let counters = self.interpreter.heap_counters();
                     let live = self.interpreter.heap.estimate(&counters);
                     if let Some(limit) = self.interpreter.heap.limit {
@@ -939,8 +936,10 @@ impl Runtime {
         ast: &AstArena,
     ) -> Result<EffectResult> {
         if self.gc.should_collect(&self.interpreter) {
+            // The machine has given the arguments away, and a closure that is
+            // written in a `Fork!` is nowhere else.
             self.gc
-                .collect(&mut self.interpreter, &self.fibers, &self.effects);
+                .collect(&mut self.interpreter, &self.fibers, &self.effects, &args);
         }
 
         match self.effects.get(&effect).copied() {
@@ -1157,7 +1156,7 @@ impl Runtime {
 
     fn handle_gc(&mut self) -> Result<EffectResult> {
         self.gc
-            .collect(&mut self.interpreter, &self.fibers, &self.effects);
+            .collect(&mut self.interpreter, &self.fibers, &self.effects, &[]);
         self.interpreter.control = Control::Value(JSValue::Unit);
         Ok(EffectResult::Resume)
     }

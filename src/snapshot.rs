@@ -2513,7 +2513,7 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         effects,
         ..
     } = &mut rt;
-    gc.collect(interpreter, fibers, effects);
+    gc.collect(interpreter, fibers, effects, &[]);
 
     Ok(rt)
 }

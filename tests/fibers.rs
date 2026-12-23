@@ -258,3 +258,20 @@ fn a_run_that_faulted_does_not_go_on() {
     let value = runtime.eval("seen").unwrap();
     assert_eq!(runtime.interpreter.to_string(value), "0");
 }
+
+#[test]
+fn a_fork_keeps_a_function_that_nothing_else_holds() {
+    let source = "fn give(n: i64) -> fn() -> i64 { || n }
+        let mut wrong = 0;
+        for i in 0..20000 {
+            let fiber = perform Fork!(give(i));
+            // These take the place of what a collection frees by mistake.
+            let a = 1; let b = 2; let c = 3;
+            match perform Join!(fiber) {
+                Result::Ok(n) if n == i => {}
+                _ => { wrong = wrong + 1; }
+            }
+        }
+        wrong";
+    assert_eq!(printed(source), "0");
+}

@@ -47,13 +47,16 @@ impl GC {
         interpreter.total_allocations() - self.alloc_snapshot > self.threshold
     }
 
+    /// Frees everything that the machine and its fibers cannot reach. `held` has
+    /// the values that only the caller still refers to.
     pub fn collect(
         &mut self,
         interpreter: &mut CEKH,
         fibers: &[Fiber],
         effects: &HashMap<StrId, EffectKind>,
+        held: &[JSValue],
     ) {
-        self.mark(interpreter, fibers, effects);
+        self.mark(interpreter, fibers, effects, held);
         self.sweep(interpreter);
         self.alloc_snapshot = interpreter.total_allocations();
         self.stats.collections += 1;
@@ -68,10 +71,14 @@ impl GC {
         interpreter: &mut CEKH,
         fibers: &[Fiber],
         effects: &HashMap<StrId, EffectKind>,
+        held: &[JSValue],
     ) {
         self.live_cost = 0;
         self.work_list.clear();
         interpreter.strings.clear_marks();
+
+        self.work_list
+            .extend(held.iter().copied().map(WorkItem::Value));
 
         // Grant names must survive collection even when no fiber currently
         // references them (e.g. a grant with no pending perform).

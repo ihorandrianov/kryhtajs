@@ -1,4 +1,5 @@
 use vuzol::runtime::Runtime;
+use vuzol::{HostValue, RunOutcome};
 
 /// Vuzol source for `decimal(n)`, the digits of a non-negative integer.
 /// The churn loops use it to build a distinct string per iteration, since
@@ -134,4 +135,24 @@ fn kept_array_costs_exactly_its_cost_model_value_across_gc() {
         "kept 3-element array + its frame + pinned \"keep\" identifier must cost \
          exactly OBJECT_BASE + ENV_BASE + 4*PER_ENTRY + STRING_BASE + 4"
     );
+}
+
+#[test]
+fn a_string_that_only_an_effect_holds_reaches_the_host() {
+    let mut rt = Runtime::new();
+    rt.grant("Say").unwrap();
+    let mut outcome = rt.eval_hosted(&format!(
+        "host effect Say(text: str);\n\
+         {DECIMAL}for i in 0..3000 {{ perform Say!(\"x\" + decimal(i)); }}"
+    ));
+    let mut said = 0;
+    while let RunOutcome::Pending(calls) = outcome.unwrap() {
+        for call in calls {
+            assert_eq!(call.args, [HostValue::Str(format!("x{said}"))]);
+            rt.resume_with(call.id, HostValue::Unit).unwrap();
+            said += 1;
+        }
+        outcome = rt.run_hosted_continue();
+    }
+    assert_eq!(said, 3000);
 }
