@@ -189,3 +189,19 @@ fn shadowing_a_fault_and_a_restore_in_one_session() {
     runtime.eval("let x = 5; let get = || x + 1;").unwrap();
     assert_eq!(int(&mut restored(&runtime), "get() + x"), 11);
 }
+
+#[test]
+fn a_later_program_cannot_add_an_effect_to_what_an_earlier_one_forks() {
+    let mut runtime = Runtime::new();
+    let first = "effect Put(n: i64);
+        let spawn = |f| perform Fork!(f);
+        let one = spawn(|| 1);";
+    runtime.eval(first).unwrap();
+    let more = "perform Join!(spawn(|| { perform Put!(1); 3 }))";
+    for mut runtime in [restored(&runtime), runtime] {
+        assert_eq!(
+            refused(&mut runtime, more),
+            ["this closure must not perform `Put`"]
+        );
+    }
+}
