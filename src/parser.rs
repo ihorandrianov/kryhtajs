@@ -18,6 +18,12 @@ use crate::span::{BytePos, LineCol, Span};
 use crate::string_pool::{StrId, StringPool};
 use crate::surface::{Binding, Declaration, ExprDetail, Name, Param, StmtDetail, Surface};
 
+/// How deep a program can nest. The parser and the checker call themselves for
+/// each level, and a debug build takes up to 10 KiB of stack for one. A thread
+/// has 2 MiB, and the innermost level can hold a type or a pattern that nests as
+/// deep again.
+pub const MAX_NESTING: u32 = 100;
+
 /// Everything one parse produces.
 pub struct ParsedProgram {
     pub arena: AstArena,
@@ -35,6 +41,13 @@ pub struct Parser<'a> {
     strings: StringPool,
     surface: Surface,
     context: Context,
+    /// How many calls of [`Parser::nested`] are around the current token.
+    nesting: u32,
+    /// For each expression of this parse, how many of them its deepest part is
+    /// inside of. A tree can be deeper than its text nests, as in `f()()()`.
+    heights: Vec<u32>,
+    /// The first expression that is higher than [`MAX_NESTING`].
+    too_deep: Option<Span>,
 }
 
 /// What the text around the current token allows.
@@ -91,11 +104,17 @@ impl<'a> Parser<'a> {
                 in_loop: false,
                 top_level: true,
             },
+            nesting: 0,
+            heights: Vec::new(),
+            too_deep: None,
         })
     }
 
     pub fn parse_program(mut self) -> Result<ParsedProgram> {
         self.arena.root = self.contents(&Token::Eof)?;
+        if let Some(span) = self.too_deep {
+            return Err(self.error_at(span, too_deep()));
+        }
         debug_assert!(self.surface.covers(&self.arena));
         Ok(ParsedProgram {
             arena: self.arena,
@@ -177,6 +196,17 @@ impl<'a> Parser<'a> {
         self.error(format!("expected {wanted}, found {found}{hint}"))
     }
 
+    /// Runs `parse` for something that can contain itself.
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.nesting == MAX_NESTING {
+            return Err(self.error(too_deep()));
+        }
+        self.nesting += 1;
+        let result = parse(self);
+        self.nesting -= 1;
+        result
+    }
+
     // Nodes. Every arena entry gets its surface entry here.
 
     fn add_expr(&mut self, start: BytePos, expr: Expr) -> ExprId {
@@ -184,9 +214,31 @@ impl<'a> Parser<'a> {
     }
 
     fn add_expr_with(&mut self, start: BytePos, expr: Expr, detail: ExprDetail) -> ExprId {
+        let height = self.height(expr);
         let id = self.arena.alloc_expr(expr);
-        self.surface.add_expr(id, self.since(start), detail);
+        let span = self.since(start);
+        self.surface.add_expr(id, span, detail);
+        self.heights.push(height);
+        if height > MAX_NESTING {
+            self.too_deep.get_or_insert(span);
+        }
         id
+    }
+
+    fn height(&self, expr: Expr) -> u32 {
+        let first = self.arena.exprs.len() - self.heights.len();
+        let height_of = |id: ExprId| self.heights[id.index() - first];
+        // The checker walks down the left side of a chain of operators in a
+        // loop, so `a + b + c` is as high as `a + b`.
+        if let Expr::Binary { left, right, .. } = expr
+            && let Some(Expr::Binary { .. }) = self.arena.get_expr(left)
+        {
+            return height_of(left).max(height_of(right) + 1);
+        }
+        let mut height = 0;
+        self.arena
+            .each_operand(expr, &mut |operand| height = height.max(height_of(operand) + 1));
+        height
     }
 
     fn add_stmt(&mut self, start: BytePos, stmt: Stmt, detail: StmtDetail) -> StmtId {
@@ -429,4 +481,8 @@ impl<'a> Parser<'a> {
             StmtDetail::Declaration(declaration),
         ))
     }
+}
+
+fn too_deep() -> String {
+    format!("a program cannot be nested deeper than {MAX_NESTING} levels")
 }

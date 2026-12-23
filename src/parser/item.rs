@@ -24,6 +24,10 @@ impl Parser<'_> {
     }
 
     pub(super) fn ty(&mut self) -> Result<TypeExpr> {
+        self.nested(Self::type_expr)
+    }
+
+    fn type_expr(&mut self) -> Result<TypeExpr> {
         let start = self.here();
         let kind = match &self.current {
             Token::Bang => {

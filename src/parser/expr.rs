@@ -85,8 +85,10 @@ impl Clauses {
 
 impl Parser<'_> {
     pub(super) fn expression(&mut self) -> Result<ExprId> {
-        let target = self.binary(LOOSEST)?;
-        self.assignment(target)
+        self.nested(|parser| {
+            let target = parser.binary(LOOSEST)?;
+            parser.assignment(target)
+        })
     }
 
     /// An expression at the start of a statement, a match arm or a handler
@@ -171,7 +173,7 @@ impl Parser<'_> {
             let min = self.add_expr(start, Expr::Int(i64::MIN));
             return self.postfix(min);
         }
-        let operand = self.unary()?;
+        let operand = self.nested(Self::unary)?;
         Ok(self.add_expr(start, Expr::Unary { op, operand }))
     }
 
@@ -263,7 +265,7 @@ impl Parser<'_> {
                 context.enter_brackets();
                 context.top_level = false;
             },
-            |parser| parser.contents(&Token::RBrace),
+            |parser| parser.nested(|parser| parser.contents(&Token::RBrace)),
         )?;
         Ok(self.add_expr(start, Expr::Block(contents)))
     }
@@ -424,7 +426,7 @@ impl Parser<'_> {
         let alternate = if !self.eat(&Token::Else)? {
             None
         } else if self.check(&Token::If) {
-            Some(self.if_expr()?)
+            Some(self.nested(Self::if_expr)?)
         } else {
             Some(self.block()?)
         };
@@ -516,7 +518,7 @@ impl Parser<'_> {
         self.within(Context::enter_brackets, |parser| {
             let mut items = Vec::new();
             while !parser.eat(&Token::RBrace)? {
-                let (parsed, ends_in_block) = item(parser)?;
+                let (parsed, ends_in_block) = parser.nested(&mut item)?;
                 items.push(parsed);
                 let separated = parser.eat(&Token::Comma)? || ends_in_block;
                 if !separated && !parser.check(&Token::RBrace) {
@@ -582,7 +584,7 @@ impl Parser<'_> {
         self.expect(&Token::With, "with")?;
         if !self.check(&Token::LBrace) {
             // No operators, so `handle { .. } with h == 1` compares the result.
-            let handler = self.primary()?;
+            let handler = self.nested(Self::primary)?;
             let handler = self.postfix(handler)?;
             return Ok(self.add_expr(start, Expr::HandleWith { body, handler }));
         }

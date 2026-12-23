@@ -369,6 +369,134 @@ impl AstArena {
         self.stmts.get(id.index()).copied()
     }
 
+    /// Calls `visit` for the expressions directly inside of `expr`, also those in
+    /// its statements and arms.
+    pub(crate) fn each_operand(&self, expr: Expr, visit: &mut impl FnMut(ExprId)) {
+        match expr {
+            Expr::Unit
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::String(_)
+            | Expr::Identifier(_)
+            | Expr::Path { .. }
+            | Expr::Break
+            | Expr::Continue => {}
+            Expr::Binary { left, right, .. } => [left, right].into_iter().for_each(visit),
+            Expr::Unary { operand, .. } => visit(operand),
+            Expr::Call {
+                callee,
+                args_start,
+                args_count,
+            } => {
+                visit(callee);
+                self.each_in_list(args_start, args_count, visit);
+            }
+            Expr::Member { object, .. } => visit(object),
+            Expr::Index { object, index } => [object, index].into_iter().for_each(visit),
+            Expr::Assign { target, value } => [target, value].into_iter().for_each(visit),
+            Expr::Array {
+                elems_start,
+                elems_count,
+            }
+            | Expr::Tuple {
+                elems_start,
+                elems_count,
+            } => self.each_in_list(elems_start, elems_count, visit),
+            Expr::Struct {
+                head,
+                props_start,
+                props_count,
+            } => {
+                visit(head);
+                for entry in self.get_prop_list(props_start, props_count) {
+                    visit(entry.value);
+                }
+            }
+            Expr::Closure { body, .. } => visit(body),
+            Expr::Handler {
+                clauses_start,
+                clauses_count,
+                return_body,
+                ..
+            } => self.each_clause(clauses_start, clauses_count, return_body, visit),
+            Expr::Block(block) => {
+                for stmt in self.get_stmt_list(block.stmts_start, block.stmts_count) {
+                    match self.get_stmt(*stmt) {
+                        Some(Stmt::Expr(expr)) => visit(expr),
+                        Some(Stmt::Let { init, .. }) => visit(init),
+                        Some(Stmt::Fn { body, .. }) => visit(body),
+                        Some(Stmt::Declaration) | None => {}
+                    }
+                }
+                block.value.into_iter().for_each(visit);
+            }
+            Expr::If {
+                test,
+                consequent,
+                alternate,
+            } => [Some(test), Some(consequent), alternate]
+                .into_iter()
+                .flatten()
+                .for_each(visit),
+            Expr::While { test, body } => [test, body].into_iter().for_each(visit),
+            Expr::ForIn { iter, body, .. } => [iter, body].into_iter().for_each(visit),
+            Expr::ForRange {
+                start, end, body, ..
+            } => [start, end, body].into_iter().for_each(visit),
+            Expr::Return(value) => value.into_iter().for_each(visit),
+            Expr::Match {
+                scrutinee,
+                arms_start,
+                arms_count,
+            } => {
+                visit(scrutinee);
+                for arm in self.get_arm_list(arms_start, arms_count) {
+                    arm.guard.into_iter().for_each(&mut *visit);
+                    visit(arm.body);
+                }
+            }
+            Expr::Perform {
+                args_start,
+                args_count,
+                ..
+            } => self.each_in_list(args_start, args_count, visit),
+            Expr::Handle {
+                body,
+                clauses_start,
+                clauses_count,
+                return_body,
+                ..
+            } => {
+                visit(body);
+                self.each_clause(clauses_start, clauses_count, return_body, visit);
+            }
+            Expr::HandleWith { body, handler } => [body, handler].into_iter().for_each(visit),
+        }
+    }
+
+    fn each_in_list(&self, start: u32, count: u16, visit: &mut impl FnMut(ExprId)) {
+        self.get_expr_list(start, count)
+            .iter()
+            .copied()
+            .for_each(visit);
+    }
+
+    fn each_clause(
+        &self,
+        start: u32,
+        count: u16,
+        return_body: ExprId,
+        visit: &mut impl FnMut(ExprId),
+    ) {
+        for clause in self.get_effect_clause_list(start, count) {
+            visit(clause.body);
+        }
+        if return_body.is_some() {
+            visit(return_body);
+        }
+    }
+
     pub fn start_expr_list(&self) -> u32 {
         self.expr_lists.len() as u32
     }

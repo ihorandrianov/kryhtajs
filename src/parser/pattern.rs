@@ -11,6 +11,10 @@ use crate::surface::{Name, PatternHead};
 
 impl Parser<'_> {
     pub(super) fn pattern(&mut self) -> Result<PatternId> {
+        self.nested(Self::single_pattern)
+    }
+
+    fn single_pattern(&mut self) -> Result<PatternId> {
         let start = self.here();
         let literal = match self.current {
             Token::True => Expr::Bool(true),
