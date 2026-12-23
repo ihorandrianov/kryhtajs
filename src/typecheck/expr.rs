@@ -972,7 +972,7 @@ impl<'p> Checker<'p> {
                 return Type::Error;
             }
         };
-        let ret = match self.session.declarations.effect_def(def).origin.clone() {
+        let ret = match self.session.declarations.effect_def(def).origin().clone() {
             EffectOrigin::User(signature)
             | EffectOrigin::Host(signature)
             | EffectOrigin::BuiltIn(BuiltInSignature::Monomorphic(signature)) => {

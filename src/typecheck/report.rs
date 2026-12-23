@@ -263,6 +263,45 @@ impl Checker<'_> {
             .collect()
     }
 
+    /// Reports effects that the program performs at `span` outside of a handler.
+    pub(super) fn report_unhandled(&mut self, effects: &[EffectDefId], span: Span) {
+        let shown = list(&self.effect_names(effects, None));
+        let (plural, them) = if effects.len() == 1 {
+            ("", "it")
+        } else {
+            ("s", "them")
+        };
+        let clauses: Vec<String> = effects
+            .iter()
+            .map(|effect| format!("{} -> ..", self.clause_head(*effect)))
+            .collect();
+        self.report(
+            Diagnostic::new(
+                Code::UnhandledEffect,
+                format!("unhandled effect{plural} {shown}"),
+                span,
+                format!("this performs {shown}, and nothing handles {them}"),
+            )
+            .with_help(format!(
+                "handle {them}, as in `handle {{ .. }} with {{ {} }}`",
+                clauses.join(", ")
+            )),
+        );
+    }
+
+    /// `Ask!(_, resume)`, how a clause for `effect` starts.
+    fn clause_head(&self, effect: EffectDefId) -> String {
+        let def = self.session.declarations.effect_def(effect);
+        let signature = def
+            .handler_signature()
+            .expect("the program can handle this effect");
+        let mut params = vec!["_"; signature.params.len()];
+        if signature.ret != Type::Never {
+            params.push("resume");
+        }
+        format!("{}!({})", self.text(def.name), params.join(", "))
+    }
+
     /// Reports the effects that `function` performs at `span` and may not.
     pub(super) fn report_missing_effects(
         &mut self,

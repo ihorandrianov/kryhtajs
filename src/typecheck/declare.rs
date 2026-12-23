@@ -6,12 +6,15 @@ use super::diagnostics::{Code, Diagnostic};
 use super::{Checker, Effect, contains_error};
 use crate::span::Span;
 use crate::string_pool::StrId;
-use crate::surface::{self, Declaration, EnumDecl, FieldDecl, GenericKind, GenericParam};
+use crate::surface::{
+    self, Declaration, EffectDecl, EnumDecl, FieldDecl, GenericKind, GenericParam, TypeExpr,
+};
 use crate::type_table::{
     DeclarationError, FieldShape, PayloadShape, Problem, RecordId, Shape, VariantId, VariantShape,
 };
 use crate::types::{
-    Payload, PayloadField, StructField, Type, TypeBody, TypeDefId, Variant, VariantIndex,
+    EffectDefId, EffectOrigin, NotHostData, Payload, PayloadField, Signature, StructField, Type,
+    TypeBody, TypeDefId, Variant, VariantIndex,
 };
 
 /// Where this program declares a field or a part of a payload.
@@ -34,20 +37,79 @@ impl<'p> Checker<'p> {
     /// The declarations of the program, which all of it sees.
     pub(super) fn declarations(&mut self) {
         let surface = self.surface;
-        for (_, declaration) in surface.declarations() {
-            if let Declaration::Effect(declared) = declaration {
-                let effects = &mut self.session.effects;
-                effects.insert(declared.name.id, Effect::Reported);
-                self.unsupported(declared.name.span, "`effect` declarations are");
-            }
-        }
         // The runtime makes its table with the same call, so a `TypeDefId` means
         // the same type to both.
         let declared = self.session.types.declare(self.strings, surface);
         for error in &declared.errors {
             self.report_declaration(error);
         }
+        // Signatures and fields can name each other's types and effects.
+        let effects = self.name_effects(&declared.effects);
         self.define_types(&declared.types);
+        for (id, decl) in effects {
+            self.define_effect(id, decl);
+        }
+    }
+
+    fn name_effects(&mut self, declared: &[&'p EffectDecl]) -> Vec<(EffectDefId, &'p EffectDecl)> {
+        let mut ids = vec![];
+        for decl in declared {
+            let name = decl.name.id;
+            let id = self.session.declarations.declare_effect(name);
+            let previous = self.session.effects.insert(name, Effect::Known(id));
+            debug_assert!(previous.is_none(), "the table has each effect once");
+            ids.push((id, *decl));
+        }
+        for (_, declaration) in self.surface.declarations() {
+            if let Declaration::Effect(decl) = declaration {
+                let left_out = self.session.effects.entry(decl.name.id);
+                left_out.or_insert(Effect::Reported);
+            }
+        }
+        ids
+    }
+
+    fn define_effect(&mut self, id: EffectDefId, decl: &EffectDecl) {
+        let written: Vec<&TypeExpr> = decl.params.iter().map(|param| &param.ty).collect();
+        let params: Vec<Type> = written.iter().map(|ty| self.lower_type(ty)).collect();
+        let ret = decl.ret.as_ref();
+        let signature = Signature {
+            params,
+            ret: ret.map_or(Type::Unit, |ret| self.lower_type(ret)),
+        };
+        let origin = if decl.is_host {
+            for (ty, written) in signature.params.iter().zip(written) {
+                self.check_host_data(ty, written.span);
+            }
+            if let Some(ret) = ret {
+                self.check_host_data(&signature.ret, ret.span);
+            }
+            EffectOrigin::Host(signature)
+        } else {
+            EffectOrigin::User(signature)
+        };
+        self.session.declarations.define_effect(id, origin);
+    }
+
+    fn check_host_data(&mut self, ty: &Type, span: Span) {
+        let Err(NotHostData { offending }) = self.session.declarations.check_host_data(ty) else {
+            return;
+        };
+        let (whole, part) = (self.show(ty), self.show(&offending));
+        let label = if *ty == offending {
+            format!("only the program can use a `{whole}`")
+        } else {
+            format!("`{whole}` contains `{part}`, which only the program can use")
+        };
+        self.report(
+            Diagnostic::new(
+                Code::NotHostData,
+                format!("a `{whole}` cannot go to the host or come from it"),
+                span,
+                label,
+            )
+            .with_help("a host effect takes data, such as numbers, strings and structs of them"),
+        );
     }
 
     fn define_types(&mut self, declared: &[(TypeDefId, &'p Declaration)]) {

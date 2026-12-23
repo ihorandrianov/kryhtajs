@@ -118,13 +118,24 @@ impl Checker<'_> {
         }
     }
 
-    /// The effects of the program, each once.
+    /// The effects of the program, each once. Reports those that only a
+    /// `handle` can handle, where the program first performs them.
     pub(super) fn program_effects(&mut self) -> EffectRow {
         let performed = std::mem::take(&mut self.body_mut().performed);
         let mut effects = BTreeSet::new();
-        for Performed { row, .. } in performed {
+        for Performed { row, span } in performed {
             self.solver.close_row(&row);
-            effects.extend(self.solver.zonk_row(&row).effects());
+            let row = self.solver.zonk_row(&row);
+            let mut unhandled = vec![];
+            for effect in row.effects() {
+                let def = self.session.declarations.effect_def(*effect);
+                if effects.insert(*effect) && !def.runs_at_root() {
+                    unhandled.push(*effect);
+                }
+            }
+            if !unhandled.is_empty() {
+                self.report_unhandled(&unhandled, span);
+            }
         }
         EffectRow::closed(effects)
     }

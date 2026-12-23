@@ -31,8 +31,7 @@ use crate::string_pool::{StrId, StringPool};
 use crate::surface::Surface;
 use crate::type_table::{RecordId, TypeTable, parse_prelude, prelude};
 use crate::types::{
-    BuiltInSignature, Declarations, EffectDef, EffectDefId, EffectOrigin, EffectRow, Scheme,
-    Signature, Type,
+    BuiltInSignature, Declarations, EffectDefId, EffectOrigin, EffectRow, Scheme, Signature, Type,
 };
 use context::Body;
 use declare::{NominalUse, Place};
@@ -62,7 +61,7 @@ pub struct Session {
 #[derive(Debug, Clone, Copy)]
 enum Effect {
     Known(EffectDefId),
-    /// Built in, and every use is reported.
+    /// Built in, and the checker reports every use.
     NotSupported,
     /// Its declaration was reported, so its uses are not.
     Reported,
@@ -143,10 +142,9 @@ impl Session {
             ),
         ] {
             let name = strings.intern(name);
-            let id = session.declarations.declare_effect(EffectDef {
-                name,
-                origin: EffectOrigin::BuiltIn(signature),
-            });
+            let id = session.declarations.declare_effect(name);
+            let origin = EffectOrigin::BuiltIn(signature);
+            session.declarations.define_effect(id, origin);
             session.effects.insert(name, Effect::Known(id));
         }
         for name in ["Fork", "ForkWith", "Join"] {
@@ -254,6 +252,7 @@ impl<'p> Checker<'p> {
             None => Scheme::monomorphic(Type::Unit),
         };
         self.decide_unknowns();
+        let effects = self.program_effects();
 
         self.diagnostics
             .sort_by_key(|diagnostic| diagnostic.primary.span.start);
@@ -264,7 +263,7 @@ impl<'p> Checker<'p> {
         {
             return Err(self.diagnostics);
         }
-        Ok(self.finish(value))
+        Ok(self.finish(value, effects))
     }
 
     /// Reports the type variables that nothing decided.
@@ -295,8 +294,7 @@ impl<'p> Checker<'p> {
     }
 
     /// Turns what the solver knows into types without variables.
-    fn finish(mut self, value: Scheme) -> Checked {
-        let effects = self.program_effects();
+    fn finish(mut self, value: Scheme, effects: EffectRow) -> Checked {
         let mut types = self.types.clone();
         for ty in types.types.iter_mut().flatten() {
             *ty = self.finished(ty);

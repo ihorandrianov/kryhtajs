@@ -26,6 +26,9 @@ pub enum Code {
     DuplicateField,
     /// A pattern binds a name that a variant has.
     VariantAsBinding,
+    /// A type of a host effect that holds a function or another part of the
+    /// program.
+    NotHostData,
     /// A type that cannot be the key of a `Map`.
     WrongKey,
     AnnotationNeeded,
@@ -42,6 +45,8 @@ pub enum Code {
     /// A `struct` or `enum` has a part that it cannot have.
     WrongDeclaration,
     ReservedName,
+    /// The program performs an effect outside of every handler for it.
+    UnhandledEffect,
     UnknownType,
     DuplicateInPattern,
     UnknownName,
@@ -93,6 +98,7 @@ impl Code {
             | Code::MissingField
             | Code::DuplicateField
             | Code::VariantAsBinding
+            | Code::NotHostData
             | Code::WrongKey
             | Code::AnnotationNeeded
             | Code::TypeMismatch
@@ -105,6 +111,7 @@ impl Code {
             | Code::UnknownEffect
             | Code::WrongDeclaration
             | Code::ReservedName
+            | Code::UnhandledEffect
             | Code::UnknownType
             | Code::DuplicateInPattern
             | Code::UnknownName
@@ -137,6 +144,7 @@ impl fmt::Display for Code {
             Code::WrongTypeArguments => "E0107",
             Code::DuplicateField => "E0124",
             Code::VariantAsBinding => "E0170",
+            Code::NotHostData => "E0204",
             Code::WrongKey => "E0277",
             Code::AnnotationNeeded => "E0282",
             Code::TypeMismatch => "E0308",
@@ -148,6 +156,7 @@ impl fmt::Display for Code {
             Code::UnknownEffect => "E0405",
             Code::WrongDeclaration => "E0406",
             Code::ReservedName => "E0410",
+            Code::UnhandledEffect => "E0411",
             Code::UnknownType => "E0412",
             Code::DuplicateInPattern => "E0416",
             Code::UnknownName => "E0425",

@@ -157,7 +157,7 @@ pub struct PayloadField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectDef {
     pub name: StrId,
-    pub origin: EffectOrigin,
+    origin: Option<EffectOrigin>,
 }
 
 /// Who declared an effect, with the signature shapes that origin allows.
@@ -451,10 +451,18 @@ impl Signature {
 }
 
 impl EffectDef {
+    /// Panics between `declare_effect` and `define_effect`, when only the name
+    /// is known.
+    pub fn origin(&self) -> &EffectOrigin {
+        self.origin
+            .as_ref()
+            .expect("a signature is read only after define_effect")
+    }
+
     /// The signature a user `handle` clause must follow. `None` for built-ins
     /// that are generic or variadic, which user code cannot handle.
     pub fn handler_signature(&self) -> Option<&Signature> {
-        match &self.origin {
+        match self.origin() {
             EffectOrigin::User(signature)
             | EffectOrigin::Host(signature)
             | EffectOrigin::BuiltIn(BuiltInSignature::Monomorphic(signature)) => Some(signature),
@@ -467,7 +475,7 @@ impl EffectDef {
     /// Whether the runtime handles this effect when no `handle` does. A forked
     /// fiber may perform only such effects.
     pub fn runs_at_root(&self) -> bool {
-        match self.origin {
+        match self.origin() {
             EffectOrigin::User(_) => false,
             EffectOrigin::Host(_) | EffectOrigin::BuiltIn(_) => true,
         }
@@ -512,10 +520,17 @@ impl Declarations {
         debug_assert!(previous.is_none(), "a type is defined once");
     }
 
-    pub fn declare_effect(&mut self, effect: EffectDef) -> EffectDefId {
+    /// Reserves an id, because the types in a signature can name effects too.
+    /// Follow with [`Declarations::define_effect`].
+    pub fn declare_effect(&mut self, name: StrId) -> EffectDefId {
         let id = EffectDefId(next_index(&self.effects));
-        self.effects.push(effect);
+        self.effects.push(EffectDef { name, origin: None });
         id
+    }
+
+    pub fn define_effect(&mut self, id: EffectDefId, origin: EffectOrigin) {
+        let previous = self.effects[id.0 as usize].origin.replace(origin);
+        debug_assert!(previous.is_none(), "an effect is defined once");
     }
 
     pub fn type_def(&self, id: TypeDefId) -> &TypeDef {
@@ -761,13 +776,14 @@ mod tests {
 
         fn effect(&mut self, name: &str) -> EffectDefId {
             let name = self.name(name);
-            self.declarations.declare_effect(EffectDef {
-                name,
-                origin: EffectOrigin::User(Signature {
-                    params: vec![],
-                    ret: Type::Unit,
-                }),
-            })
+            let id = self.declarations.declare_effect(name);
+            let signature = Signature {
+                params: vec![],
+                ret: Type::Unit,
+            };
+            let origin = EffectOrigin::User(signature);
+            self.declarations.define_effect(id, origin);
+            id
         }
 
         fn show<T: ?Sized>(&self, item: &T) -> String
@@ -1078,7 +1094,10 @@ mod tests {
             params: vec![ty],
             ret: Type::Unit,
         };
-        let effect = |origin| EffectDef { name, origin };
+        let effect = |origin| EffectDef {
+            name,
+            origin: Some(origin),
+        };
 
         let fixed = signature(Type::Str);
         let user = effect(EffectOrigin::User(fixed.clone()));

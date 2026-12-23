@@ -1225,7 +1225,6 @@ mod declared_effects {
     use super::*;
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_perform_follows_the_declaration() {
         accepts(
             "host effect Ask(question: str, tries: i64) -> str;
@@ -1254,7 +1253,6 @@ mod declared_effects {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn an_effect_is_visible_in_the_whole_program() {
         accepts(
             "let ask = || perform Ask!(User { name: \"a\" });
@@ -1274,7 +1272,6 @@ mod declared_effects {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_perform_that_gets_no_answer_leaves() {
         accepts(
             "effect Fail(reason: str) -> !;
@@ -1286,7 +1283,6 @@ mod declared_effects {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn the_types_in_a_declaration_must_exist() {
         rejects(
             "effect Ask(who: Nobody) -> Nothing; || perform Ask!(1) + 1; perform Ask!(2);",
@@ -1299,7 +1295,6 @@ mod declared_effects {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_wrong_declaration_is_reported_once() {
         rejects(
             "effect Print(line: str); perform Print!(1)",
@@ -1319,7 +1314,6 @@ mod declared_effects {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn an_effect_is_declared_once_in_a_session() {
         let mut repl = Repl::new();
         repl.accepts("host effect Ask() -> i64;", "()");
@@ -1335,7 +1329,6 @@ mod declared_effects {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn only_data_goes_to_the_host_and_back() {
         accepts(
             "enum Shape { Dot, Line(i64, i64) }
@@ -1356,7 +1349,6 @@ mod declared_effects {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn an_effect_that_nothing_handles_is_reported_where_it_is_performed() {
         rejects(
             "effect Ask() -> i64; effect Tell(n: i64);
@@ -1377,7 +1369,6 @@ mod declared_effects {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn an_unhandled_effect_comes_with_help() {
         assert_eq!(
             rendered("effect Ask(question: str) -> i64;\nperform Ask!(\"age\")"),
@@ -1463,9 +1454,9 @@ mod sessions {
         let mut runtime = Runtime::new();
         for source in [
             "enum B { X(A), Y { a: i64, b: A } } struct A { mut x: i64, y: Option<B> }",
-            "struct C {}",
+            "struct C {} effect Ask(question: str, tries: i64) -> C; effect Fail() -> !;",
         ] {
-            let refused = "struct D {} struct D {}";
+            let refused = "struct D {} struct D {} effect Ask() -> !;";
             repl.check(refused).unwrap_err();
             runtime.eval(refused).unwrap_err();
             repl.accepts(source, "()");
@@ -1507,6 +1498,22 @@ mod sessions {
                 "C []"
             ]
         );
+
+        let show = |table: &TypeTable, strings: &StringPool| -> Vec<String> {
+            let effects = table.user_effects().iter();
+            effects
+                .map(|effect| {
+                    let name = strings.get(effect.name).unwrap();
+                    format!("{name} {} {:?}", effect.arity, effect.answer)
+                })
+                .collect()
+        };
+        let checked = show(repl.session.types(), &repl.strings);
+        assert_eq!(
+            checked,
+            show(&runtime.interpreter.types, &runtime.interpreter.strings)
+        );
+        assert_eq!(checked, ["Ask 2 arguments Value", "Fail 0 arguments Never"]);
     }
 
     #[test]
@@ -2656,28 +2663,15 @@ mod unsupported {
 
     #[test]
     fn what_the_checker_cannot_check_is_never_accepted() {
-        assert_unsupported("effect Ask() -> i64;", &["Ask"]);
-        assert_unsupported("host effect Ask() -> i64;", &["Ask"]);
         assert_unsupported(
-            "handle { 1 } with { A!(k) -> k(1) }",
+            "effect A() -> i64; handle { 1 } with { A!(k) -> k(1) }",
             &["handle { 1 } with { A!(k) -> k(1) }"],
         );
         assert_unsupported(
-            "let h = handler { A!(k) -> k(1) };",
+            "effect A() -> i64; let h = handler { A!(k) -> k(1) };",
             &["handler { A!(k) -> k(1) }"],
         );
         assert_unsupported("perform Fork!(|| 1);", &["perform Fork!(|| 1)"]);
         assert_unsupported("fn f(x: Fiber<i64>) {}", &["Fiber<i64>"]);
-    }
-
-    #[test]
-    fn an_unsupported_declaration_is_reported_once() {
-        assert_unsupported(
-            "effect Ask() -> i64;
-             struct Asker { ask: fn() -> i64 / {Ask} }
-             fn f(asker: Asker) -> i64 / {Ask} { asker.ask() + perform Ask!() }
-             f(Asker { ask: || perform Ask!() })",
-            &["Ask"],
-        );
     }
 }
