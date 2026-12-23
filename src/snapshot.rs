@@ -733,7 +733,7 @@ fn read_control(r: &mut ByteReader) -> Result<Control> {
     })
 }
 
-fn write_fault_kind(w: &mut ByteWriter, kind: FaultKind) {
+pub(crate) fn write_fault_kind(w: &mut ByteWriter, kind: FaultKind) {
     w.u8(match kind {
         FaultKind::OutOfFuel => 0,
         FaultKind::OutOfMemory => 1,
@@ -747,7 +747,7 @@ fn write_fault_kind(w: &mut ByteWriter, kind: FaultKind) {
     });
 }
 
-fn read_fault_kind(r: &mut ByteReader) -> Result<FaultKind> {
+pub(crate) fn read_fault_kind(r: &mut ByteReader) -> Result<FaultKind> {
     Ok(match r.u8()? {
         0 => FaultKind::OutOfFuel,
         1 => FaultKind::OutOfMemory,

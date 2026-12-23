@@ -1,8 +1,6 @@
 #[path = "common/storage.rs"]
 mod storage_double;
 
-use std::sync::atomic::Ordering;
-
 use storage_double::{MemoryStorage, shared};
 use vuzol::{HostValue, RunOutcome, Runtime};
 
@@ -87,7 +85,7 @@ fn failed_replay_commit_does_not_apply_the_host_answer() {
     };
     let call_id = calls[0].id;
 
-    backend.reject_puts.store(true, Ordering::Relaxed);
+    *backend.puts_left.lock().unwrap() = Some(0);
     let error = runtime
         .resume_with(call_id, HostValue::Str("yes".to_string()))
         .unwrap_err();
@@ -95,7 +93,7 @@ fn failed_replay_commit_does_not_apply_the_host_answer() {
 
     // The write-ahead commit failed, so the call must still be pending and
     // safely answerable after storage recovers.
-    backend.reject_puts.store(false, Ordering::Relaxed);
+    *backend.puts_left.lock().unwrap() = None;
     runtime
         .resume_with(call_id, HostValue::Str("yes".to_string()))
         .unwrap();

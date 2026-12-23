@@ -14,7 +14,7 @@ use crate::gc::GC;
 use crate::host::{CallId, HostValue, PendingCall, RunOutcome, check_answer};
 use crate::object::{FunctionData, ObjectKind};
 use crate::parser::{ParsedProgram, Parser};
-use crate::replay::{LogEvent, LogHeader, LogMode, LogWriter};
+use crate::replay::{LogEvent, LogHeader, LogMode, LogWriter, not_logged};
 use crate::storage::StorageRef;
 use crate::string_pool::{StrId, StringPool};
 use crate::type_table::prelude;
@@ -307,6 +307,7 @@ impl Runtime {
             ));
         }
         self.refuse_if_paused("raise_memory_limit", "use resume_paused first")?;
+        self.refuse_if_failed("raise_memory_limit")?;
         let Some(current) = self.interpreter.heap.limit else {
             return Err(JSError::Message(
                 "raise_memory_limit: no memory limit is set".to_string(),
@@ -371,6 +372,7 @@ impl Runtime {
             ));
         }
         self.refuse_if_paused("add_fuel", "use resume_paused first")?;
+        self.refuse_if_failed("add_fuel")?;
         if self.meters.remaining(Meters::ROOT) != Some(0) {
             return Err(JSError::Message(
                 "add_fuel: runtime is not out of fuel".to_string(),
@@ -596,8 +598,9 @@ impl Runtime {
         }
         self.refuse_if_paused("run_hosted_continue", "use resume_paused")?;
         let steps = self.steps_total;
+        let failed = self.root_error().is_some();
         if let LogMode::Recording(w) = &mut self.log {
-            if !w.done_written {
+            if !w.sealed && !failed {
                 w.append(&LogEvent::Continue, steps)?;
             }
         }
@@ -634,6 +637,16 @@ impl Runtime {
         Ok(())
     }
 
+    /// The other fibers ended with the root, so a replay takes nothing after that.
+    fn refuse_if_failed(&self, operation: &str) -> Result<()> {
+        if let Some(error) = self.root_error() {
+            return Err(JSError::Message(format!(
+                "{operation}: the program has failed: {error}"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn continue_scheduler(&mut self) -> Result<RunOutcome> {
         let ast = std::mem::take(&mut self.ast);
         let result = self.run_scheduler(&ast);
@@ -641,27 +654,28 @@ impl Runtime {
         self.finish_run(result)
     }
 
-    /// Seal a completed recorded run with a Done event (once). The result
-    /// is recorded when it's plain data; code values record as None.
+    /// Seal a recorded run that completed or crashed with a Done or Failed
+    /// event (once). The result is recorded when it's plain data; code values
+    /// record as None.
     pub(crate) fn finish_run(&mut self, result: Result<RunOutcome>) -> Result<RunOutcome> {
-        let Ok(RunOutcome::Done(v)) = &result else {
-            return result;
-        };
-        if !matches!(self.log, LogMode::Recording(_)) {
+        if !matches!(&self.log, LogMode::Recording(w) if !w.sealed) {
             return result;
         }
-        let host_result = crate::host::to_host_value(&self.interpreter, *v).ok();
+        let event = match (&result, self.crash()) {
+            (Ok(RunOutcome::Done(v)), _) => LogEvent::Done {
+                result: crate::host::to_host_value(&self.interpreter, *v).ok(),
+            },
+            (Err(_), Some(error)) => LogEvent::Failed {
+                kind: error.fault_kind(),
+                message: error.to_string(),
+            },
+            _ => return result,
+        };
         let steps = self.steps_total;
         if let LogMode::Recording(w) = &mut self.log {
-            if !w.done_written {
-                w.append(
-                    &LogEvent::Done {
-                        result: host_result,
-                    },
-                    steps,
-                )?;
-                w.done_written = true;
-            }
+            w.append(&event, steps)
+                .map_err(|error| not_logged(&result, error))?;
+            w.sealed = true;
         }
         result
     }
@@ -703,6 +717,7 @@ impl Runtime {
             ));
         }
         self.refuse_if_paused("resume_with", "answer when it waits for the host")?;
+        self.refuse_if_failed("resume_with")?;
         let fiber_id = id.0;
         let Some((effect, args)) = self.pending_call(fiber_id) else {
             return Err(JSError::Message(format!(
@@ -774,6 +789,21 @@ impl Runtime {
         calls
     }
 
+    /// The error with which the program crashed. A program that failed because the
+    /// host could not store its `Snapshot!` did not crash: a replay skips that
+    /// write and goes on, so the log cannot say that the run ended there.
+    pub fn crash(&self) -> Option<&JSError> {
+        self.root_error()
+            .filter(|error| error.fault_kind() != FaultKind::HostError)
+    }
+
+    fn root_error(&self) -> Option<&JSError> {
+        match self.root_status() {
+            Some(FiberStatus::Failed(error)) => Some(error),
+            _ => None,
+        }
+    }
+
     fn root_status(&self) -> Option<&FiberStatus> {
         let root = self.fibers.iter().find(|f| f.id == FiberId::ROOT);
         root.map(|fiber| &fiber.status)
@@ -789,7 +819,7 @@ impl Runtime {
 
     fn run_slices(&mut self, ast: &AstArena) -> Result<RunOutcome> {
         // Its fault ended the run, and the other fibers with it.
-        if let Some(FiberStatus::Failed(error)) = self.root_status() {
+        if let Some(error) = self.root_error() {
             return Err(error.clone());
         }
 

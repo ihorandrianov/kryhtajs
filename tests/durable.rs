@@ -6,7 +6,8 @@ mod storage_double;
 use std::time::Duration;
 
 use storage_double::{MemoryStorage, shared};
-use vuzol::{DurableStorage, HostValue, JSValue, RunOutcome, Runtime};
+use vuzol::error::FaultKind;
+use vuzol::{DurableStorage, HostValue, JSError, JSValue, RunOutcome, Runtime};
 
 const LOG: &str = "log";
 
@@ -327,4 +328,265 @@ fn a_new_program_forgets_the_paused_one() {
         matches!(outcome, RunOutcome::Done(JSValue::Int(5))),
         "{outcome:?}"
     );
+}
+
+/// Crashes once its `Ask` is answered with 1.
+const CRASHING: &str = "host effect Ask(n: i64) -> i64; let n = perform Ask!(1); 10 / (n - 1)";
+
+/// Runs `source` and answers every `Ask` with 1.
+fn run_to_the_end(runtime: &mut Runtime, source: &str) -> Result<JSValue, JSError> {
+    let mut outcome = runtime.eval_hosted(source)?;
+    loop {
+        let calls = match outcome {
+            RunOutcome::Done(value) => return Ok(value),
+            RunOutcome::Pending(calls) => calls,
+            other => panic!("{other:?}"),
+        };
+        for call in calls {
+            runtime.resume_with(call.id, HostValue::Int(1)).unwrap();
+        }
+        outcome = runtime.run_hosted_continue()?;
+    }
+}
+
+fn replayed(storage: &MemoryStorage) -> Result<RunOutcome, JSError> {
+    Runtime::resume_from_log_with_storage(shared(storage.clone()), LOG).map(|(_, outcome)| outcome)
+}
+
+fn position(log: &[u8], text: &str) -> Option<usize> {
+    log.windows(text.len())
+        .position(|part| part == text.as_bytes())
+}
+
+#[track_caller]
+fn assert_divides_by_zero(error: &JSError) {
+    assert_eq!(error.fault_kind(), FaultKind::DivisionByZero, "{error}");
+    assert_eq!(error.to_string(), "division by zero in 10 / 0");
+}
+
+#[test]
+fn a_crash_is_the_last_event_of_the_log() {
+    let storage = MemoryStorage::default();
+    let error = run_to_the_end(&mut recording(&storage), CRASHING).unwrap_err();
+    assert_divides_by_zero(&error);
+    let log = storage.get(LOG).unwrap();
+    assert!(
+        log.ends_with(b"division by zero in 10 / 0"),
+        "no crash in the log"
+    );
+
+    // The log is complete, so a replay only reads it.
+    *storage.puts_left.lock().unwrap() = Some(0);
+    assert_divides_by_zero(&replayed(&storage).unwrap_err());
+    assert!(storage.get(LOG).unwrap() == log, "the log changed");
+}
+
+#[test]
+fn a_changed_crash_is_a_divergence() {
+    let storage = MemoryStorage::default();
+    run_to_the_end(&mut recording(&storage), CRASHING).unwrap_err();
+    let mut log = storage.get(LOG).unwrap();
+    let message = position(&log, "division by zero").expect("a recorded message");
+    log[message] = b'D';
+    storage.put(LOG, &log).unwrap();
+    let error = replayed(&storage).unwrap_err().to_string();
+    assert!(error.contains("replay diverged"), "{error}");
+}
+
+#[test]
+fn a_failed_child_is_no_crash() {
+    let storage = MemoryStorage::default();
+    let mut runtime = recording(&storage);
+    let source = "
+        let child = perform Fork!(|| { let z = 0; 10 / z });
+        match perform Join!(child) {
+            Result::Err(Fault::DivisionByZero) => 5,
+            _ => 0,
+        }";
+    assert_eq!(
+        run_to_the_end(&mut runtime, source).unwrap(),
+        JSValue::Int(5)
+    );
+    assert!(runtime.crash().is_none());
+    let log = storage.get(LOG).unwrap();
+    assert_eq!(position(&log, "division by zero"), None);
+    let outcome = replayed(&storage).unwrap();
+    assert!(
+        matches!(outcome, RunOutcome::Done(JSValue::Int(5))),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_crash_shows_even_if_the_log_cannot_be_written() {
+    let source = "let z = 0; 10 / z";
+    let storage = MemoryStorage::default();
+    // The header.
+    *storage.puts_left.lock().unwrap() = Some(1);
+    let mut runtime = recording(&storage);
+    let error = runtime.eval_hosted(source).unwrap_err();
+    assert_eq!(error.fault_kind(), FaultKind::DivisionByZero);
+    let text = error.to_string();
+    assert!(text.contains("division by zero"), "{text}");
+    assert!(text.contains("cannot append to"), "{text}");
+    assert_divides_by_zero(runtime.crash().unwrap());
+
+    // The storage works again. The crash gets into the log once, and alone.
+    *storage.puts_left.lock().unwrap() = None;
+    let healthy = MemoryStorage::default();
+    recording(&healthy).eval_hosted(source).unwrap_err();
+    for _ in 0..2 {
+        assert_divides_by_zero(&runtime.run_hosted_continue().unwrap_err());
+        assert!(
+            storage.get(LOG).unwrap() == healthy.get(LOG).unwrap(),
+            "the logs differ"
+        );
+    }
+}
+
+#[test]
+fn a_log_that_cannot_be_created_is_no_crash() {
+    let storage = MemoryStorage::default();
+    *storage.puts_left.lock().unwrap() = Some(0);
+    let mut runtime = recording(&storage);
+    let error = runtime.eval_hosted("let z = 0; 10 / z").unwrap_err();
+    assert!(error.to_string().contains("cannot create log"), "{error}");
+    assert!(runtime.crash().is_none());
+}
+
+#[test]
+fn a_program_snapshot_that_cannot_be_stored_is_no_crash() {
+    let storage = MemoryStorage::default();
+    // The header.
+    *storage.puts_left.lock().unwrap() = Some(1);
+    let mut runtime = recording(&storage);
+    let error = runtime
+        .eval_hosted("perform Snapshot!(\"x\"); 7")
+        .unwrap_err();
+    assert_eq!(error.fault_kind(), FaultKind::HostError, "{error}");
+    assert!(runtime.crash().is_none());
+
+    *storage.puts_left.lock().unwrap() = None;
+    let log = storage.get(LOG).unwrap();
+    let error = runtime.run_hosted_continue().unwrap_err();
+    assert_eq!(error.fault_kind(), FaultKind::HostError, "{error}");
+    assert!(storage.get(LOG).unwrap() == log, "the log changed");
+
+    let outcome = replayed(&storage).unwrap();
+    assert!(
+        matches!(outcome, RunOutcome::Done(JSValue::Int(7))),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_replay_adds_the_crash_that_the_log_lacks() {
+    let storage = MemoryStorage::default();
+    run_to_the_end(&mut recording(&storage), CRASHING).unwrap_err();
+    let complete = storage.get(LOG).unwrap();
+
+    let storage = MemoryStorage::default();
+    // The header, the answer and the `Continue`.
+    *storage.puts_left.lock().unwrap() = Some(3);
+    run_to_the_end(&mut recording(&storage), CRASHING).unwrap_err();
+    let continued = storage.get(LOG).unwrap();
+    let error = replayed(&storage).unwrap_err();
+    assert_eq!(error.fault_kind(), FaultKind::DivisionByZero);
+    let text = error.to_string();
+    assert!(text.contains("division by zero"), "{text}");
+    assert!(text.contains("injected put failure"), "{text}");
+
+    let storage = MemoryStorage::default();
+    let mut runtime = recording(&storage);
+    runtime.eval_hosted(CRASHING).unwrap();
+    let call = runtime.waiting()[0].id;
+    runtime.resume_with(call, HostValue::Int(1)).unwrap();
+    let answered = storage.get(LOG).unwrap();
+
+    let torn = complete[..complete.len() - 1].to_vec();
+    for log in [answered, continued, torn] {
+        assert!(log.len() < complete.len());
+        storage.put(LOG, &log).unwrap();
+        assert_divides_by_zero(&replayed(&storage).unwrap_err());
+        assert!(storage.get(LOG).unwrap() == complete, "the logs differ");
+    }
+}
+
+#[test]
+fn a_run_whose_program_failed_takes_no_answer() {
+    // The storage takes the header, the answer and the `Continue`, then not the
+    // file of `Snapshot!`.
+    for (end, puts_left) in [
+        ("let z = 0; 10 / z", None),
+        ("perform Snapshot!(\"x\"); 1", Some(3)),
+    ] {
+        let storage = MemoryStorage::default();
+        *storage.puts_left.lock().unwrap() = puts_left;
+        let mut runtime = recording(&storage);
+        let source = format!(
+            "host effect Ask(n: i64) -> i64;
+             perform Fork!(|| perform Ask!(7));
+             perform Ask!(1);
+             {end}"
+        );
+        runtime.eval_hosted(&source).unwrap();
+        let of_root = runtime.waiting()[0].id;
+        runtime.resume_with(of_root, HostValue::Int(1)).unwrap();
+        runtime.run_hosted_continue().unwrap_err();
+        *storage.puts_left.lock().unwrap() = None;
+
+        let of_child = runtime.waiting()[0].id;
+        let log = storage.get(LOG).unwrap();
+        let error = runtime
+            .resume_with(of_child, HostValue::Int(1))
+            .expect_err(end)
+            .to_string();
+        assert!(
+            error.contains("resume_with: the program has failed"),
+            "{error}"
+        );
+        assert!(storage.get(LOG).unwrap() == log, "the log changed");
+        match (runtime.crash(), replayed(&storage)) {
+            (Some(crash), Err(error)) => assert_eq!(error.to_string(), crash.to_string()),
+            // It goes on past the `Snapshot!`, and the child still waits.
+            (None, Ok(RunOutcome::Pending(_))) => {}
+            (_, other) => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_crash_on_the_last_step_of_the_fuel_takes_no_more() {
+    // The step before a failed effect is paid for, so it can use up the fuel.
+    let source = "perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(1000) }); 1";
+    for fuel in 1..100 {
+        let storage = MemoryStorage::default();
+        let mut runtime = recording(&storage);
+        runtime.set_fuel(Some(fuel)).unwrap();
+        let Err(crash) = runtime.eval_hosted(source) else {
+            continue;
+        };
+        let error = runtime.add_fuel(100).unwrap_err().to_string();
+        assert!(
+            error.contains("add_fuel: the program has failed"),
+            "{error}"
+        );
+        assert_eq!(
+            replayed(&storage).unwrap_err().to_string(),
+            crash.to_string()
+        );
+        return;
+    }
+    panic!("the program never gets to its `ForkWith!`");
+}
+
+#[test]
+fn a_crash_survives_a_snapshot() {
+    let storage = MemoryStorage::default();
+    let mut runtime = Runtime::with_storage(shared(storage.clone()));
+    assert!(runtime.crash().is_none());
+    runtime.eval("let z = 0; 10 / z").unwrap_err();
+    runtime.snapshot("crashed").unwrap();
+    let restored = Runtime::load_snapshot(shared(storage), "crashed").unwrap();
+    assert_divides_by_zero(restored.crash().unwrap());
 }
