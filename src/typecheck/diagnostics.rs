@@ -265,6 +265,13 @@ impl Diagnostic {
 /// How many columns a tab takes. The excerpt shows spaces in its place.
 const TAB_WIDTH: usize = 4;
 
+/// How many columns of a source line the excerpt shows. Generated source can
+/// have lines of any length, and every diagnostic repeats its line.
+const MAX_WIDTH: usize = 160;
+
+/// Stands where a part of a long line is missing.
+const CUT: &str = "...";
+
 /// The part of a label that lies on one line, in display columns.
 #[derive(Debug, Clone, Copy)]
 struct Mark<'a> {
@@ -275,6 +282,69 @@ struct Mark<'a> {
     end: usize,
     symbol: char,
     text: &'a str,
+}
+
+/// The columns of a line that the excerpt shows.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    from: usize,
+    to: usize,
+    /// How wide the whole line is.
+    line: usize,
+}
+
+impl Window {
+    /// Shows the column `focus` and a part of what comes before it.
+    fn around(focus: usize, text: &str) -> Self {
+        let line = text.chars().map(columns).sum();
+        let last = usize::saturating_sub(line, MAX_WIDTH);
+        let from = focus.saturating_sub(MAX_WIDTH / 4).min(last);
+        // A mark can stand behind the last character.
+        let to = if line <= MAX_WIDTH {
+            usize::MAX
+        } else {
+            from + MAX_WIDTH
+        };
+        Self { from, to, line }
+    }
+
+    fn text(self, text: &str) -> String {
+        let mut out = String::new();
+        let mut column = 0;
+        for c in text.chars() {
+            let end = column + columns(c);
+            if column >= self.to {
+                break;
+            }
+            if column >= self.from && end <= self.to {
+                out.push_str(&shown(c));
+            } else {
+                // A wide character on an edge leaves its columns empty.
+                let inside = end.min(self.to).saturating_sub(column.max(self.from));
+                out.extend(std::iter::repeat_n(' ', inside));
+            }
+            column = end;
+        }
+        let mut row = Row(out);
+        if self.from > 0 {
+            row.replace(0, CUT);
+        }
+        if self.to < self.line {
+            row.replace(MAX_WIDTH - CUT.len(), CUT);
+        }
+        row.0
+    }
+
+    /// A mark outside of the window moves to its edge, so that its text stays.
+    fn mark(self, mark: Mark) -> Mark {
+        let start = mark.start.clamp(self.from, self.to - 1);
+        let end = mark.end.clamp(start + 1, self.to);
+        Mark {
+            start: start - self.from,
+            end: end - self.from,
+            ..mark
+        }
+    }
 }
 
 /// The source lines that a diagnostic points at.
@@ -309,21 +379,27 @@ impl<'a> Excerpt<'a> {
         for marks in self.marks.chunk_by(|a, b| a.line == b.line) {
             let line = marks[0].line;
             match previous.map(|previous| line - previous) {
-                Some(2) => self.write_line(line - 1, out),
+                Some(2) => {
+                    let window = Window::around(0, self.lines[line - 1]);
+                    self.write_line(line - 1, window, out);
+                }
                 Some(3..) => out.push_str("...\n"),
                 _ => {}
             }
-            self.write_line(line, out);
-            for row in rows_below(marks) {
+            let focus = marks.iter().find(|mark| mark.symbol == '^');
+            let window = Window::around(focus.unwrap_or(&marks[0]).start, self.lines[line]);
+            self.write_line(line, window, out);
+            let marks: Vec<Mark> = marks.iter().map(|mark| window.mark(*mark)).collect();
+            for row in rows_below(&marks) {
                 out.push_str(&format!("{:width$} | {}\n", "", row.trim_end()));
             }
             previous = Some(line);
         }
     }
 
-    fn write_line(&self, line: usize, out: &mut String) {
+    fn write_line(&self, line: usize, window: Window, out: &mut String) {
         let width = self.number_width();
-        let text: String = self.lines[line].chars().map(shown).collect();
+        let text = window.text(self.lines[line]);
         let row = format!("{:>width$} | {text}", line + 1);
         out.push_str(row.trim_end());
         out.push('\n');
@@ -424,6 +500,13 @@ impl Row {
             chars.push(symbol);
         }
         self.0 = chars.into_iter().collect();
+    }
+
+    /// Writes `text` over what stands at `column`.
+    fn replace(&mut self, column: usize, text: &str) {
+        for (at, symbol) in text.chars().enumerate() {
+            self.put(column + at, symbol);
+        }
     }
 
     /// Writes `text` at `column` and drops what stood there and after it.
@@ -674,6 +757,61 @@ mod tests {
   | in this call
 "#,
         );
+    }
+
+    /// The source line and the rows below it.
+    fn drawing(diagnostic: &Diagnostic, source: &str) -> Vec<String> {
+        let rendered = diagnostic.render("job.vzl", source);
+        rendered.lines().skip(3).map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_long_line_shows_the_part_around_the_label() {
+        let source = format!("f({}bad{})", "1, ".repeat(1000), ", 1".repeat(1000));
+        let lines = drawing(&mismatch(&source, "bad", "here"), &source);
+        let shown = lines[0].strip_prefix("1 | ").expect("the line number");
+        assert_eq!(shown.chars().count(), MAX_WIDTH);
+        assert!(shown.starts_with("..."), "{shown}");
+        assert!(shown.ends_with("..."), "{shown}");
+        assert_eq!(lines[0].find("bad"), lines[1].find("^^^"));
+        assert!(lines[1].ends_with("^^^ here"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn a_long_line_is_cut_only_where_text_is_missing() {
+        let long = "x".repeat(MAX_WIDTH);
+        for (source, start, end) in [
+            (format!("bad {long}"), "bad", "..."),
+            (format!("{long} bad"), "...", " bad"),
+            (format!("bad{}", "x".repeat(MAX_WIDTH - 3)), "bad", "xxx"),
+        ] {
+            let line = &drawing(&mismatch(&source, "bad", "here"), &source)[0];
+            let shown = line.strip_prefix("1 | ").expect("the line number");
+            assert!(shown.starts_with(start) && shown.ends_with(end), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_label_outside_the_shown_part_keeps_its_text() {
+        let source = format!("first {} bad {} last", "1 ".repeat(500), "2 ".repeat(500));
+        let diagnostic = mismatch(&source, "bad", "here")
+            .with_label(find(&source, "first"), "on the left")
+            .with_label(find(&source, "last"), "on the right");
+        let lines = drawing(&diagnostic, &source);
+        let drawn = lines.join("\n");
+        for text in ["here", "on the left", "on the right"] {
+            assert!(drawn.contains(text), "{drawn}");
+        }
+        assert_eq!(lines[0].find("bad"), lines[1].find("^^^"));
+        assert!(lines[1].chars().count() <= MAX_WIDTH + 40, "{drawn}");
+    }
+
+    #[test]
+    fn a_label_wider_than_the_shown_part_is_cut() {
+        let source = format!("[{}]", "\u{4f60}, ".repeat(2000));
+        let lines = drawing(&mismatch(&source, &source, "here"), &source);
+        assert!(lines[1].ends_with("^ here"), "{}", lines[1]);
+        assert_eq!(lines[1].matches('^').count(), MAX_WIDTH);
     }
 
     #[test]
