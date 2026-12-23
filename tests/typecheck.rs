@@ -1221,6 +1221,179 @@ mod effects {
     }
 }
 
+mod declared_effects {
+    use super::*;
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_perform_follows_the_declaration() {
+        accepts(
+            "host effect Ask(question: str, tries: i64) -> str;
+             perform Ask!(\"name\", 3)",
+            "str / {Ask}",
+        );
+        accepts(
+            "host effect Log(line: str); perform Log!(\"a\")",
+            "() / {Log}",
+        );
+        accepts(
+            "effect Ask() -> i64; || perform Ask!() + 1",
+            "fn() -> i64 / {Ask}",
+        );
+        rejects(
+            "host effect Ask(question: str) -> str; perform Ask!(1)",
+            &["E0308 ‹1› expected `str`, found `i64`"],
+        );
+        rejects(
+            "host effect Ask(question: str) -> str; perform Ask!() + 1",
+            &[
+                "E0061 ‹perform Ask!()› `Ask!` takes 1 argument, got 0",
+                "E0308 ‹1› expected `str`, found `i64`",
+            ],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn an_effect_is_visible_in_the_whole_program() {
+        accepts(
+            "let ask = || perform Ask!(User { name: \"a\" });
+             struct Asker { ask: fn() -> i64 / {Ask} }
+             effect Ask(who: User) -> i64;
+             struct User { name: str }
+             fn f(asker: Asker) -> i64 / {Ask} { asker.ask() + perform Ask!(User { name: \"b\" }) }
+             || f(Asker { ask: ask })",
+            "fn() -> i64 / {Ask}",
+        );
+        // An effect and a type can share a name.
+        accepts(
+            "effect Ask(ask: Ask) -> Ask; struct Ask { text: str }
+             |ask| perform Ask!(ask)",
+            "fn(Ask) -> Ask / {Ask}",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_perform_that_gets_no_answer_leaves() {
+        accepts(
+            "effect Fail(reason: str) -> !;
+             fn check(n: i64) -> i64 / {Fail} { if n > 0 { n } else { perform Fail!(\"low\") } }
+             fn never() -> str / {Fail} { perform Fail!(\"no\"); }
+             || (check(1), never())",
+            "fn() -> (i64, str) / {Fail}",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn the_types_in_a_declaration_must_exist() {
+        rejects(
+            "effect Ask(who: Nobody) -> Nothing; || perform Ask!(1) + 1; perform Ask!(2);",
+            &[
+                "E0412 ‹Nobody› unknown type `Nobody`",
+                "E0412 ‹Nothing› unknown type `Nothing`",
+                "E0411 ‹perform Ask!(2)› this performs `Ask`, and nothing handles it",
+            ],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_wrong_declaration_is_reported_once() {
+        rejects(
+            "effect Print(line: str); perform Print!(1)",
+            &["E0410 ‹Print› `Print` is a built-in effect"],
+        );
+        rejects(
+            "host effect Stop(code: i64) -> !;
+             struct Stopper { stop: fn() -> i64 / {Stop} }
+             fn f(stopper: Stopper) -> i64 / {Stop} { stopper.stop() + perform Stop!(1) }
+             f(Stopper { stop: || perform Stop!(2) })",
+            &["E0406 ‹!› the host always answers, so `Stop` cannot return `!`"],
+        );
+        rejects(
+            "host effect Ask() -> i64; host effect Ask() -> str; perform Ask!() + 1",
+            &["E0428 ‹Ask› the effect `Ask` is already declared"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn an_effect_is_declared_once_in_a_session() {
+        let mut repl = Repl::new();
+        repl.accepts("host effect Ask() -> i64;", "()");
+        repl.accepts("perform Ask!()", "i64 / {Ask}");
+        repl.rejects(
+            "host effect Ask() -> i64;",
+            &["E0428 ‹Ask› an earlier program already declares `Ask`"],
+        );
+        repl.accepts(
+            "fn ask() -> i64 / {Ask} { perform Ask!() } ask()",
+            "i64 / {Ask}",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn only_data_goes_to_the_host_and_back() {
+        accepts(
+            "enum Shape { Dot, Line(i64, i64) }
+             host effect Draw(shapes: Vec<Shape>, names: Map<str, (f64, bool)>) -> Option<Shape>;",
+            "()",
+        );
+        rejects(
+            "struct Job { run: fn() -> i64 }
+             host effect Start(job: Job, then: fn()) -> Vec<fn(i64)>;",
+            &[
+                "E0204 ‹Job› `Job` contains `fn() -> i64`, which only the program can use",
+                "E0204 ‹fn()› only the program can use a `fn() -> ()`",
+                "E0204 ‹Vec<fn(i64)>› `Vec<fn(i64) -> ()>` contains `fn(i64) -> ()`, which only the program can use",
+            ],
+        );
+        // An effect for the program itself can carry anything.
+        accepts("effect Start(job: fn() -> i64) -> fn();", "()");
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn an_effect_that_nothing_handles_is_reported_where_it_is_performed() {
+        rejects(
+            "effect Ask() -> i64; effect Tell(n: i64);
+             fn f() -> i64 / {Ask, Tell} { perform Tell!(1); perform Ask!() }
+             let g = || f();
+             perform Print!(1);
+             let x = g();
+             perform Ask!();
+             if x > 1 { perform Tell!(2) }",
+            &["E0411 ‹g()› this performs `Ask` and `Tell`, and nothing handles them"],
+        );
+        let mut repl = Repl::new();
+        repl.accepts("effect Ask() -> i64; let ask = || perform Ask!();", "()");
+        repl.rejects(
+            "perform Print!(1); ask()",
+            &["E0411 ‹ask()› this performs `Ask`, and nothing handles it"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn an_unhandled_effect_comes_with_help() {
+        assert_eq!(
+            rendered("effect Ask(question: str) -> i64;\nperform Ask!(\"age\")"),
+            "\
+error[E0411]: unhandled effect `Ask`
+ --> job.vzl:2:1
+  |
+2 | perform Ask!(\"age\")
+  | ^^^^^^^^^^^^^^^^^^^ this performs `Ask`, and nothing handles it
+  |
+  = help: handle it, as in `handle { .. } with { Ask!(_, resume) -> .. }`
+"
+        );
+    }
+}
+
 mod sessions {
     use super::*;
 
