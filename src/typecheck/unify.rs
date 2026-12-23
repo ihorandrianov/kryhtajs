@@ -112,16 +112,6 @@ impl RowPart {
         self.effects.is_empty() && self.param.is_none()
     }
 
-    /// Whether `row` lists all of this already, so that only the count is wrong.
-    pub fn repeats(&self, row: &EffectRow) -> bool {
-        self.param.is_none()
-            && !self.effects.is_empty()
-            && self
-                .effects
-                .iter()
-                .all(|effect| row.effects().contains(effect))
-    }
-
     /// `row` with this part added. `None` if it would have two parameters.
     pub fn added_to(&self, row: &EffectRow) -> Option<EffectRow> {
         let tail = match (self.param, row.tail()) {
@@ -207,7 +197,9 @@ impl Solver {
         self.or_undo(|solver| solver.equate_rows(expected, found))
     }
 
-    /// Checks that every effect of `callee` is in `ambient`, one for one.
+    /// Checks that every effect of `callee` is in `ambient`. An effect that
+    /// `callee` lists twice needs to be there once: labels carry no types, so the
+    /// nearest handler catches every `perform` of it.
     pub fn include_row(
         &mut self,
         callee: &EffectRow,
@@ -474,8 +466,21 @@ impl Solver {
 
     fn include(&mut self, callee: &EffectRow, ambient: &EffectRow) -> Result<(), Box<RowError>> {
         let (callee, ambient) = (self.resolve_row(callee), self.resolve_row(ambient));
-        let (callee_only, ambient_only) = unmatched(&callee, &ambient);
-        let missing = self.refused(&callee_only, callee.tail(), ambient.tail());
+        let (_, ambient_only) = unmatched(&callee, &ambient);
+        let mut callee_only = callee.effects().to_vec();
+        callee_only.retain(|effect| !ambient.effects().contains(effect));
+        // Equal effects of a row stand next to each other.
+        callee_only.dedup();
+        let refused = self.refused(&callee_only, callee.tail(), ambient.tail());
+        let missing = match ambient.tail() {
+            // Even if it is the tail of the callee too, which then lists some
+            // effects twice.
+            RowTail::Var(_) => RowPart {
+                effects: vec![],
+                ..refused
+            },
+            _ => refused,
+        };
         if !missing.is_empty() {
             return Err(Box::new(RowError::NotIncluded {
                 callee: self.zonk_row(&callee),
@@ -483,21 +488,23 @@ impl Solver {
                 missing,
             }));
         }
+
+        let mut rest = ambient.tail();
+        if let RowTail::Var(var) = rest
+            && !callee_only.is_empty()
+        {
+            rest = self.fresh_tail(self.open(var));
+            self.solve_row(var, EffectRow::new(callee_only, rest));
+        }
         // With one tail on both sides, more effects in the ambient row are fine
         // and solving the tail to them would make it contain itself.
         if callee.tail() == ambient.tail() {
             return Ok(());
         }
-
-        let mut rest = ambient.tail();
-        if let RowTail::Var(var) = rest {
-            if !callee_only.is_empty() {
-                rest = self.fresh_tail(self.open(var));
-                self.solve_row(var, EffectRow::new(callee_only, rest));
-            }
-            if let Some(param) = self.param_of(callee.tail()) {
-                self.require_param(rest, param);
-            }
+        if let RowTail::Var(_) = rest
+            && let Some(param) = self.param_of(callee.tail())
+        {
+            self.require_param(rest, param);
         }
         let RowTail::Var(var) = callee.tail() else {
             return Ok(());
@@ -1123,10 +1130,34 @@ mod tests {
                 missing: part([READ], RowTail::Closed),
             }))
         );
+    }
+
+    /// Labels carry no types and every `perform` reaches the nearest handler, so
+    /// one handler catches them all.
+    #[test]
+    fn a_callee_effect_that_is_listed_twice_must_be_in_the_ambient_row_once() {
+        let mut solver = Solver::default();
+        let twice = closed([READ, READ]);
+        solver.include_row(&twice, &row([READ], E)).unwrap();
+        solver
+            .coerce(&thunk(closed([READ])), &thunk(twice.clone()))
+            .unwrap();
+        solver
+            .unify(&thunk(closed([READ])), &thunk(twice.clone()))
+            .unwrap_err();
         assert_eq!(
-            missing(solver.include_row(&closed([READ, READ]), &row([READ], E))),
+            missing(solver.include_row(&twice, &closed([PRINT]))),
             part([READ], RowTail::Closed)
         );
+
+        let ambient = solver.fresh_row();
+        solver.include_row(&twice, &ambient).unwrap();
+        assert_eq!(solver.resolve_row(&ambient).effects(), [READ]);
+
+        let r = solver.fresh_row();
+        solver
+            .include_row(&row([READ, READ], r.tail()), &row([READ], r.tail()))
+            .unwrap();
     }
 
     #[test]
@@ -1155,9 +1186,7 @@ mod tests {
         solver
             .include_row(&closed([PRINT, READ]), &ambient)
             .unwrap();
-        solver
-            .unify_rows(&ambient, &closed([PRINT, READ, READ]))
-            .unwrap();
+        solver.unify_rows(&ambient, &closed([PRINT, READ])).unwrap();
     }
 
     #[test]
@@ -1242,13 +1271,17 @@ mod tests {
     }
 
     #[test]
-    fn a_row_fits_inside_itself_with_more_effects_but_not_fewer() {
+    fn a_row_fits_inside_itself_with_more_effects() {
         let mut solver = Solver::default();
         let r = solver.fresh_row();
         solver.include_row(&r, &r.with_effects([READ])).unwrap();
         assert_eq!(solver.zonk_row(&r), r);
+        // Then `r` has the effect itself, and the callee lists it twice.
+        solver.include_row(&r.with_effects([READ]), &r).unwrap();
+        assert_eq!(solver.resolve_row(&r).effects(), [READ]);
+        let rigid = row([], E);
         assert_eq!(
-            missing(solver.include_row(&r.with_effects([READ]), &r)),
+            missing(solver.include_row(&rigid.with_effects([READ]), &rigid)),
             part([READ], RowTail::Closed)
         );
     }
@@ -1342,8 +1375,7 @@ mod tests {
     }
 
     fn fits((callee, callee_tail): Ground, (ambient, ambient_tail): Ground) -> bool {
-        callee[0] <= ambient[0]
-            && callee[1] <= ambient[1]
+        (0..2).all(|effect| callee[effect] == 0 || ambient[effect] > 0)
             && (callee_tail == RowTail::Closed || callee_tail == ambient_tail)
     }
 
@@ -1422,6 +1454,7 @@ mod tests {
                             .into_iter()
                             .max()
                             .unwrap()
+                            .min(1)
                     };
                     let tails: Vec<RowTail> = [E, F]
                         .into_iter()

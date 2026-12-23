@@ -386,10 +386,7 @@ impl Checker<'_> {
         let row = self.solver.zonk_row(&it.row);
         match one {
             OneOf::Effect(effect) => {
-                let count = |effects: &[EffectDefId]| {
-                    effects.iter().filter(|other| **other == effect).count()
-                };
-                count(row.effects()) > count(&part.handled)
+                row.effects().contains(&effect) && !part.handled.contains(&effect)
             }
             OneOf::Param(param) => row.tail() == RowTail::Param(param),
         }

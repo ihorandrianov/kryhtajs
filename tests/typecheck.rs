@@ -1184,7 +1184,7 @@ mod effects {
     }
 
     #[test]
-    fn a_row_cannot_contain_itself() {
+    fn one_parameter_can_go_to_functions_that_add_different_effects() {
         let traced = "fn traced<effect E>(f: fn() / E) / {Print, ..E} { perform Print!(1); f() }
                       fn swept<effect E>(f: fn() / E) / {Gc, ..E} { perform Gc!(); f() }";
         accepts(
@@ -1195,9 +1195,17 @@ mod effects {
             &format!("{traced} let f = |g: fn()| {{ traced(g); swept(g); }}; f(|| ())"),
             "() / {Print, Gc}",
         );
-        rejects(
+        // `g` can perform what the two functions perform, because an effect that
+        // a call lists twice needs to be around it once.
+        accepts(
             &format!("{traced} |g| {{ traced(g); swept(g); }}"),
-            &["E0282 ‹swept(g)› cannot tell this `Gc` from the effects of a parameter"],
+            "fn(fn() -> () / {Gc, .._}) -> () / {Print, Gc, .._}",
+        );
+        accepts(
+            &format!(
+                "{traced} let f = |g| {{ traced(g); swept(g); }}; f(|| ()); f(|| perform Print!(1));"
+            ),
+            "() / {Print, Gc}",
         );
     }
 
@@ -1667,12 +1675,13 @@ mod handles {
              }",
             &["E0401 ‹f()› `or` does not declare `..E`"],
         );
-        // `f` can use an effect of the same name that this handler is not for.
-        handle_rejects(
+        // The nearest handler catches every `perform` of `Fail`.
+        handle_accepts(
             "fn or(f: fn() -> i64 / {Fail, Fail}) -> i64 {
                  handle { f() } with { Fail!(why) -> 1 }
-             }",
-            &["E0401 ‹f()› `or` does not declare `Fail`"],
+             }
+             or(|| perform Fail!(\"a\"))",
+            "i64",
         );
     }
 
@@ -2414,30 +2423,41 @@ mod reports {
     }
 
     #[test]
-    fn a_row_that_lists_an_effect_twice_says_so() {
-        assert_eq!(
-            rendered(
-                "effect Get() -> i64;
-fn run() -> i64 / {Print} {
-    let state = handler {
-        Get!(k) -> |s| { perform Print!(s); k(s)(s) },
-        return(x) -> |s| x,
-    };
-    (handle { perform Print!(1); perform Get!() } with state)(4)
-}"
-            ),
-            r#"error[E0401]: missing effect `Print`
- --> job.vzl:7:5
-  |
-2 | fn run() -> i64 / {Print} {
-  |    --- declared here
-...
-7 |     (handle { perform Print!(1); perform Get!() } with state)(4)
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `run` declares `Print`, but the row of this lists it more often
-  |
-  = help: write the type of the handler or closure that this uses, with `Print` once in its row
-  = help: or change the signature to `fn run() -> i64 / {Print, Print}`, and those of its callers
-"#
+    fn an_effect_that_a_callee_lists_twice_is_declared_once() {
+        // The function that `handle` gives lists `Print` twice.
+        accepts(
+            "effect Get() -> i64;
+             fn run() -> i64 / {Print} {
+                 let state = handler {
+                     Get!(k) -> |s| { perform Print!(s); k(s)(s) },
+                     return(x) -> |s| x,
+                 };
+                 (handle { perform Print!(1); perform Get!() } with state)(4)
+             }
+             run()",
+            "i64 / {Print}",
+        );
+        accepts(
+            "effect Get() -> i64;
+             fn ask() -> i64 / {Get, Get} { perform Get!() + perform Get!() }
+             let once: fn() -> i64 / {Get} = ask;
+             handle { once() + ask() } with { Get!(k) -> k(2) }",
+            "i64",
+        );
+        rejects(
+            "effect Get() -> i64;
+             fn ask() -> i64 / {Get, Get} { perform Get!() }
+             fn run() -> i64 { ask() }",
+            &["E0401 ‹ask()› `run` does not declare `Get`"],
+        );
+        // Rows inside of a type are still equal or not.
+        rejects(
+            "effect Get();
+             fn ask() / {Get, Get} {}
+             let all: Vec<fn() / {Get}> = [ask]; let more: Vec<fn() / {Get, Get}> = all;",
+            &[
+                "E0308 ‹all› expected `Vec<fn() -> () / {Get, Get}>`, found `Vec<fn() -> () / {Get}>`",
+            ],
         );
     }
 

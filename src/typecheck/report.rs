@@ -322,7 +322,6 @@ impl Checker<'_> {
         if new.is_empty() {
             return;
         }
-        let repeats = new.repeats(&function.ambient);
         let RowPart { effects, param } = new;
 
         let shown = self.effect_names(&effects, param);
@@ -334,31 +333,20 @@ impl Checker<'_> {
         };
         let ambient = self.solver.resolve_row(&function.ambient);
         let diagnostic = match (function.kind, ambient.tail()) {
-            // An open row takes every effect, but only one parameter, and no
-            // effect next to a tail that is its own tail.
-            (_, RowTail::Var(_)) => match (param, self.solver.zonk_row(&ambient).tail()) {
-                (Some(_), RowTail::Param(own)) => {
-                    let own = list(&self.effect_names(&[], Some(own)));
-                    missing(format!(
-                        "this closure already performs {own}, and a row has one such part"
-                    ))
-                }
-                _ => Diagnostic::new(
-                    Code::AnnotationNeeded,
-                    "a type annotation is needed",
-                    span,
-                    format!("cannot tell this {shown} from the effects of a parameter"),
-                )
-                .with_help("write the type of the parameter, as in `|f: fn()| f()`"),
-            },
+            // An open row takes every effect, but only one parameter.
+            (_, RowTail::Var(_)) => {
+                let RowTail::Param(own) = self.solver.zonk_row(&ambient).tail() else {
+                    unreachable!("an open row refuses only a second parameter");
+                };
+                let own = list(&self.effect_names(&[], Some(own)));
+                missing(format!(
+                    "this closure already performs {own}, and a row has one such part"
+                ))
+            }
             (FunctionKind::Fn(name), _) => {
                 let text = self.text(name.id);
-                let label = if repeats {
-                    format!("`{text}` declares {shown}, but the row of this lists it more often")
-                } else {
-                    format!("`{text}` does not declare {shown}")
-                };
-                missing(label).with_label(name.span, "declared here")
+                missing(format!("`{text}` does not declare {shown}"))
+                    .with_label(name.span, "declared here")
             }
             (FunctionKind::Closure(reason), _) => {
                 let diagnostic = missing(format!("this closure must not perform {shown}"));
