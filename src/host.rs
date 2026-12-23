@@ -37,6 +37,9 @@ pub enum RunOutcome {
     /// The run is parked between steps: raise_memory_limit + continue,
     /// store a snapshot, or drop the runtime.
     OutOfMemory { live: u64, limit: u64 },
+    /// The host asked for a pause, and the run stopped between two slices:
+    /// `resume_paused` goes on, here or in a restored runtime.
+    Paused,
 }
 
 #[derive(Debug, Clone, PartialEq)]

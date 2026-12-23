@@ -1,40 +1,10 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+#[path = "common/storage.rs"]
+mod storage_double;
 
-use vuzol::{DurableStorage, HostValue, RunOutcome, Runtime, StorageError, StorageRef};
+use std::sync::atomic::Ordering;
 
-#[derive(Clone, Default)]
-struct MemoryStorage {
-    blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
-    reject_puts: Arc<AtomicBool>,
-}
-
-impl DurableStorage for MemoryStorage {
-    fn get(&self, key: &str) -> std::result::Result<Vec<u8>, StorageError> {
-        self.blobs
-            .lock()
-            .unwrap()
-            .get(key)
-            .cloned()
-            .ok_or_else(|| StorageError::new(format!("missing key {key}")))
-    }
-
-    fn put(&self, key: &str, value: &[u8]) -> std::result::Result<(), StorageError> {
-        if self.reject_puts.load(Ordering::Relaxed) {
-            return Err(StorageError::new("injected put failure"));
-        }
-        self.blobs
-            .lock()
-            .unwrap()
-            .insert(key.to_string(), value.to_vec());
-        Ok(())
-    }
-}
-
-fn shared(storage: MemoryStorage) -> StorageRef {
-    Arc::new(storage)
-}
+use storage_double::{MemoryStorage, shared};
+use vuzol::{HostValue, RunOutcome, Runtime};
 
 #[test]
 fn snapshot_effect_and_restore_use_configured_storage() {

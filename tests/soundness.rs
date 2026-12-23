@@ -3892,6 +3892,7 @@ fn finish(
             Ok(RunOutcome::Done(value)) => return End::Done(value),
             Ok(RunOutcome::OutOfFuel { .. } | RunOutcome::OutOfMemory { .. }) => return End::Spent,
             Ok(RunOutcome::Pending(calls)) => calls,
+            Ok(RunOutcome::Paused) => panic!("nothing asked for a pause\n{context}"),
             Err(fault) => return End::Fault(fault),
         };
         if generator.random.percent(4) {
