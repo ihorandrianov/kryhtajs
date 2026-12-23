@@ -43,8 +43,22 @@ impl GC {
         }
     }
 
+    /// A collector that takes over from one that saw `allocations_since` of the
+    /// `total` allocations after its last collection. `None` if that is more
+    /// than there were.
+    pub(crate) fn resumed(allocations_since: u64, total: u64) -> Option<Self> {
+        Some(Self {
+            alloc_snapshot: total.checked_sub(allocations_since)?,
+            ..Self::new()
+        })
+    }
+
     pub fn should_collect(&self, interpreter: &CEKH) -> bool {
-        interpreter.total_allocations() - self.alloc_snapshot > self.threshold
+        self.allocations_since(interpreter) > self.threshold
+    }
+
+    pub(crate) fn allocations_since(&self, interpreter: &CEKH) -> u64 {
+        interpreter.total_allocations() - self.alloc_snapshot
     }
 
     /// Frees everything that the machine and its fibers cannot reach. `held` has
@@ -64,6 +78,25 @@ impl GC {
         let exact = self.live_cost + interpreter.strings.pinned_bytes();
         let counters = interpreter.heap_counters();
         interpreter.heap.rebaseline(exact, &counters);
+    }
+
+    /// Whether the machine or its fibers can reach a slot that is free, which
+    /// happens only in a damaged snapshot. Frees nothing.
+    pub(crate) fn reaches_a_free_slot(
+        &mut self,
+        interpreter: &mut CEKH,
+        fibers: &[Fiber],
+        effects: &HashMap<StrId, EffectKind>,
+    ) -> bool {
+        self.mark(interpreter, fibers, effects, &[]);
+        // An array, because every arena has to be unmarked.
+        [
+            interpreter.objects.unmark(),
+            interpreter.envs.unmark(),
+            interpreter.conts.unmark(),
+            interpreter.handlers.unmark(),
+        ]
+        .contains(&true)
     }
 
     fn mark(
@@ -494,9 +527,13 @@ mod tests {
     fn a_collection_keeps_the_halt_frame_that_no_stack_needs() {
         let mut runtime = Runtime::new();
         runtime.eval("perform Fork!(|| 1); 2").unwrap();
-        let bytes = crate::snapshot::write_runtime(&runtime, &runtime.ready_queue);
-        let restored = Runtime::from_snapshot(&bytes).unwrap();
-        let conts = &restored.interpreter.conts;
+        runtime.gc.collect(
+            &mut runtime.interpreter,
+            &runtime.fibers,
+            &runtime.effects,
+            &[],
+        );
+        let conts = &runtime.interpreter.conts;
         assert!(
             !conts
                 .arena()

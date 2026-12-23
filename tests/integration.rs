@@ -511,7 +511,7 @@ fn test_snapshot_mid_resume_across_inner_handler() {
         let r = handle {
             let a = handle {
                 let x = perform Outer!();
-                if x == 1 { perform Snapshot!("__SNAP_PATH__"); }
+                if x == 1 { perform Snapshot!("__SNAP_PATH__"); perform Gc!(); }
                 x + perform Inner!()
             } with { Inner!(resume) -> resume(5) };
             a + 100

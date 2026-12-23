@@ -29,7 +29,8 @@ pub struct HeapCounters {
 pub struct HeapMeter {
     /// None = unlimited (default).
     pub limit: Option<u64>,
-    /// Exact live bytes computed by the last GC (pinned strings included).
+    /// Exact live bytes computed by the last GC (pinned strings included). After
+    /// a restore, the estimate that the snapshot has, until the next GC.
     pub live_at_gc: u64,
     snap: HeapCounters,
 }
@@ -67,8 +68,8 @@ impl HeapMeter {
         }
     }
 
-    pub fn rebaseline(&mut self, exact_live: u64, c: &HeapCounters) {
-        self.live_at_gc = exact_live;
+    pub fn rebaseline(&mut self, live: u64, c: &HeapCounters) {
+        self.live_at_gc = live;
         self.snap = *c;
     }
 }

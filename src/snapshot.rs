@@ -2185,7 +2185,10 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 17;
+pub const VERSION: u8 = 18;
+
+/// Leaves room to add up the counts of the four arenas and to go on counting.
+const MAX_ALLOCATIONS: u64 = u64::MAX / 8;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();
@@ -2216,14 +2219,21 @@ fn read_arena<T>(
         free_list.push(r.u32()?);
     }
     let allocations = r.u64()?;
-    Ok(Arena::from_parts(data, free_list, allocations))
+    if allocations > MAX_ALLOCATIONS {
+        return Err(JSError::Message(
+            "snapshot: allocation count out of range".to_string(),
+        ));
+    }
+    Arena::from_parts(data, free_list, allocations)
+        .ok_or_else(|| JSError::Message("snapshot: a free list does not fit its arena".to_string()))
 }
 
 /// Serialize the whole runtime: session state (strings/ast), the CEKH heap
-/// (objects/envs/conts/handlers), the fiber table, and scheduler
-/// bookkeeping. `current` is intentionally NOT serialized — a restored
-/// runtime always starts with no fiber selected; `select_next_fiber` picks
-/// one from the restored ready queue on the next `run_resumed`.
+/// (objects/envs/conts/handlers), the fiber table, scheduler bookkeeping, and
+/// the memory accounting: the limit, the heap estimate, and the allocations
+/// since the last collection. `current` is intentionally NOT serialized — a
+/// restored runtime always starts with no fiber selected; `select_next_fiber`
+/// picks one from the restored ready queue on the next `run_resumed`.
 ///
 /// `ready_override` lets a caller (e.g. the Snapshot! effect handler) put
 /// the performing fiber at the front of the queue in the snapshot without
@@ -2310,6 +2320,9 @@ pub fn write_runtime(rt: &Runtime, ready_override: &VecDeque<FiberId>) -> Vec<u8
         }
         None => w.bool_(false),
     }
+    let counters = rt.interpreter.heap_counters();
+    w.u64(rt.interpreter.heap.estimate(&counters));
+    w.u64(rt.gc.allocations_since(&rt.interpreter));
 
     w.finish()
 }
@@ -2462,11 +2475,18 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         ));
     }
     let memory_limit = if r.bool_()? { Some(r.u64()?) } else { None };
+    let heap_estimate = r.u64()?;
+    if i64::try_from(heap_estimate).is_err() {
+        return Err(JSError::Message(
+            "snapshot: heap estimate out of range".to_string(),
+        ));
+    }
+    let allocations_since = r.u64()?;
 
     let mut heap = crate::heap::HeapMeter::new();
     heap.limit = memory_limit;
 
-    let interpreter = CEKH {
+    let mut interpreter = CEKH {
         control,
         env,
         cont,
@@ -2482,14 +2502,30 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         growth_bytes: 0,
     };
 
-    let mut rt = Runtime {
+    // The counters of the strings and the entries start anew, but an estimate
+    // only uses what a counter gained since the baseline. So with the saved
+    // estimate as the baseline, all later ones are as if nothing had happened.
+    let counters = interpreter.heap_counters();
+    interpreter.heap.rebaseline(heap_estimate, &counters);
+    let Some(mut gc) = GC::resumed(allocations_since, interpreter.total_allocations()) else {
+        return Err(JSError::Message(
+            "snapshot: more allocations since the last collection than in total".to_string(),
+        ));
+    };
+    if gc.reaches_a_free_slot(&mut interpreter, &fibers, &effects) {
+        return Err(JSError::Message(
+            "snapshot: a free list has a slot that is in use".to_string(),
+        ));
+    }
+
+    Ok(Runtime {
         interpreter,
         fibers,
         ready_queue,
         current: None,
         next_fiber_id,
         join_waiters,
-        gc: GC::new(),
+        gc,
         ast,
         effects,
         // A restored runtime never inherits log mode — LogMode is runtime-local.
@@ -2500,22 +2536,7 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         meters: Meters::from_slots(meter_slots),
         quantum,
         steps_total,
-    };
-    // Derived accounting (live_at_gc, counter snapshots) is not serialized:
-    // one collection establishes the exact baseline and re-primes the GC
-    // threshold. Sweeping garbage the snapshot carried is semantically
-    // invisible — no program-observable state depends on mark/free-list
-    // internals.
-    let Runtime {
-        gc,
-        interpreter,
-        fibers,
-        effects,
-        ..
-    } = &mut rt;
-    gc.collect(interpreter, fibers, effects, &[]);
-
-    Ok(rt)
+    })
 }
 
 #[cfg(test)]
@@ -3679,19 +3700,82 @@ mod tests {
     }
 
     #[test]
+    fn an_arena_with_a_wrong_free_list_or_count_is_rejected() {
+        let read = |free_list: &[u32], allocations: u64| {
+            let mut w = ByteWriter::new();
+            w.u32(2);
+            w.u32(70);
+            w.u32(71);
+            w.u32(free_list.len() as u32);
+            for &index in free_list {
+                w.u32(index);
+            }
+            w.u64(allocations);
+            read_arena(&mut ByteReader::new(&w.finish()), |r| r.u32()).is_ok()
+        };
+        assert!(read(&[1, 0], 2));
+        assert!(!read(&[2], 2), "there is no such slot");
+        assert!(!read(&[1, 1], 2), "two values would share the slot");
+        assert!(!read(&[], u64::MAX), "the next allocation would overflow");
+    }
+
+    #[test]
+    fn a_free_list_with_a_slot_in_use_is_rejected() {
+        let mut rt = Runtime::new();
+        let envs = rt.interpreter.envs.arena();
+        let top_level = rt.interpreter.envs.top_level();
+        let forged = Arena::from_parts(
+            envs.slots().to_vec(),
+            vec![top_level.index() as u32],
+            envs.allocations(),
+        );
+        rt.interpreter.envs = EnvArena::from_arena(forged.unwrap(), top_level).unwrap();
+        let bytes = write_runtime(&rt, &rt.ready_queue);
+        let Err(err) = read_runtime(&bytes) else {
+            panic!("the next frame would replace the top level and be its own parent");
+        };
+        assert!(err.to_string().contains("in use"), "{err}");
+    }
+
+    #[test]
+    fn crafted_memory_accounting_is_rejected() {
+        let rt = Runtime::new();
+        let bytes = write_runtime(&rt, &rt.ready_queue);
+        // The last two fields of a snapshot.
+        let refusal = |heap_estimate: u64, allocations_since: u64| {
+            let mut bytes = bytes[..bytes.len() - 16].to_vec();
+            bytes.extend_from_slice(&heap_estimate.to_le_bytes());
+            bytes.extend_from_slice(&allocations_since.to_le_bytes());
+            read_runtime(&bytes).err().map(|err| err.to_string())
+        };
+        let largest = i64::MAX as u64;
+        let total = rt.interpreter.total_allocations();
+        assert_eq!(refusal(largest, total), None);
+        for estimate in [largest + 1, u64::MAX] {
+            let err = refusal(estimate, total).unwrap();
+            assert!(err.contains("heap estimate out of range"), "{err}");
+        }
+        for since in [total + 1, u64::MAX] {
+            let err = refusal(largest, since).unwrap();
+            assert!(err.contains("more allocations since"), "{err}");
+        }
+    }
+
+    #[test]
     fn crafted_empty_meter_section_is_rejected() {
-        // A fresh runtime's snapshot ends with a fixed 23-byte tail:
+        // A fresh runtime's snapshot ends with a fixed 39-byte tail:
         // meters (u32 count = 1, one {None, None} meter = 2 bool bytes),
-        // then u64 steps_total, u64 quantum, and the memory-limit presence
-        // bool (false — no limit set). Splice the meter section down to a
-        // bare zero count to hit the emptiness guard.
+        // then u64 steps_total, u64 quantum, the memory-limit presence
+        // bool (false — no limit set), u64 heap estimate, and u64
+        // allocations since the last collection. Splice the meter section
+        // down to a bare zero count to hit the emptiness guard.
         let rt = Runtime::new();
         let bytes = write_runtime(&rt, &rt.ready_queue.clone());
         let n = bytes.len();
         let mut forged = Vec::with_capacity(n - 2);
-        forged.extend_from_slice(&bytes[..n - 23]);
+        forged.extend_from_slice(&bytes[..n - 39]);
         forged.extend_from_slice(&0u32.to_le_bytes());
-        forged.extend_from_slice(&bytes[n - 17..]);
+        forged.extend_from_slice(&bytes[n - 33..]);
         let Err(err) = read_runtime(&forged) else {
             panic!("empty meter section must be rejected");
         };
@@ -3699,15 +3783,17 @@ mod tests {
     }
 
     #[test]
-    fn crafted_dangling_env_id_does_not_panic_on_restore() {
-        // Restore must not panic: the restore-time GC walks the graph and
-        // must tolerate dangling ids. Ok or Err are both acceptable here;
-        // aborting the process is not.
+    fn crafted_dangling_env_id_does_not_panic_in_a_collection() {
+        // A collection walks the graph and must tolerate dangling ids. Ok or
+        // Err are both acceptable here; aborting the process is not.
         let mut rt = Runtime::new();
         rt.interpreter.env = crate::env::EnvId::new(9999);
         let ready = rt.ready_queue.clone();
         let bytes = write_runtime(&rt, &ready);
-        let _ = read_runtime(&bytes);
+        if let Ok(mut rt) = read_runtime(&bytes) {
+            rt.gc
+                .collect(&mut rt.interpreter, &rt.fibers, &rt.effects, &[]);
+        }
     }
 
     #[test]
@@ -3753,5 +3839,56 @@ mod tests {
         rt2.add_fuel(100).unwrap();
         let outcome = rt2.run_resumed().unwrap();
         assert!(matches!(outcome, RunOutcome::OutOfFuel { .. }));
+    }
+
+    const GROWING: &str = "
+        host effect Ask(n: i64) -> i64;
+        let kept: Vec<(i64, i64)> = [];
+        fn grow() -> () / {Ask} {
+            let mut i = 0;
+            while true {
+                let n = perform Ask!(i);
+                let mut j = 0;
+                while j < 50 { kept.push((n, j)); j = j + 1; }
+                i = i + 1;
+            }
+        }
+        perform Fork!(grow);
+        grow();";
+
+    /// The steps and the live size at which the run is out of memory.
+    ///
+    /// Wrong accounting shows only with two fibers, because memory pressure moves
+    /// their turns. With a limit of 60,000, a lost count of allocations does not
+    /// show.
+    fn runs_out_at(restore: bool) -> (u64, u64) {
+        use crate::host::RunOutcome;
+
+        let mut rt = Runtime::new();
+        rt.grant("Ask").unwrap();
+        rt.set_quantum(50).unwrap();
+        rt.set_memory_limit(Some(86_000)).unwrap();
+        let mut outcome = rt.eval_hosted(GROWING).unwrap();
+        loop {
+            match outcome {
+                RunOutcome::Pending(calls) => {
+                    if restore {
+                        let bytes = write_runtime(&rt, &rt.ready_queue);
+                        rt = Runtime::from_snapshot(&bytes).unwrap();
+                    }
+                    for call in &calls {
+                        rt.resume_with(call.id, HostValue::Int(1)).unwrap();
+                    }
+                    outcome = rt.run_hosted_continue().unwrap();
+                }
+                RunOutcome::OutOfMemory { live, .. } => return (rt.steps_total, live),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_restore_does_not_move_the_memory_limit() {
+        assert_eq!(runs_out_at(true), runs_out_at(false));
     }
 }

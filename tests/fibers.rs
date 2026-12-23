@@ -118,7 +118,8 @@ fn a_fork_with_that_waits_for_its_fuel_survives_a_snapshot() {
     let outcome = runtime
         .eval_hosted(
             "host effect Ask() -> i64;
-             let f = perform ForkWith!(|| { while true {} }, ForkOptions { fuel: Option::Some(perform Ask!()) });
+             let fuel = || { let fuel = perform Ask!(); perform Gc!(); Option::Some(fuel) };
+             let f = perform ForkWith!(|| { while true {} }, ForkOptions { fuel: fuel() });
              perform Join!(f)",
         )
         .unwrap();

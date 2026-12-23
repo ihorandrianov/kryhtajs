@@ -178,6 +178,23 @@ fn an_idle_snapshot_keeps_the_top_level_scope() {
 }
 
 #[test]
+fn a_restored_idle_runtime_survives_a_collection() {
+    let mut rt = Runtime::new();
+    rt.set_fuel(Some(100_000)).unwrap();
+    rt.eval("let one = 1; perform Fork!(|| 1);").unwrap();
+    let mut restored = Runtime::from_snapshot(&write_runtime(&rt, &rt.ready_queue)).unwrap();
+    let nested = restored
+        .eval(
+            "fn nest(depth: i64) -> i64 / {Gc} {
+                 if depth == 0 { perform Gc!(); 0 } else { one + nest(depth - 1) }
+             }
+             nest(200)",
+        )
+        .unwrap();
+    assert_eq!(nested, JSValue::Int(200));
+}
+
+#[test]
 fn a_snapshot_between_two_lets_resumes_in_the_right_scope() {
     let mut rt = Runtime::new();
     rt.grant("Ask").unwrap();
@@ -235,8 +252,8 @@ fn the_memory_estimate_covers_the_bindings_of_a_frame() {
         .interpreter
         .heap
         .estimate(&rt.interpreter.heap_counters());
-    let collected = Runtime::from_snapshot(&write_runtime(&rt, &rt.ready_queue)).unwrap();
-    let exact = collected.interpreter.heap.live_at_gc;
+    rt.eval("perform Gc!()").unwrap();
+    let exact = rt.interpreter.heap.live_at_gc;
     assert!(
         exact <= estimate,
         "{exact} live bytes, estimated {estimate}"
