@@ -2414,6 +2414,35 @@ mod reports {
     }
 
     #[test]
+    #[ignore = "the next commit"]
+    fn a_row_that_lists_an_effect_twice_says_so() {
+        assert_eq!(
+            rendered(
+                "effect Get() -> i64;
+fn run() -> i64 / {Print} {
+    let state = handler {
+        Get!(k) -> |s| { perform Print!(s); k(s)(s) },
+        return(x) -> |s| x,
+    };
+    (handle { perform Print!(1); perform Get!() } with state)(4)
+}"
+            ),
+            r#"error[E0401]: missing effect `Print`
+ --> job.vzl:7:5
+  |
+2 | fn run() -> i64 / {Print} {
+  |    --- declared here
+...
+7 |     (handle { perform Print!(1); perform Get!() } with state)(4)
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `run` declares `Print`, but the row of this lists it more often
+  |
+  = help: write the type of the handler or closure that this uses, with `Print` once in its row
+  = help: or change the signature to `fn run() -> i64 / {Print, Print}`, and those of its callers
+"#
+        );
+    }
+
+    #[test]
     fn a_dropped_value_comes_with_help() {
         let error = rendered("fn total(a: i64) -> i64 {\n    a + 1;\n}");
         assert!(error.contains("help: remove the last `;`"), "{error}");
