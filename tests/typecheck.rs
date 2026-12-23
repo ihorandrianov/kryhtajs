@@ -1631,6 +1631,21 @@ mod handles {
     }
 
     #[test]
+    #[ignore = "the next commit"]
+    fn a_resume_does_not_perform_what_is_handled_around_its_call() {
+        // A call under another handler for `Get` does not make the resume
+        // perform `Get`.
+        handle_accepts(
+            "let ks = [];
+             handle { perform Get!() } with { Get!(resume) -> { ks.push(resume); 0 } };
+             let again = || handle { ks[0](1) + perform Get!() } with { Get!(resume) -> resume(1) };
+             fn pure() -> i64 { ks[0](1) }
+             (again(), pure())",
+            "(i64, i64)",
+        );
+    }
+
+    #[test]
     fn a_handle_leaves_the_row_of_a_function_that_it_calls() {
         handle_accepts(
             "fn or<T, effect E>(f: fn() -> T / {Fail, ..E}, other: T) -> T / E {
@@ -1898,6 +1913,21 @@ mod handler_values {
              let log = handle { perform Print!(1); twice(); \"a\" } with state;
              (run(1), log(2))",
             "((i64, i64), (str, i64)) / {Print}",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_caller_adds_nothing_to_the_result_of_a_handler() {
+        // The function that a `handle` returns performs what the parts of the
+        // `handle` do, and no caller adds to that.
+        handler_accepts(
+            "let state = handler { Get!(resume) -> |s| resume(s)(s), return(x) -> |s| x };
+             let run = handle { perform Get!() } with state;
+             fn log() -> i64 / {Print} { run(1) }
+             fn pure() -> i64 { run(1) }
+             pure()",
+            "i64",
         );
     }
 
