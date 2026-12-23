@@ -351,7 +351,7 @@ fn make_counter(start: i64) -> fn() -> i64 {
     }
 }
 
-let square = |x| x * x;
+let square = |x: i64| x * x;
 let halve = |x: i64| -> i64 { x / 2 };
 let counter = make_counter(10);
 
@@ -785,7 +785,8 @@ faults the fiber at the `perform`. The function passed to `Fork!` or
 `ForkWith!` must declare no parameters.
 
 A language handler with the same effect name takes precedence over the
-runtime implementation.
+runtime implementation. `vuzol --check` takes such a handler only for `Gc!`
+and `Snapshot!`.
 
 ## Durable execution
 
@@ -865,8 +866,8 @@ deterministic and auditable.
 ## Types
 
 A program can state its types. `vuzol --check` holds the program to them, and
-a run ignores them. The check reports `handle`, `handler`, `Fork`,
-`ForkWith`, `Join`, and `effect` as not supported yet.
+a run ignores them. The check reports `Fork`, `ForkWith`, `Join`, and the
+type `Fiber<T>` as not supported yet.
 
 ```vuzol
 fn twice<T, effect E>(value: T, f: fn(T) -> T / E) -> T / E {
@@ -891,7 +892,9 @@ A type is one of:
   value
 - a tuple type such as `(i64, str)` or `(i64,)`
 - a function type such as `fn(i64, str) -> bool / {Print}`
-- `Handler<In, Out, {Handled}, Residual>`, the type of a handler
+- `Handler<In, Out, {Handled}, Residual>`, the type of a handler that takes
+  the value `In` of a block, makes an `Out` of it, handles the effects
+  `{Handled}`, and leaves the effects `Residual`
 
 An effect row follows the `/` after a result type. `{Print, Read}` lists
 effects, `{Print, ..E}` adds the effects of a parameter `E`, and `E` alone is
@@ -919,6 +922,39 @@ The check holds structs, enums, and maps to these rules:
   `Option<str>`. A struct with a `mut` field has one type everywhere, because
   one use can write what another reads.
 
+It holds effects and handlers to these rules:
+
+- A function performs only what its row lists.
+- The program handles every effect that it declares with `effect`. It can leave
+  a `host effect` to the host.
+- The clauses of a `handle` have one type, which is the type of the `handle`.
+  Without a `return` clause the block has that type too.
+- A `handle` performs what its clauses perform, and what its block performs
+  besides the effects of the clauses. So does `resume`, which runs the rest of
+  the block. A program can store a `resume` and call it anywhere that allows
+  those effects.
+- `return`, `break`, and `continue` cannot leave a `handle` or a `handler`. A
+  `resume` can run when the function or the loop around it has ended.
+- `handle { .. } with h` takes a block that performs only the effects
+  `{Handled}` and `Residual` of `h`, even where more effects are allowed.
+
+This handler passes a state along. Each clause evaluates to a function of the
+state:
+
+```vuzol
+effect Next() -> i64;
+
+fn count<T, effect E>(body: fn() -> T / {Next, ..E}) -> T / E {
+    let counter = handler {
+        Next!(resume) -> |n| resume(n)(n + 1),
+        return(value) -> |n| value,
+    };
+    (handle { body() } with counter)(0)
+}
+
+count(|| [perform Next!(), perform Next!(), perform Next!()])
+```
+
 ## Current stability caveats
 
 Before treating source or snapshots as a long-term public contract, account
@@ -927,7 +963,7 @@ for these `0.1` limitations:
 - Source semantics and public Rust APIs are not frozen.
 - Snapshot and replay formats are versioned but do not yet have migrations.
 - Types, effect rows, and `mut` are checked only by `vuzol --check`, and it does
-  not cover the whole language yet.
+  not cover fibers yet.
 - String escapes are retained rather than decoded.
 - There are no modules, imports, or string interpolation, and a program cannot
   define methods.
