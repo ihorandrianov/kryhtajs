@@ -56,6 +56,8 @@ pub enum Code {
     ReservedName,
     /// The program performs an effect outside of every handler for it.
     UnhandledEffect,
+    /// The program needs a host effect that the host did not grant.
+    NotGranted,
     UnknownType,
     DuplicateInPattern,
     UnknownName,
@@ -125,6 +127,7 @@ impl Code {
             | Code::WrongDeclaration
             | Code::ReservedName
             | Code::UnhandledEffect
+            | Code::NotGranted
             | Code::UnknownType
             | Code::DuplicateInPattern
             | Code::UnknownName
@@ -175,6 +178,7 @@ impl fmt::Display for Code {
             Code::ReservedName => "E0410",
             Code::UnhandledEffect => "E0411",
             Code::UnknownType => "E0412",
+            Code::NotGranted => "E0413",
             Code::DuplicateInPattern => "E0416",
             Code::UnknownName => "E0425",
             Code::Redeclaration => "E0428",
@@ -259,6 +263,64 @@ impl Diagnostic {
             out.push_str(&format!("{margin} = help: {help}\n"));
         }
         out
+    }
+}
+
+/// How many diagnostics [`render_all`] shows.
+const MAX_SHOWN: usize = 50;
+
+/// The diagnostics as text for a terminal. Of very many it shows the first ones.
+pub fn render_all(diagnostics: &[Diagnostic], file_name: &str, source: &str) -> String {
+    let shown = diagnostics.iter().take(MAX_SHOWN);
+    let mut out = shown
+        .map(|diagnostic| diagnostic.render(file_name, source))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if diagnostics.len() > MAX_SHOWN {
+        out.push_str(&format!(
+            "\nand {} more errors\n",
+            diagnostics.len() - MAX_SHOWN
+        ));
+    }
+    out
+}
+
+/// Why the checker refused a program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejection {
+    source: String,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl Rejection {
+    pub(crate) fn new(source: &str, diagnostics: Vec<Diagnostic>) -> Self {
+        debug_assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.severity() == Severity::Error),
+            "a program is refused for an error"
+        );
+        Self {
+            source: source.to_string(),
+            diagnostics,
+        }
+    }
+
+    /// In the order of the source. At least one is an error.
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+
+    /// The text for a terminal. `file_name` is where the program came from.
+    pub fn render(&self, file_name: &str) -> String {
+        render_all(&self.diagnostics, file_name, &self.source)
+    }
+}
+
+/// An embedder that knows the name of the file calls [`Rejection::render`].
+impl fmt::Display for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.render("<program>").trim_end())
     }
 }
 

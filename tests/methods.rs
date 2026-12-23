@@ -58,30 +58,6 @@ fn len_of_a_string_counts_characters() {
 }
 
 #[test]
-fn a_method_call_faults_on_a_wrong_name_or_argument_count() {
-    assert_faults(&[
-        ("[1].pop()", "array has no method `pop`"),
-        ("[1].length()", "array has no method `length`"),
-        ("\"a\".push(\"b\")", "string has no method `push`"),
-        ("let n = 5; n.len()", "i64 has no method `len`"),
-        ("(1, 2).len()", "tuple has no method `len`"),
-        ("[1].push()", "`push` takes 1 argument, got 0"),
-        ("[1].push(1, 2)", "`push` takes 1 argument, got 2"),
-        ("[1].len(1)", "`len` takes 0 arguments, got 1"),
-    ]);
-}
-
-#[test]
-fn a_method_is_not_a_field() {
-    assert_faults(&[
-        ("[1].length", "array has no field `length`"),
-        ("\"abc\".length", "string has no field `length`"),
-        ("[1].len", "array has no field `len`"),
-        ("[1].push", "array has no field `push`"),
-    ]);
-}
-
-#[test]
 fn a_call_on_a_struct_calls_the_function_in_its_field() {
     assert_values(&[
         (
@@ -95,16 +71,6 @@ fn a_call_on_a_struct_calls_the_function_in_its_field() {
         (
             "struct S { f: fn(i64, i64) -> i64 } let s = S { f: |a, b| a - b }; s.f(5, 3)",
             JSValue::Int(2),
-        ),
-    ]);
-    assert_faults(&[
-        (
-            "struct S { a: i64 } let s = S { a: 1 }; s.f(1)",
-            "`S` has no field `f`",
-        ),
-        (
-            "struct S { a: i64 } let s = S { a: 1 }; s.a(1)",
-            "TypeError: not a function",
         ),
     ]);
 }
@@ -146,28 +112,6 @@ fn equality_compares_primitives_and_tuples_of_them() {
             JSValue::Bool(true),
         ),
         ("(1, true) != (1, false)", JSValue::Bool(true)),
-    ]);
-    assert_faults(&[
-        ("[1] == [1]", "cannot compare array with array"),
-        ("let a = [1]; a != a", "cannot compare array with array"),
-        (
-            "let f = || 1; f == f",
-            "cannot compare function with function",
-        ),
-        (
-            "Math::floor == Math::floor",
-            "cannot compare function with function",
-        ),
-        (
-            "effect A() -> i64; let h = handler { A!(k) -> k(1) }; h == h",
-            "cannot compare handler with handler",
-        ),
-        (
-            "let m = Map::new(); m == m",
-            "cannot compare map with map",
-        ),
-        // The first elements differ, and the arrays are still looked at.
-        ("(1, [1]) == (2, [1])", "cannot compare array with array"),
     ]);
 }
 

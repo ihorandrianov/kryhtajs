@@ -1,6 +1,9 @@
 //! Structs and enums: declarations, values, patterns, equality, and how they
 //! cross garbage collection and snapshots.
 
+mod common;
+
+use common::rejection;
 use vuzol::{HostValue, JSValue, RunOutcome, Runtime};
 
 fn eval(source: &str) -> JSValue {
@@ -43,12 +46,6 @@ const SHAPES: &str = "
     struct Node { id: i64, mut next: Option<Node> }
 ";
 
-fn assert_faults(cases: &[(&str, &str)]) {
-    for (source, expected) in cases {
-        assert_eq!(fault(source), *expected, "{source}");
-    }
-}
-
 #[test]
 fn a_program_declares_structs_and_enums() {
     for source in [
@@ -63,63 +60,12 @@ fn a_program_declares_structs_and_enums() {
 }
 
 #[test]
-fn a_wrong_declaration_is_refused_where_it_stands() {
-    assert_faults(&[
-        (
-            "struct A {}\nenum A {}",
-            "SyntaxError: the type `A` is already declared at 2:6",
-        ),
-        (
-            "struct Option {}",
-            "SyntaxError: the type `Option` is already declared at 1:8",
-        ),
-        (
-            "struct Vec {}",
-            "SyntaxError: `Vec` is a built-in name at 1:8",
-        ),
-        (
-            "enum i64 {}",
-            "SyntaxError: `i64` is a built-in name at 1:6",
-        ),
-        (
-            "struct Math {}",
-            "SyntaxError: `Math` is a built-in name at 1:8",
-        ),
-        (
-            "struct _ {}",
-            "SyntaxError: `_` cannot name a type, an effect, a variant or a field at 1:8",
-        ),
-        (
-            "struct A { x: i64, x: str }",
-            "SyntaxError: the field `x` is already declared at 1:20",
-        ),
-        (
-            "enum A { B, C, B(i64) }",
-            "SyntaxError: the variant `B` is already declared at 1:16",
-        ),
-        (
-            "enum A { B { x: i64, x: i64 } }",
-            "SyntaxError: the field `x` is already declared at 1:22",
-        ),
-        (
-            "enum A { B { mut x: i64 } }",
-            "SyntaxError: the field `x` of an enum variant cannot be `mut` at 1:18",
-        ),
-        (
-            "enum A { B() }",
-            "SyntaxError: a variant without values has no parentheses at 1:11",
-        ),
-    ]);
-}
-
-#[test]
 fn a_type_name_is_taken_for_the_life_of_a_runtime() {
     let mut runtime = Runtime::new();
     runtime.eval("struct A {}").unwrap();
-    let error = runtime.eval("enum A {}").unwrap_err();
     assert_eq!(
-        error.to_string(),
-        "SyntaxError: the type `A` is already declared at 1:6"
+        rejection(&mut runtime, "enum A {}"),
+        "an earlier program already declares `A`"
     );
 }
 
@@ -143,11 +89,10 @@ fn a_snapshot_carries_the_declared_types() {
         .unwrap();
     let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
     let mut restored = Runtime::from_snapshot(&bytes).unwrap();
-    assert_eq!(restored.interpreter.types, runtime.interpreter.types);
-    let error = restored.eval("struct B {}").unwrap_err();
+    assert_eq!(restored.interpreter.types(), runtime.interpreter.types());
     assert_eq!(
-        error.to_string(),
-        "SyntaxError: the type `B` is already declared at 1:8"
+        rejection(&mut restored, "struct B {}"),
+        "an earlier program already declares `B`"
     );
 }
 
@@ -190,26 +135,7 @@ fn field_values_run_in_source_order() {
 }
 
 #[test]
-fn a_struct_literal_gives_every_field_once() {
-    for (source, expected) in [
-        ("Pt { x: 1 }", "unknown type `Pt`"),
-        ("Point { x: 1 }", "`Point` needs its field `y`"),
-        ("Point {}", "`Point` needs its field `x`"),
-        ("Point { x: 1, x: 2, y: 3 }", "the field `x` is given twice"),
-        ("Point { x: 1, y: 2, z: 3 }", "`Point` has no field `z`"),
-        (
-            "Shape { x: 1 }",
-            "`Shape` is an enum, name one of its variants",
-        ),
-        (
-            "Point::Origin { x: 1 }",
-            "`Point` is a struct and has no variants",
-        ),
-        // The shape is wrong before any field runs.
-        ("Point { x: 1 / 0 }", "`Point` needs its field `y`"),
-    ] {
-        assert_eq!(fault(&format!("{SHAPES} {source}")), expected, "{source}");
-    }
+fn a_struct_literal_takes_no_rest() {
     let message = fault("struct P { x: i64 } let p = P { x: 1 }; P { ..p }");
     assert!(
         message.starts_with("SyntaxError: a struct literal gives every field"),
@@ -247,35 +173,6 @@ fn a_variant_is_constructed_on_the_spot() {
             ),
         ],
     );
-    for (source, expected) in [
-        ("Shape::Oval", "`Shape` has no variant `Oval`"),
-        ("Shape::Oval(1)", "`Shape` has no variant `Oval`"),
-        ("Shape::Oval { r: 1 }", "`Shape` has no variant `Oval`"),
-        (
-            "Shape::Circle",
-            "`Shape::Circle` is written `Shape::Circle(..)`",
-        ),
-        (
-            "Shape::Circle { r: 1 }",
-            "`Shape::Circle` is written `Shape::Circle(..)`",
-        ),
-        (
-            "Shape::Rect",
-            "`Shape::Rect` is written `Shape::Rect { .. }`",
-        ),
-        (
-            "Shape::Rect(1, 2)",
-            "`Shape::Rect` is written `Shape::Rect { .. }`",
-        ),
-        ("Shape::Dot()", "`Shape::Dot` holds no values"),
-        ("Shape::Dot {}", "`Shape::Dot` holds no values"),
-        ("Shape::Line(1)", "`Shape::Line` takes 2 arguments, got 1"),
-        ("Shape::Rect { w: 1 }", "`Shape::Rect` needs its field `h`"),
-        ("Point::Dot", "`Point` is a struct and has no variants"),
-        ("Nothing::Dot", "unknown path `Nothing::Dot`"),
-    ] {
-        assert_eq!(fault(&format!("{SHAPES} {source}")), expected, "{source}");
-    }
 }
 
 #[test]
@@ -298,23 +195,6 @@ fn a_field_is_written_only_if_it_is_mut() {
             ),
         ],
     );
-    for (source, expected) in [
-        (
-            "let c = Counter { name: \"a\", count: 1 }; c.name = \"b\";",
-            "the field `name` of `Counter` is not `mut`",
-        ),
-        (
-            "let c = Counter { name: \"a\", count: 1 }; c.size = 1;",
-            "`Counter` has no field `size`",
-        ),
-        (
-            "let c = Counter { name: \"a\", count: 1 }; c.size",
-            "`Counter` has no field `size`",
-        ),
-        ("Shape::Circle(1).r", "enum has no field `r`"),
-    ] {
-        assert_eq!(fault(&format!("{SHAPES} {source}")), expected, "{source}");
-    }
 }
 
 #[test]
@@ -326,16 +206,6 @@ fn a_function_in_a_field_is_called_through_it() {
             JSValue::Int(2),
         )],
     );
-    assert_faults(&[
-        (
-            "struct Ops { n: i64 } Ops { n: 1 }.f(1)",
-            "`Ops` has no field `f`",
-        ),
-        (
-            "struct Ops { n: i64 } Ops { n: 1 }.n(1)",
-            "TypeError: not a function",
-        ),
-    ]);
 }
 
 #[test]
@@ -361,46 +231,6 @@ fn a_struct_pattern_takes_fields_by_name() {
             ),
         ],
     );
-    for (source, expected) in [
-        (
-            "match (Point { x: 1, y: 2 }) { Pt { .. } => 1 }",
-            "unknown type `Pt`",
-        ),
-        (
-            "match (Point { x: 1, y: 2 }) { Point { x } => x }",
-            "`Point` needs its field `y`",
-        ),
-        (
-            "match (Point { x: 1, y: 2 }) { Point { z, .. } => z }",
-            "`Point` has no field `z`",
-        ),
-        (
-            "match (Point { x: 1, y: 2 }) { Point { x, x: 1, .. } => x }",
-            "the field `x` is given twice",
-        ),
-        (
-            "match Shape::Dot { Shape::Oval => 1 }",
-            "`Shape` has no variant `Oval`",
-        ),
-        (
-            "match Shape::Dot { Shape::Circle => 1 }",
-            "`Shape::Circle` is written `Shape::Circle(..)`",
-        ),
-        (
-            "match Shape::Dot { Shape::Dot { .. } => 1 }",
-            "`Shape::Dot` holds no values",
-        ),
-        (
-            "match Shape::Dot { Shape::Line(a) => 1 }",
-            "`Shape::Line` takes 2 arguments, got 1",
-        ),
-        (
-            "match Shape::Dot { Shape::Circle(r) => r }",
-            "no match arm matched enum",
-        ),
-    ] {
-        assert_eq!(fault(&format!("{SHAPES} {source}")), expected, "{source}");
-    }
     for (source, expected) in [
         (
             "match 1 { Some(x) => x }",
@@ -444,26 +274,6 @@ fn equality_compares_structs_and_enums_by_content() {
             ),
         ],
     );
-    for (source, expected) in [
-        (
-            "Point { x: 1, y: 2 } == Shape::Dot",
-            "cannot compare struct with enum",
-        ),
-        (
-            "Shape::Dot == Option::None",
-            "cannot compare `Shape` with `Option`",
-        ),
-        (
-            "Option::Some([1]) == Option::Some([1])",
-            "cannot compare array with array",
-        ),
-        (
-            "Option::Some(|| 1) == Option::Some(|| 1)",
-            "cannot compare function with function",
-        ),
-    ] {
-        assert_eq!(fault(&format!("{SHAPES} {source}")), expected, "{source}");
-    }
 }
 
 #[test]

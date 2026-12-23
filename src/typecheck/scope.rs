@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use crate::env::TopLevelDepth;
 use crate::span::Span;
 use crate::string_pool::StrId;
 use crate::types::{RowParamId, Scheme, TypeParamId};
@@ -40,11 +41,29 @@ impl Binding {
         }
     }
 
+    pub(super) fn of_earlier_program(scheme: Scheme, kind: BindingKind) -> Self {
+        Self {
+            scheme,
+            kind,
+            declared: None,
+            params: vec![],
+        }
+    }
+
     /// Drops what refers to the text of the program that declared it.
     pub(super) fn forget_program(&mut self) {
         self.declared = None;
         self.params.clear();
     }
+}
+
+/// A binding of the top level, which later programs see too.
+#[derive(Debug, Clone)]
+pub(super) struct Global {
+    pub(super) name: StrId,
+    pub(super) binding: Binding,
+    /// The frame that the machine makes for it.
+    pub(super) frame: TopLevelDepth,
 }
 
 /// What the name of a generic parameter stands for.
@@ -73,19 +92,15 @@ pub(super) struct UnknownName {
 }
 
 impl Scopes {
-    pub(super) fn new(globals: HashMap<StrId, Binding>) -> Self {
+    /// Of two globals with one name, the later one is in scope.
+    pub(super) fn new(globals: &[Global]) -> Self {
+        let bindings = globals
+            .iter()
+            .map(|global| (global.name, global.binding.clone()));
         Self(vec![Scope {
-            bindings: globals,
+            bindings: bindings.collect(),
             later: HashMap::new(),
         }])
-    }
-
-    pub(super) fn into_globals(self) -> HashMap<StrId, Binding> {
-        debug_assert_eq!(self.0.len(), 1, "every scope but the global one ended");
-        self.0
-            .into_iter()
-            .next()
-            .map_or_else(HashMap::new, |scope| scope.bindings)
     }
 
     pub(super) fn is_global(&self) -> bool {

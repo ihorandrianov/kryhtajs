@@ -45,8 +45,10 @@ fn a_fault_carries_its_kind() {
         ("[1][1]", FaultKind::IndexOutOfBounds),
         ("let xs = [1]; xs[-1] = 2;", FaultKind::IndexOutOfBounds),
         (EVADES_EVERY_ARM, FaultKind::NoMatch),
-        ("1 + true", FaultKind::Internal),
-        ("nobody", FaultKind::Internal),
+        (
+            "perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(-1) })",
+            FaultKind::Internal,
+        ),
     ] {
         assert_eq!(kind_of(source), expected, "{source}");
     }
@@ -68,7 +70,11 @@ fn a_fiber_that_runs_dry_is_out_of_fuel() {
 fn a_failure_keeps_its_kind_and_text_in_a_snapshot() {
     for (body, expected, text) in [
         ("1 / 0", FaultKind::DivisionByZero, "division by zero in 1 / 0"),
-        ("nobody", FaultKind::Internal, "unknown name `nobody`"),
+        (
+            "perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(-1) })",
+            FaultKind::Internal,
+            "ForkWith: `fuel` must be an `Option` of an i64 that is not negative",
+        ),
     ] {
         let mut runtime = Runtime::new();
         let outcome = runtime

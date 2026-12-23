@@ -1,18 +1,14 @@
 //! Match guards, including guards that perform effects.
 
+mod common;
+
+use common::rejection;
 use vuzol::{HostValue, JSValue, RunOutcome, Runtime};
 
 fn eval(source: &str) -> JSValue {
     Runtime::new()
         .eval(source)
         .unwrap_or_else(|error| panic!("{source}: {error}"))
-}
-
-fn fault(source: &str) -> String {
-    match Runtime::new().eval(source) {
-        Ok(value) => panic!("{source}: expected a fault, got {value:?}"),
-        Err(error) => error.to_string(),
-    }
 }
 
 #[test]
@@ -30,7 +26,7 @@ fn a_guard_sees_only_the_bindings_of_its_own_arm() {
         JSValue::Int(102)
     );
     assert_eq!(
-        fault("match [1, 2] { [a, b] if false => 0, _ => a }"),
+        rejection(&mut Runtime::new(), "match [1, 2] { [a, b] if false => 0, _ => a }"),
         "unknown name `a`"
     );
 }
@@ -41,26 +37,6 @@ fn a_guard_runs_only_when_its_pattern_matches() {
         eval("let mut runs = 0; let count = || { runs = runs + 1; false };
               match 2 { 1 if count() => 0, 2 if count() => 0, _ => runs }"),
         JSValue::Int(1)
-    );
-}
-
-#[test]
-fn a_guard_must_be_a_boolean() {
-    assert_eq!(
-        fault("match 1 { x if x => 1, _ => 2 }"),
-        "condition must be a boolean, got i64"
-    );
-}
-
-#[test]
-fn a_match_where_every_guard_fails_matches_nothing() {
-    assert_eq!(
-        fault("match 1 { x if false => 1, 1 if x_is_unused() => 2 }"),
-        "unknown name `x_is_unused`"
-    );
-    assert_eq!(
-        fault("match 1 { x if false => 1 }"),
-        "no match arm matched i64"
     );
 }
 

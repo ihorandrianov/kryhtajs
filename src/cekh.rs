@@ -30,6 +30,7 @@ use crate::string_pool::{StrId, StringPool};
 use crate::type_table::{
     Answer, FieldMismatch, PayloadShape, RecordId, TypeTable, VariantId, field_slots, prelude,
 };
+use crate::typecheck::Session;
 use crate::types::TypeDefId;
 use crate::value::{JSValue, ObjId, float_text};
 use crate::{Handler, HandlerArena};
@@ -68,8 +69,8 @@ pub struct CEKH {
     pub objects: Arena<Object>,
     /// String pool
     pub strings: StringPool,
-    /// The structs and enums that programs have declared.
-    pub types: TypeTable,
+    /// What the programs so far declared.
+    pub(crate) session: Session,
 
     /// Steps executed by the most recent `run` call. Valid after both Ok
     /// and Err returns so the scheduler can charge fuel on every path.
@@ -90,7 +91,7 @@ impl CEKH {
         let env = envs.top_level();
         let cont = conts.halt();
         let mut strings = StringPool::new();
-        let types = TypeTable::with_prelude(&mut strings);
+        let session = Session::new(&mut strings);
 
         Self {
             control: Control::Value(JSValue::Unit),
@@ -101,11 +102,16 @@ impl CEKH {
             conts,
             objects: Arena::new(),
             strings,
-            types,
+            session,
             steps_spent: 0,
             heap: crate::heap::HeapMeter::new(),
             growth_bytes: 0,
         }
+    }
+
+    /// The structs, enums and effects that programs declared.
+    pub fn types(&self) -> &TypeTable {
+        self.session.types()
     }
 
     /// Cumulative allocations across all GC-managed arenas.
@@ -137,12 +143,12 @@ impl CEKH {
         JSError::Message(format!("{what} `{}`", self.name_text(name)))
     }
 
-    pub fn fresh_exec_setup(&mut self, ast: &AstArena) -> Result<()> {
+    pub(crate) fn fresh_exec_setup(&mut self, ast: &AstArena) -> Result<()> {
         let (env, halt) = (self.envs.top_level(), self.conts.halt());
         self.go_on_with_block(ast.root, 0, env, halt, ast)
     }
 
-    pub fn run(&mut self, ast: &AstArena, allowance: u64) -> Result<Outcome> {
+    pub(crate) fn run(&mut self, ast: &AstArena, allowance: u64) -> Result<Outcome> {
         self.steps_spent = 0;
         loop {
             match self.control {
@@ -173,7 +179,7 @@ impl CEKH {
         }
     }
 
-    pub fn step(&mut self, ast: &AstArena) -> Result<()> {
+    fn step(&mut self, ast: &AstArena) -> Result<()> {
         match std::mem::replace(&mut self.control, Control::Value(JSValue::Unit)) {
             Control::Expr(expr_id) => self.step_expr(expr_id, ast),
             Control::Value(val) => self.apply_cont(val, ast),
@@ -1706,23 +1712,23 @@ impl CEKH {
     // Declared types
 
     pub(crate) fn type_name(&self, id: TypeDefId) -> &str {
-        let declared = self.types.get(id);
+        let declared = self.types().get(id);
         debug_assert!(declared.is_some(), "{id:?} is not in the table");
         declared.map_or("?", |declared| self.name_text(declared.name))
     }
 
     /// The variant that `scope::name` names. `None` if `scope` is no type.
     pub(crate) fn find_variant(&self, scope: StrId, name: StrId) -> Result<Option<VariantId>> {
-        let Some(def) = self.types.find(scope) else {
+        let Some(def) = self.types().find(scope) else {
             return Ok(None);
         };
-        if self.types.variants(def).is_none() {
+        if self.types().variants(def).is_none() {
             return Err(JSError::Message(format!(
                 "`{}` is a struct and has no variants",
                 self.type_name(def)
             )));
         }
-        match self.types.find_variant(def, name) {
+        match self.types().find_variant(def, name) {
             Some(variant) => Ok(Some(variant)),
             None => Err(self.name_fault(
                 &format!("`{}` has no variant", self.type_name(def)),
@@ -1757,10 +1763,10 @@ impl CEKH {
     pub(crate) fn find_record(&self, scope: Option<StrId>, name: StrId) -> Result<RecordId> {
         let Some(scope) = scope else {
             let def = self
-                .types
+                .types()
                 .find(name)
                 .ok_or_else(|| self.name_fault("unknown type", name))?;
-            if self.types.fields(def).is_none() {
+            if self.types().fields(def).is_none() {
                 return Err(JSError::Message(format!(
                     "`{}` is an enum, name one of its variants",
                     self.type_name(def)
@@ -1793,7 +1799,7 @@ impl CEKH {
         rest: bool,
     ) -> Result<Vec<usize>> {
         let fields = self
-            .types
+            .types()
             .field_names(record)
             .ok_or(JSError::InternalError("a literal of an unknown type"))?;
         field_slots(&fields, given, rest).map_err(|mismatch| {
@@ -1843,7 +1849,7 @@ impl CEKH {
     /// `fields` must have a value for each field of `def`, in declaration
     /// order.
     pub(crate) fn new_struct(&mut self, def: TypeDefId, fields: Vec<JSValue>) -> JSValue {
-        debug_assert_eq!(self.types.fields(def).map(<[_]>::len), Some(fields.len()));
+        debug_assert_eq!(self.types().fields(def).map(<[_]>::len), Some(fields.len()));
         self.growth_bytes += crate::heap::PER_ENTRY * fields.len() as u64;
         JSValue::Struct(self.alloc_object(Object::structure(def, fields)))
     }
@@ -1888,7 +1894,7 @@ impl CEKH {
     /// The place of a field in the struct `id`.
     fn field_slot(&self, id: ObjId, name: StrId) -> Result<(TypeDefId, usize)> {
         let def = self.struct_data(id)?.def;
-        let fields = self.types.fields(def).unwrap_or(&[]);
+        let fields = self.types().fields(def).unwrap_or(&[]);
         let slot = fields.iter().position(|field| field.name == name);
         slot.map(|slot| (def, slot)).ok_or_else(|| {
             self.name_fault(&format!("`{}` has no field", self.type_name(def)), name)
@@ -1912,7 +1918,7 @@ impl CEKH {
             return Err(self.no_field_fault(target, name));
         };
         let (def, slot) = self.field_slot(id, name)?;
-        if !self.types.fields(def).is_some_and(|fields| fields[slot].mutable) {
+        if !self.types().fields(def).is_some_and(|fields| fields[slot].mutable) {
             return Err(JSError::Message(format!(
                 "the field `{}` of `{}` is not `mut`",
                 self.name_text(name),
@@ -2151,7 +2157,7 @@ impl CEKH {
     }
 
     fn do_perform(&mut self, effect: StrId, args: Vec<JSValue>, ast: &AstArena) -> Result<()> {
-        let Some(declared) = self.types.find_effect(effect).copied() else {
+        let Some(declared) = self.types().find_effect(effect).copied() else {
             return Err(self.name_fault("unknown effect", effect));
         };
         let performed = || format!("`{}!`", self.name_text(effect));

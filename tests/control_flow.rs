@@ -46,7 +46,6 @@ fn return_leaves_a_half_evaluated_expression() {
         "for i in 0..9 { [i, return 5]; } 0",
         "return return 5",
         "{ { 1 + { return 5; 2 } } }",
-        "handle { sum(1, return 5, 3); 0 } with { return(v) -> 9 }",
     ] {
         let source = format!(
             "struct Pair {{ a: i64, b: i64 }} {SUM} fn f() -> i64 {{ {body} }} f() * 10 + 1"
@@ -172,24 +171,6 @@ fn a_loop_word_outside_of_a_loop_is_a_syntax_error() {
 }
 
 #[test]
-fn a_resumed_break_whose_loop_has_ended_is_a_fault() {
-    let error = Runtime::new()
-        .eval(
-            "effect Save() -> ();
-             struct Saved<T> { mut resume: T }
-             let saved = Saved { resume: 0 };
-             fn call(f) { f(()) }
-             while true {
-                 handle { perform Save!(); break } with { Save!(resume) -> { saved.resume = resume; } }
-                 break;
-             }
-             call(saved.resume)",
-        )
-        .unwrap_err();
-    assert_eq!(error.to_string(), "`break` ran after its loop had ended");
-}
-
-#[test]
 fn a_loop_captured_by_a_handler_can_be_resumed_twice() {
     for head in ["i in 0..2", "x in [5, 6]"] {
         let source = format!(
@@ -247,31 +228,13 @@ fn a_loop_goes_on_after_a_snapshot() {
 }
 
 #[test]
-fn leaving_a_handled_block_takes_its_handler_away() {
-    for source in [
-        "effect A() -> i64; fn f() -> i64 { handle { return 1; } with { A!(k) -> k(2) } } f(); perform A!()",
-        "effect A() -> i64; while true { handle { break; } with { A!(k) -> k(2) } } perform A!()",
-        "effect A() -> i64; for i in 0..3 { handle { continue; } with { A!(k) -> k(2) } } perform A!()",
-    ] {
-        let error = Runtime::new().eval(source).unwrap_err().to_string();
-        assert_eq!(error, "effect 'A' is not handled and not granted", "{source}");
-    }
-    // The `return` clause belongs to a block that ran to its end.
-    assert_ints(&[(
-        "fn f() -> i64 { handle { return 1; } with { return(x) -> 50 } } f()",
-        1,
-    )]);
-}
-
-#[test]
 fn return_ends_a_forked_function() {
     let join = |function: &str| {
-        format!("effect A() -> i64; match perform Join!(perform Fork!({function})) {{ Result::Ok(v) => v, Result::Err(_) => -1 }}")
+        format!("match perform Join!(perform Fork!({function})) {{ Result::Ok(v) => v, Result::Err(_) => -1 }}")
     };
     for function in [
         "|| { if true { return 7; } 8 }",
         "|| { [1, return 7]; 8 }",
-        "|| handle { return 7; } with { A!(k) -> k(1) }",
         "{ fn work() -> i64 { return 7; } work }",
     ] {
         assert_ints(&[(&join(function), 7)]);

@@ -15,6 +15,8 @@ pub mod builtins;
 pub mod cekh;
 pub mod cont;
 mod display;
+#[cfg(test)]
+mod guard_tests;
 pub mod env;
 pub mod error;
 pub mod fuel;

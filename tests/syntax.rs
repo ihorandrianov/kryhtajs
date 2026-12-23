@@ -1,6 +1,9 @@
 //! The grammar as a program's author sees it: what parses, what does not, and
 //! what a syntax error says and points at.
 
+mod common;
+
+use common::rejection;
 use vuzol::error::SyntaxError;
 use vuzol::{HostValue, JSError, JSValue, RunOutcome, Runtime};
 
@@ -8,13 +11,6 @@ fn eval(source: &str) -> JSValue {
     Runtime::new()
         .eval(source)
         .unwrap_or_else(|error| panic!("{source}: {error}"))
-}
-
-fn fault(source: &str) -> String {
-    match Runtime::new().eval(source) {
-        Ok(value) => panic!("{source}: expected a fault, got {value:?}"),
-        Err(error) => error.to_string(),
-    }
 }
 
 fn syntax_error(source: &str) -> SyntaxError {
@@ -140,9 +136,9 @@ fn a_path_names_a_builtin() {
 
 #[test]
 fn a_path_to_nothing_is_an_error() {
-    assert_eq!(fault("Math::flor(1.5)"), "unknown path `Math::flor`");
-    assert_eq!(fault("Nope::x"), "unknown path `Nope::x`");
-    assert_eq!(fault("let m = Math; m"), "unknown name `Math`");
+    assert_eq!(rejection(&mut Runtime::new(), "Math::flor(1.5)"), "unknown name `Math::flor`");
+    assert_eq!(rejection(&mut Runtime::new(), "Nope::x"), "unknown name `Nope::x`");
+    assert_eq!(rejection(&mut Runtime::new(), "let m = Math; m"), "unknown name `Math`");
     assert_syntax_errors(&[
         ("Math::", "expected a name after `::`"),
         ("Math::5", "expected a name after `::`"),
@@ -156,7 +152,7 @@ fn a_builtin_function_survives_a_snapshot() {
     let mut runtime = Runtime::new();
     runtime.grant("Ask").unwrap();
     runtime
-        .eval_hosted("host effect Ask() -> i64; let fs = [Math::floor, Math::ceil]; perform Ask!(); perform Gc!(); fs[1](1.5)")
+        .eval_hosted("host effect Ask(); let fs = [Math::floor, Math::ceil]; perform Ask!(); perform Gc!(); fs[1](1.5)")
         .unwrap();
     let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
     let mut restored = Runtime::from_snapshot(&bytes).unwrap();
@@ -229,7 +225,7 @@ fn a_block_keeps_its_names_to_itself() {
         "for hidden in 0..1 {} hidden",
         "handle { let hidden = 1; } with {} hidden",
     ] {
-        assert_eq!(fault(source), "unknown name `hidden`", "{source}");
+        assert_eq!(rejection(&mut Runtime::new(), source), "unknown name `hidden`", "{source}");
     }
 }
 
@@ -409,18 +405,6 @@ fn a_range_is_not_a_value() {
 }
 
 #[test]
-fn a_range_counts_over_i64_only() {
-    assert_eq!(
-        fault("for i in 0..2.0 {}"),
-        "a range counts over i64, got f64"
-    );
-    assert_eq!(
-        fault("for i in \"a\"..2 {}"),
-        "a range counts over i64, got string"
-    );
-}
-
-#[test]
 fn a_for_loop_walks_an_array() {
     assert_ints(&[
         ("let mut s = 0; for x in [1, 2, 3] { s = s * 10 + x; } s", 123),
@@ -442,11 +426,6 @@ fn a_for_loop_walks_an_array() {
             123,
         ),
     ]);
-    assert_eq!(fault("for x in 5 {}"), "`for` walks an array, got i64");
-    assert_eq!(
-        fault("for x in Map::new() {}"),
-        "`for` walks an array, got map"
-    );
 }
 
 #[test]
@@ -586,27 +565,6 @@ fn effect_declarations_change_nothing_at_run_time() {
         ("let host = 7; host", 7),
     ]);
     assert_eq!(eval("effect Read() -> i64;"), JSValue::Unit);
-}
-
-#[test]
-fn a_program_with_a_wrong_declaration_does_not_run() {
-    let mut runtime = Runtime::new();
-    runtime.eval("let kept = 1;").unwrap();
-    for (source, message, line, column) in [
-        ("struct P { x: i64, x: i64 } kept", "the field `x` is already declared", 1, 20),
-        ("let a = 2;\n enum Vec { A, B(i64) }", "`Vec` is a built-in name", 2, 7),
-    ] {
-        let error = syntax_error(source);
-        assert_eq!(error.message, message);
-        assert_eq!((error.line, error.column), (line, column), "{source}");
-        assert!(runtime.eval(source).is_err());
-    }
-    assert_eq!(runtime.eval("kept").unwrap(), JSValue::Int(1));
-    assert_eq!(
-        runtime.eval("a").unwrap_err().to_string(),
-        "unknown name `a`",
-        "a program that is refused must not run in part"
-    );
 }
 
 #[test]

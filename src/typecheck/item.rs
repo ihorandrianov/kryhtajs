@@ -6,7 +6,7 @@ use super::Checker;
 use super::context::{Expected, Function, FunctionKind, ReasonKind};
 use super::diagnostics::{Code, Diagnostic};
 use super::effect::RefusedEffects;
-use super::scope::{Binding, BindingKind, GenericName};
+use super::scope::{Binding, BindingKind, GenericName, Global};
 use crate::ast::{Expr, ExprId, Stmt, StmtId};
 use crate::string_pool::StrId;
 use crate::surface::{FnSignature, GenericKind, Name, Param, StmtDetail};
@@ -66,11 +66,13 @@ impl<'p> Checker<'p> {
                     } else {
                         BindingKind::Let
                     };
+                    self.begin_frame();
                     self.declare(name, Binding::new(scheme, kind, binding.name));
                 }
                 (Stmt::Fn { .. }, _) => {
                     let run = self.arena.function_run(statements);
                     rest = &statements[run.len()..];
+                    self.begin_frame();
                     self.functions(run);
                 }
                 (Stmt::Declaration, _) => {}
@@ -173,10 +175,26 @@ impl<'p> Checker<'p> {
         }
     }
 
-    fn declare(&mut self, name: StrId, binding: Binding) {
-        if self.text(name) != "_" {
-            self.scopes.declare(name, binding);
+    /// The machine makes a frame for a `let`, even for `let _`, and one for a
+    /// run of functions. Those of the top level stay for later programs.
+    fn begin_frame(&mut self) {
+        if self.scopes.is_global() {
+            self.session.depth = self.session.depth.next();
         }
+    }
+
+    fn declare(&mut self, name: StrId, binding: Binding) {
+        if self.text(name) == "_" {
+            return;
+        }
+        if self.scopes.is_global() {
+            self.session.globals.push(Global {
+                name,
+                binding: binding.clone(),
+                frame: self.session.depth,
+            });
+        }
+        self.scopes.declare(name, binding);
     }
 
     /// Two functions of a run cannot share a name, because the bodies of both

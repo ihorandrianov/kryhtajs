@@ -1,5 +1,8 @@
 //! Integration tests for Vuzol
 
+mod common;
+
+use common::rejection;
 use vuzol::{JSError, JSValue, Result, RunOutcome, Runtime};
 
 fn eval(runtime: &mut Runtime, source: &str) -> Result<JSValue> {
@@ -51,43 +54,15 @@ fn test_functions_persist_across_evals() {
 }
 
 #[test]
-fn reading_an_unknown_name_faults_naming_it() {
-    let err = run_js("let present = 1; present + missing").unwrap_err();
-    assert!(
-        err.to_string().contains("unknown name `missing`"),
-        "got: {err}"
-    );
-}
-
-#[test]
-fn assigning_an_undeclared_name_faults_instead_of_creating_a_global() {
-    let mut runtime = Runtime::new();
-    let err = runtime
-        .eval("fn leak() { ghost = 5; } leak()")
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("cannot assign to undeclared name `ghost`"),
-        "got: {err}"
-    );
-    let err = runtime.eval("ghost").unwrap_err();
-    assert!(
-        err.to_string().contains("unknown name `ghost`"),
-        "a failed assignment must not create a binding; got: {err}"
-    );
-}
-
-#[test]
 fn function_declared_inside_a_function_is_not_visible_outside_it() {
-    let err = run_js(
-        "fn outer() -> i64 { fn inner() -> i64 { 7 } inner() }\n\
-         outer();\n\
-         inner()",
-    )
-    .unwrap_err();
-    assert!(
-        err.to_string().contains("unknown name `inner`"),
-        "got: {err}"
+    assert_eq!(
+        rejection(
+            &mut Runtime::new(),
+            "fn outer() -> i64 { fn inner() -> i64 { 7 } inner() }\n\
+             outer();\n\
+             inner()",
+        ),
+        "unknown name `inner`"
     );
 }
 
@@ -130,38 +105,6 @@ fn assert_faults_with(cases: &[(&str, &str)]) {
 }
 
 #[test]
-fn calling_a_function_with_too_few_arguments_faults_naming_it() {
-    assert_faults_with(&[
-        (
-            "fn add(a: i64, b: i64) -> i64 { a + b } add(1)",
-            "`add` takes 2 arguments, got 1",
-        ),
-        (
-            "fn id<T>(x: T) -> T { x } id()",
-            "`id` takes 1 argument, got 0",
-        ),
-    ]);
-}
-
-#[test]
-fn calling_a_function_with_too_many_arguments_faults() {
-    assert_faults_with(&[
-        (
-            "fn add(a: i64, b: i64) -> i64 { a + b } add(1, 2, 3)",
-            "`add` takes 2 arguments, got 3",
-        ),
-        (
-            "fn zero() -> i64 { 0 } zero(1)",
-            "`zero` takes 0 arguments, got 1",
-        ),
-        (
-            "let pick = |a, b| a; pick(1, 2, 3)",
-            "function takes 2 arguments, got 3",
-        ),
-    ]);
-}
-
-#[test]
 fn a_ten_parameter_function_binds_every_parameter() {
     let result = run_js(
         "fn weigh(\n\
@@ -174,74 +117,6 @@ fn a_ten_parameter_function_binds_every_parameter() {
     assert_eq!(result.unwrap(), JSValue::Int(385));
 }
 
-#[test]
-fn math_functions_fault_on_the_wrong_argument_count() {
-    assert_faults_with(&[
-        ("Math::floor()", "`Math::floor` takes 1 argument, got 0"),
-        ("Math::abs(1, 2)", "`Math::abs` takes 1 argument, got 2"),
-        ("Math::pow(2)", "`Math::pow` takes 2 arguments, got 1"),
-        ("Math::max(1, 2, 3)", "`Math::max` takes 2 arguments, got 3"),
-    ]);
-}
-
-#[test]
-fn resuming_a_continuation_takes_exactly_one_value() {
-    assert_faults_with(&[
-        (
-            "effect Ask() -> i64; handle { perform Ask!() } with { Ask!(resume) -> resume() }",
-            "continuation takes 1 argument, got 0",
-        ),
-        (
-            "effect Ask() -> i64; handle { perform Ask!() } with { Ask!(resume) -> resume(1, 2) }",
-            "continuation takes 1 argument, got 2",
-        ),
-    ]);
-}
-
-#[test]
-fn perform_faults_when_the_handler_clause_takes_a_different_count() {
-    assert_faults_with(&[
-        (
-            "effect Ask(a: i64, b: i64) -> i64; handle { perform Ask!(1, 2) } with { Ask!(x, resume) -> resume(x) }",
-            "`Ask!` handler takes 1 argument, got 2",
-        ),
-        (
-            "effect Ask() -> i64; handle { perform Ask!() } with { Ask!(x, resume) -> resume(x) }",
-            "`Ask!` handler takes 1 argument, got 0",
-        ),
-        (
-            "effect Stop() -> i64; handle { perform Stop!() } with { Stop!() -> 0 }",
-            "`Stop!` handler has no resume parameter",
-        ),
-    ]);
-}
-
-#[test]
-fn runtime_effects_fault_on_the_wrong_argument_count() {
-    assert_faults_with(&[
-        ("perform Gc!(1)", "`Gc!` takes 0 arguments, got 1"),
-        ("perform Join!()", "`Join!` takes 1 argument, got 0"),
-        (
-            "let f = perform Fork!(|| 1); perform Join!(f, f)",
-            "`Join!` takes 1 argument, got 2",
-        ),
-        ("perform Fork!()", "`Fork!` takes 1 argument, got 0"),
-        (
-            "perform Fork!(|| 1, 2)",
-            "`Fork!` takes 1 argument, got 2",
-        ),
-        (
-            "perform ForkWith!(|| 1)",
-            "`ForkWith!` takes 2 arguments, got 1",
-        ),
-        ("perform Snapshot!()", "`Snapshot!` takes 1 argument, got 0"),
-        (
-            "perform Fork!(|x| x)",
-            "function takes 1 argument, got 0",
-        ),
-    ]);
-}
-
 fn assert_syntax_errors(sources: &[&str]) {
     let accepted: Vec<_> = sources
         .iter()
@@ -252,85 +127,6 @@ fn assert_syntax_errors(sources: &[&str]) {
         accepted.is_empty(),
         "accepted without a syntax error: {accepted:?}"
     );
-}
-
-#[test]
-fn if_conditions_must_be_booleans() {
-    assert_faults_with(&[
-        ("if 1 { 2; }", "condition must be a boolean, got i64"),
-        ("if \"\" { 2; }", "condition must be a boolean, got string"),
-        ("if 1 { 2 } else { 3 }", "condition must be a boolean, got i64"),
-    ]);
-}
-
-#[test]
-fn loop_conditions_must_be_booleans() {
-    assert_faults_with(&[
-        (
-            "while \"x\" { break; }",
-            "condition must be a boolean, got string",
-        ),
-        (
-            "while 1 { break; }",
-            "condition must be a boolean, got i64",
-        ),
-    ]);
-}
-
-#[test]
-fn not_takes_a_boolean() {
-    assert_faults_with(&[
-        ("!0", "`!` takes a boolean, got i64"),
-        ("!\"\"", "`!` takes a boolean, got string"),
-    ]);
-}
-
-#[test]
-fn logical_operators_take_booleans() {
-    assert_faults_with(&[
-        ("true && 1", "`&&` takes booleans, got i64"),
-        ("1 && true", "`&&` takes booleans, got i64"),
-        ("false || \"x\"", "`||` takes booleans, got string"),
-        ("() || true", "`||` takes booleans, got unit"),
-    ]);
-}
-
-#[test]
-fn plus_faults_on_a_string_and_a_number() {
-    assert_faults_with(&[
-        ("\"a\" + 1", "cannot add string and i64"),
-        ("1 + \"a\"", "cannot add i64 and string"),
-        ("true + 1", "cannot add boolean and i64"),
-    ]);
-}
-
-#[test]
-fn arithmetic_takes_numbers() {
-    assert_faults_with(&[
-        (
-            "\"6\" - 1",
-            "`-` takes two i64 or two f64, got string and i64",
-        ),
-        (
-            "2 * \"3\"",
-            "`*` takes two i64 or two f64, got i64 and string",
-        ),
-        (
-            "true / 1",
-            "`/` takes two i64 or two f64, got boolean and i64",
-        ),
-        ("-\"1\"", "`-` takes a number, got string"),
-    ]);
-}
-
-#[test]
-fn equality_across_kinds_faults() {
-    assert_faults_with(&[
-        ("1 == \"1\"", "cannot compare i64 with string"),
-        ("\"1\" != 1", "cannot compare string with i64"),
-        ("() == \"\"", "cannot compare unit with string"),
-        ("0 == false", "cannot compare i64 with boolean"),
-    ]);
 }
 
 #[test]
@@ -347,15 +143,6 @@ fn relational_operators_order_strings_lexicographically() {
 }
 
 #[test]
-fn relational_operators_fault_across_kinds() {
-    assert_faults_with(&[
-        ("\"a\" < 1", "cannot compare string with i64"),
-        ("1 >= \"1\"", "cannot compare i64 with string"),
-        ("true > false", "cannot compare boolean with boolean"),
-    ]);
-}
-
-#[test]
 fn plus_adds_numbers_and_joins_strings() {
     assert_eq!(run_js("1.0 + 2.5").unwrap(), JSValue::Float(3.5));
     assert_eq!(
@@ -365,23 +152,9 @@ fn plus_adds_numbers_and_joins_strings() {
 }
 
 #[test]
-fn i64_and_f64_do_not_compare() {
-    assert_faults_with(&[
-        ("1 == 1.0", "cannot compare i64 with f64"),
-        ("2 != 2.5", "cannot compare i64 with f64"),
-    ]);
-}
-
-#[test]
 fn logical_operators_skip_the_right_operand_when_the_left_decides() {
     assert_eq!(run_js("false && 1 / 0 == 0").unwrap(), JSValue::Bool(false));
     assert_eq!(run_js("true || 1 / 0 == 0").unwrap(), JSValue::Bool(true));
-}
-
-#[test]
-fn a_literal_pattern_of_another_kind_falls_through() {
-    let result = run_js("(match 1 { \"1\" => \"text\", 1 => \"number\" }) == \"number\"");
-    assert_eq!(result.unwrap(), JSValue::Bool(true));
 }
 
 #[test]
@@ -392,24 +165,6 @@ fn strict_equality_spellings_are_syntax_errors() {
 #[test]
 fn unary_plus_is_a_syntax_error() {
     assert_syntax_errors(&["let x = 1; +x", "+\"42\""]);
-}
-
-#[test]
-fn math_functions_take_f64() {
-    assert_faults_with(&[
-        (
-            "Math::floor(\"3\")",
-            "`Math::floor` takes f64 arguments, got string",
-        ),
-        (
-            "Math::max(1.0, \"2\")",
-            "`Math::max` takes f64 arguments, got string",
-        ),
-        (
-            "Math::abs(true)",
-            "`Math::abs` takes f64 arguments, got boolean",
-        ),
-    ]);
 }
 
 #[test]
@@ -719,12 +474,6 @@ fn test_snapshot_saved_and_restored() {
 }
 
 #[test]
-fn test_snapshot_requires_string_path() {
-    let mut runtime = Runtime::new();
-    assert!(eval(&mut runtime, "perform Snapshot!(42)").is_err());
-}
-
-#[test]
 fn test_snapshot_round_trip_equivalence() {
     let dir = std::env::temp_dir().join("vuzol_snap_test");
     std::fs::create_dir_all(&dir).unwrap();
@@ -916,13 +665,9 @@ fn test_out_of_fuel_run_parks_to_disk_and_resumes_after_refuel() {
 }
 
 #[test]
-fn unit_equals_unit_and_faults_against_other_kinds() {
+fn unit_equals_unit() {
     assert_eq!(run_js("() == ()").unwrap(), JSValue::Bool(true));
     assert_eq!(run_js("() != ()").unwrap(), JSValue::Bool(false));
-    assert_faults_with(&[
-        ("1 == ()", "cannot compare i64 with unit"),
-        ("() != false", "cannot compare unit with boolean"),
-    ]);
 }
 
 #[test]
@@ -939,13 +684,9 @@ fn empty_parentheses_are_unit() {
 }
 
 #[test]
-fn unit_literal_pattern_matches_only_unit() {
+fn the_unit_pattern_matches_unit() {
     assert_eq!(
         run_js("let r = match () { () => \"unit\" }; r == \"unit\"").unwrap(),
-        JSValue::Bool(true)
-    );
-    assert_eq!(
-        run_js("let r = match 1 { () => \"unit\", _ => \"other\" }; r == \"other\"").unwrap(),
         JSValue::Bool(true)
     );
 }
@@ -985,34 +726,13 @@ fn let_without_an_initializer_is_a_syntax_error() {
 }
 
 #[test]
-fn reading_a_missing_field_faults_naming_it() {
-    assert_faults_with(&[
-        (
-            "struct S { a: i64 } let s = S { a: 1 }; s.b",
-            "`S` has no field `b`",
-        ),
-        ("let a = [1]; a.first", "no field `first`"),
-    ]);
-}
-
-#[test]
-fn only_a_struct_has_fields() {
-    assert_faults_with(&[
-        ("let n = 5; n.x", "i64 has no field `x`"),
-        ("true.x", "boolean has no field `x`"),
-        ("().x", "unit has no field `x`"),
-        ("\"abc\".x", "string has no field `x`"),
-    ]);
-}
-
-#[test]
 fn string_length_counts_characters() {
     assert_eq!(run_js("\"abc\".len()").unwrap(), JSValue::Int(3));
     assert_eq!(run_js("\"h\u{e9}llo\".len()").unwrap(), JSValue::Int(5));
 }
 
 #[test]
-fn array_reads_take_an_integer_index_in_range() {
+fn array_reads_take_an_index_in_range() {
     assert_faults_with(&[
         (
             "let a = [1, 2]; a[5]",
@@ -1022,19 +742,11 @@ fn array_reads_take_an_integer_index_in_range() {
             "let a = [1, 2]; a[-1]",
             "index -1 is out of range for an array of length 2",
         ),
-        (
-            "let a = [9, 8]; a[\"length\"]",
-            "array index must be an i64, got string",
-        ),
-        (
-            "let a = [9, 8]; a[0.5]",
-            "array index must be an i64, got f64",
-        ),
     ]);
 }
 
 #[test]
-fn array_writes_take_an_integer_index_in_range() {
+fn array_writes_take_an_index_in_range() {
     assert_faults_with(&[
         (
             "let a = [1, 2]; a[2] = 1",
@@ -1044,38 +756,6 @@ fn array_writes_take_an_integer_index_in_range() {
             "let a = [1, 2]; a[-1] = 1",
             "index -1 is out of range for an array of length 2",
         ),
-        (
-            "let a = [1, 2]; a[\"x\"] = 1",
-            "array index must be an i64, got string",
-        ),
-    ]);
-}
-
-#[test]
-fn only_an_array_can_be_indexed() {
-    assert_faults_with(&[
-        (
-            "struct S { a: i64 } let s = S { a: 1 }; s[\"a\"]",
-            "cannot index struct",
-        ),
-        ("let m = Map::new(); m[1]", "cannot index map"),
-        ("let s = \"abc\"; s[0]", "cannot index string"),
-        ("let n = 1; n[0]", "cannot index i64"),
-    ]);
-}
-
-#[test]
-fn an_array_has_no_fields() {
-    assert_faults_with(&[
-        (
-            "let a = [1]; a.foo = 2",
-            "array has no field `foo`",
-        ),
-        (
-            "let a = [1, 2]; a.length = 0",
-            "array has no field `length`",
-        ),
-        ("let a = [1]; a.foo", "array has no field `foo`"),
     ]);
 }
 
@@ -1091,20 +771,6 @@ fn array_len_and_index_writes_work() {
 #[test]
 fn unary_bitwise_not_is_a_syntax_error() {
     assert_syntax_errors(&["~5", "let x = 1; ~x", "~true", "-~1"]);
-}
-
-#[test]
-fn a_function_has_no_fields() {
-    assert_faults_with(&[
-        (
-            "fn f() { 1; } f.x = 1",
-            "function has no field `x`",
-        ),
-        (
-            "let g = || 1; g[\"y\"] = 2",
-            "cannot index function",
-        ),
-    ]);
 }
 
 #[test]
@@ -1133,7 +799,10 @@ fn a_function_declared_in_a_block_binds_its_name_only_in_that_block() {
         .unwrap(),
         JSValue::Int(7)
     );
-    assert_faults_with(&[("let f = { fn g() { 1; } g }; g", "unknown name `g`")]);
+    assert_eq!(
+        rejection(&mut Runtime::new(), "let f = { fn g() { 1; } g }; g"),
+        "unknown name `g`"
+    );
 }
 
 #[test]
@@ -1143,19 +812,6 @@ fn a_while_loop_evaluates_its_test_once_per_turn() {
         let source = format!("{counter}{walk} c");
         assert_eq!(run_js(&source).unwrap(), JSValue::Int(4), "{source}");
     }
-}
-
-#[test]
-fn a_match_with_no_matching_arm_faults_naming_the_value_kind() {
-    assert_faults_with(&[
-        ("match 5 { 1 => \"one\" }", "no match arm matched i64"),
-        (
-            "match \"a\" { \"b\" => 1 }",
-            "no match arm matched string",
-        ),
-    ]);
-    let message = expect_fault("match [1] { [] => 0 }");
-    assert!(!message.contains("InternalError"), "{message}");
 }
 
 #[test]
@@ -1301,14 +957,8 @@ fn underscore_cannot_be_read() {
 }
 
 #[test]
-fn lists_of_65535_entries_still_parse() {
+fn a_list_of_65535_entries_still_parses() {
     let n = OVER_LIST_LIMIT - 1;
     let array = format!("[{}].len() == 65535", listed(n, |_| "0".to_string()));
     assert_eq!(run_js(&array).unwrap(), JSValue::Bool(true));
-    let call = format!(
-        "fn f({}) -> i64 {{ p65534 }} f({})",
-        listed(n, |i| format!("p{i}: i64")),
-        listed(n, |i| i.to_string())
-    );
-    assert_eq!(run_js(&call).unwrap(), JSValue::Int(65534));
 }

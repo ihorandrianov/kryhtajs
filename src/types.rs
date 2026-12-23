@@ -540,6 +540,22 @@ impl Declarations {
         debug_assert!(previous.is_none(), "an effect is defined once");
     }
 
+    pub(crate) fn types(&self) -> &[TypeDef] {
+        &self.types
+    }
+
+    pub(crate) fn effects(&self) -> &[EffectDef] {
+        &self.effects
+    }
+
+    pub(crate) fn type_param_names(&self) -> &[StrId] {
+        &self.type_params
+    }
+
+    pub(crate) fn row_param_names(&self) -> &[StrId] {
+        &self.row_params
+    }
+
     pub fn type_def(&self, id: TypeDefId) -> &TypeDef {
         &self.types[id.0 as usize]
     }

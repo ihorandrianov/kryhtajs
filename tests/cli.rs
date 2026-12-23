@@ -282,3 +282,76 @@ fn check_takes_one_file_and_no_limits() {
         assert!(shown.contains(message), "{args:?} {shown}");
     }
 }
+
+#[test]
+fn a_program_with_a_mistake_does_not_run() {
+    let path = script("rejected.vzl", "perform Print!(\"ran\");\n1 + true");
+    let log = path.replace(".vzl", ".vlog");
+    std::fs::remove_file(&log).ok();
+    for args in [&[path.as_str()][..], &["--record", &log, &path]] {
+        let out = vuzol(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let shown = String::from_utf8(out.stderr).unwrap();
+        assert!(shown.starts_with("error[E0308]"), "{shown}");
+        assert!(shown.contains(&format!("{path}:2:5")), "{shown}");
+        assert!(shown.contains("1 + true\n  | -   ^^^^ expected"), "{shown}");
+    }
+    assert!(!std::path::Path::new(&log).exists());
+}
+
+#[test]
+fn a_run_shows_its_warnings_and_goes_on() {
+    let path = script("warned.vzl", "match 1 { _ => 1, 2 => 2 }");
+    let log = path.replace(".vzl", ".vlog");
+    for args in [&[path.as_str()][..], &["--record", &log, &path]] {
+        let out = vuzol(args);
+        assert!(out.status.success(), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n", "{args:?}");
+        let shown = String::from_utf8(out.stderr).unwrap();
+        assert!(shown.starts_with("warning[W0001]"), "{shown}");
+        assert!(shown.contains(&path), "{shown}");
+    }
+}
+
+#[test]
+fn a_program_that_needs_a_host_does_not_run() {
+    let path = script(
+        "hosted.vzl",
+        "host effect Ask() -> i64;\nperform Print!(\"ran\");\nperform Ask!()",
+    );
+    let out = vuzol(&[&path]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let shown = String::from_utf8(out.stderr).unwrap();
+    assert!(shown.starts_with("error[E0413]"), "{shown}");
+    assert!(shown.contains(&format!("{path}:3:1")), "{shown}");
+}
+
+#[test]
+fn the_repl_checks_each_line_against_the_lines_before() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut repl = Command::new(env!("CARGO_BIN_EXE_vuzol"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = "let n = 1;\nn + true\nlet n = \"a\"; 1 / 0\nn + \"b\"\nmatch 1 { _ => 5, 2 => 6 }\n";
+    let mut stdin = repl.stdin.take().unwrap();
+    stdin.write_all(lines.as_bytes()).unwrap();
+    drop(stdin);
+    let out = repl.wait_with_output().unwrap();
+    let shown = String::from_utf8(out.stdout).unwrap();
+    assert!(shown.contains("> \"ab\"\n> 5\n"), "{shown}");
+    let errors = String::from_utf8(out.stderr).unwrap();
+    for expected in [
+        "<repl>:1:5",
+        "expected `i64`, found `bool`",
+        "Error: division by zero",
+        "warning[W0001]",
+    ] {
+        assert!(errors.contains(expected), "{expected}: {errors}");
+    }
+}

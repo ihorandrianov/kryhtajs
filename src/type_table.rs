@@ -1,8 +1,8 @@
 //! The structs, enums and effects of a program as the machine sees them: names
 //! and shapes, no types.
 //!
-//! The runtime and the checker both build this table from the declarations of
-//! a parse, so a `TypeDefId` means the same type to both.
+//! The checker makes this table along with its own declarations, so a
+//! `TypeDefId` means the same type to both.
 
 use std::collections::HashMap;
 
@@ -88,7 +88,7 @@ pub mod prelude {
     pub const SNAPSHOT_STATE: TypeDefId = TypeDefId(2);
     pub const FAULT: TypeDefId = TypeDefId(3);
     pub const FORK_OPTIONS: TypeDefId = TypeDefId(4);
-    pub(super) const COUNT: usize = 5;
+    pub(crate) const COUNT: usize = 5;
 
     pub const SOME: VariantId = VariantId::nth(OPTION, 0);
     pub const NONE: VariantId = VariantId::nth(OPTION, 1);
@@ -267,7 +267,8 @@ pub(crate) fn parse_prelude(strings: StringPool) -> ParsedProgram {
 }
 
 impl TypeTable {
-    pub fn with_prelude(strings: &mut StringPool) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_prelude(strings: &mut StringPool) -> Self {
         let mut table = Self::without_prelude(strings);
         let program = parse_prelude(std::mem::replace(strings, StringPool::new()));
         let declared = table.declare(&program.strings, &program.surface);
@@ -295,8 +296,8 @@ impl TypeTable {
     }
 
     /// Adds the structs, enums and effects of one parse. A declaration with an error
-    /// goes in without its wrong parts, so that a checker can go on. A runtime
-    /// must drop the table when there is any error.
+    /// goes in without its wrong parts, so that the checker can go on. The table
+    /// must not reach the machine when there is any error.
     pub fn declare<'a>(&mut self, strings: &StringPool, surface: &'a Surface) -> Declared<'a> {
         let mut types = Vec::new();
         let mut effects = Vec::new();

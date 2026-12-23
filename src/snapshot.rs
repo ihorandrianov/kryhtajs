@@ -2,14 +2,13 @@
 //!
 //! Format: magic "KRHT", version u8, little-endian, length-prefixed.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use crate::arena::Arena;
 use crate::ast::{
     AstArena, BinaryOp, Block, EffectClause, Expr, ExprId, MatchArm, Pattern, PatternField, PatternId,
     PropEntry, Stmt, StmtId, UnaryOp,
 };
-use crate::arity::Arity;
 use crate::builtins::Method;
 use crate::cekh::{CEKH, Control};
 use crate::cont::{Callee, ContArena, Kont, SequenceKind};
@@ -26,10 +25,8 @@ use crate::object::{
 };
 use crate::runtime::{BuiltinEffect, EffectKind, Fiber, FiberId, FiberStatus, Runtime};
 use crate::string_pool::{StrId, StringPool};
-use crate::type_table::{
-    Answer, DeclaredEffect, DeclaredType, FieldShape, PayloadShape, RecordId, Shape, TypeTable,
-    VariantId, VariantShape,
-};
+use crate::type_table::{RecordId, TypeTable, VariantId};
+use crate::typecheck::Session;
 use crate::types::{TypeDefId, VariantIndex};
 use crate::value::{JSValue, ObjId};
 use crate::{ContId, HandlerId};
@@ -882,166 +879,6 @@ fn read_strings(r: &mut ByteReader) -> Result<StringPool> {
     }
     let pinned_len = r.u32()?;
     StringPool::from_parts(slots, free_list, pinned_len)
-}
-
-/// The prelude is the same in every runtime of this version, so only the types
-/// that programs declared are written.
-fn write_types(w: &mut ByteWriter, types: &TypeTable) {
-    write_type_list(w, types.user_types());
-    write_effect_list(w, types.user_effects());
-}
-
-fn write_effect_list(w: &mut ByteWriter, effects: &[DeclaredEffect]) {
-    w.u32(effects.len() as u32);
-    for effect in effects {
-        let Arity::Exactly(params) = effect.arity else {
-            unreachable!("only a built-in effect takes any number of arguments");
-        };
-        w.u32(effect.name.0);
-        w.u32(params as u32);
-        w.bool_(effect.answer == Answer::Value);
-    }
-}
-
-fn write_type_list(w: &mut ByteWriter, types: &[DeclaredType]) {
-    w.u32(types.len() as u32);
-    for declared in types {
-        w.u32(declared.name.0);
-        match &declared.shape {
-            Shape::Struct(fields) => {
-                w.u8(0);
-                w.u32(fields.len() as u32);
-                for field in fields {
-                    w.u32(field.name.0);
-                    w.bool_(field.mutable);
-                }
-            }
-            Shape::Enum(variants) => {
-                w.u8(1);
-                w.u32(variants.len() as u32);
-                for variant in variants {
-                    w.u32(variant.name.0);
-                    write_payload_shape(w, &variant.payload);
-                }
-            }
-        }
-    }
-}
-
-fn write_payload_shape(w: &mut ByteWriter, payload: &PayloadShape) {
-    match payload {
-        PayloadShape::Unit => w.u8(0),
-        PayloadShape::Tuple(count) => {
-            w.u8(1);
-            w.u32(*count);
-        }
-        PayloadShape::Struct(fields) => {
-            w.u8(2);
-            w.u32(fields.len() as u32);
-            for field in fields {
-                w.u32(field.0);
-            }
-        }
-    }
-}
-
-fn read_types(r: &mut ByteReader, strings: &mut StringPool) -> Result<TypeTable> {
-    let mut types = TypeTable::with_prelude(strings);
-    for _ in 0..r.u32()? {
-        let name = read_declared_name(r, strings)?;
-        let shape = match r.u8()? {
-            0 => Shape::Struct(read_shape_list(r, strings, |r| r.bool_(), |name, mutable| {
-                FieldShape { name, mutable }
-            })?),
-            1 => Shape::Enum(read_shape_list(
-                r,
-                strings,
-                |r| read_payload_shape(r, strings),
-                |name, payload| VariantShape { name, payload },
-            )?),
-            tag => {
-                return Err(JSError::Message(format!(
-                    "snapshot: bad declared type tag {tag}"
-                )));
-            }
-        };
-        types
-            .insert(strings, DeclaredType { name, shape })
-            .map_err(|problem| {
-                JSError::Message(format!("snapshot: bad declared type name: {problem:?}"))
-            })?;
-    }
-    for _ in 0..r.u32()? {
-        let name = read_declared_name(r, strings)?;
-        let arity = Arity::Exactly(r.u32()? as usize);
-        let answer = if r.bool_()? {
-            Answer::Value
-        } else {
-            Answer::Never
-        };
-        let effect = DeclaredEffect {
-            name,
-            arity,
-            answer,
-        };
-        types.insert_effect(strings, effect).map_err(|problem| {
-            JSError::Message(format!("snapshot: bad declared effect name: {problem:?}"))
-        })?;
-    }
-    Ok(types)
-}
-
-fn read_payload_shape(r: &mut ByteReader, strings: &StringPool) -> Result<PayloadShape> {
-    Ok(match r.u8()? {
-        0 => PayloadShape::Unit,
-        1 => match r.u32()? {
-            0 => {
-                return Err(JSError::Message(
-                    "snapshot: a variant with an empty tuple payload".to_string(),
-                ));
-            }
-            count => PayloadShape::Tuple(count),
-        },
-        2 => PayloadShape::Struct(read_shape_list(r, strings, |_| Ok(()), |name, ()| name)?),
-        tag => {
-            return Err(JSError::Message(format!(
-                "snapshot: bad variant payload tag {tag}"
-            )));
-        }
-    })
-}
-
-/// Fields or variants, each a name and what `rest` reads after it. A name can
-/// stand once.
-fn read_shape_list<T, U>(
-    r: &mut ByteReader,
-    strings: &StringPool,
-    mut rest: impl FnMut(&mut ByteReader) -> Result<U>,
-    entry: impl Fn(StrId, U) -> T,
-) -> Result<Vec<T>> {
-    let n = r.u32()? as usize;
-    let mut seen = HashSet::with_capacity(n.min(1 << 16));
-    let mut entries = Vec::with_capacity(n.min(1 << 16));
-    for _ in 0..n {
-        let name = read_declared_name(r, strings)?;
-        if !seen.insert(name) {
-            return Err(JSError::Message(
-                "snapshot: a declared type repeats a name".to_string(),
-            ));
-        }
-        entries.push(entry(name, rest(r)?));
-    }
-    Ok(entries)
-}
-
-fn read_declared_name(r: &mut ByteReader, strings: &StringPool) -> Result<StrId> {
-    let name = StrId(r.u32()?);
-    if strings.get(name).is_none() {
-        return Err(JSError::Message(
-            "snapshot: a declaration names a missing string".to_string(),
-        ));
-    }
-    Ok(name)
 }
 
 fn write_binary_op(w: &mut ByteWriter, op: BinaryOp) {
@@ -2348,7 +2185,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 16;
+pub const VERSION: u8 = 17;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();
@@ -2399,7 +2236,7 @@ pub fn write_runtime(rt: &Runtime, ready_override: &VecDeque<FiberId>) -> Vec<u8
     w.u8(VERSION);
 
     write_strings(&mut w, &rt.interpreter.strings);
-    write_types(&mut w, &rt.interpreter.types);
+    rt.interpreter.session.write(&mut w);
     write_ast(&mut w, &rt.ast);
 
     write_arena(&mut w, &rt.interpreter.objects, write_object);
@@ -2494,10 +2331,10 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
     }
 
     let mut strings = read_strings(&mut r)?;
-    let types = read_types(&mut r, &mut strings)?;
+    let session = Session::read(&mut r, &mut strings)?;
     let ast = read_ast(&mut r)?;
 
-    let objects = read_arena(&mut r, |r| read_object(r, &types))?;
+    let objects = read_arena(&mut r, |r| read_object(r, session.types()))?;
     let env_arena = read_arena(&mut r, read_env)?;
     let top_level = EnvId::new(r.u32()?);
     let cont_arena = read_arena(&mut r, read_kont)?;
@@ -2510,6 +2347,11 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
             "snapshot: the top-level scope is not a chain of envs".to_string(),
         ));
     };
+    if !session.fits_top_level(&envs) {
+        return Err(JSError::Message(
+            "snapshot: the top level does not have the bindings that were checked".to_string(),
+        ));
+    }
     if cont_arena.slots().is_empty() {
         return Err(JSError::Message(
             "snapshot: cont arena missing halt cont at slot 0".to_string(),
@@ -2604,6 +2446,13 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
                 "snapshot: fiber meter id out of range".to_string(),
             ));
         }
+        if let FiberStatus::BlockedOnHost { effect, .. } = &f.status
+            && session.host_signature(*effect).is_none()
+        {
+            return Err(JSError::Message(
+                "snapshot: a fiber waits for an effect that is no host effect".to_string(),
+            ));
+        }
     }
     let steps_total = r.u64()?;
     let quantum = r.u64()?;
@@ -2626,7 +2475,7 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         handlers,
         objects,
         strings,
-        types,
+        session,
         // Transient per-slice state; not part of the snapshot.
         steps_spent: 0,
         heap,
@@ -3656,78 +3505,6 @@ mod tests {
     }
 
     #[test]
-    fn a_crafted_type_table_is_rejected() {
-        let mut strings = StringPool::new();
-        let (a, b) = (strings.intern("A"), strings.intern("b"));
-        let built_in = strings.intern("Vec");
-        let missing = StrId(strings.len() as u32 + 100);
-        let field = |name| FieldShape {
-            name,
-            mutable: false,
-        };
-        let declared = |name, shape| DeclaredType { name, shape };
-        let payload = |payload| Shape::Enum(vec![VariantShape { name: b, payload }]);
-        for (types, expected) in [
-            (
-                vec![declared(a, Shape::Struct(vec![field(b), field(b)]))],
-                "repeats a name",
-            ),
-            (
-                vec![declared(a, Shape::Struct(vec![field(missing)]))],
-                "names a missing string",
-            ),
-            (
-                vec![declared(missing, Shape::Enum(vec![]))],
-                "names a missing string",
-            ),
-            (
-                vec![declared(a, payload(PayloadShape::Tuple(0)))],
-                "empty tuple payload",
-            ),
-            (
-                vec![declared(a, payload(PayloadShape::Struct(vec![b, b])))],
-                "repeats a name",
-            ),
-            (
-                vec![
-                    declared(a, Shape::Enum(vec![])),
-                    declared(a, Shape::Struct(vec![])),
-                ],
-                "DuplicateType",
-            ),
-            (vec![declared(built_in, Shape::Enum(vec![]))], "BuiltInName"),
-        ] {
-            let mut w = ByteWriter::new();
-            write_type_list(&mut w, &types);
-            let bytes = w.finish();
-            let error = read_types(&mut ByteReader::new(&bytes), &mut strings).unwrap_err();
-            assert!(error.to_string().contains(expected), "{expected}: {error}");
-        }
-
-        let print = strings.intern("Print");
-        for (names, expected) in [
-            (vec![missing], "names a missing string"),
-            (vec![a, a], "DuplicateEffect"),
-            (vec![print], "BuiltInEffect"),
-        ] {
-            let effects: Vec<_> = names
-                .into_iter()
-                .map(|name| DeclaredEffect {
-                    name,
-                    arity: Arity::Exactly(1),
-                    answer: Answer::Value,
-                })
-                .collect();
-            let mut w = ByteWriter::new();
-            write_type_list(&mut w, &[]);
-            write_effect_list(&mut w, &effects);
-            let bytes = w.finish();
-            let error = read_types(&mut ByteReader::new(&bytes), &mut strings).unwrap_err();
-            assert!(error.to_string().contains(expected), "{expected}: {error}");
-        }
-    }
-
-    #[test]
     fn bad_magic_and_version_are_rejected() {
         use crate::Runtime;
 
@@ -3942,7 +3719,7 @@ mod tests {
         }
         before.u8(VERSION);
         write_strings(&mut before, &rt.interpreter.strings);
-        write_types(&mut before, &rt.interpreter.types);
+        rt.interpreter.session.write(&mut before);
         write_ast(&mut before, &rt.ast);
         write_arena(&mut before, &rt.interpreter.objects, write_object);
         write_arena(&mut before, rt.interpreter.envs.arena(), write_env);

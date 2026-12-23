@@ -4,12 +4,15 @@ use std::borrow::Cow;
 use std::fmt;
 
 use crate::span::LineCol;
+use crate::typecheck::diagnostics::Rejection;
 
 pub type Result<T> = std::result::Result<T, JSError>;
 
 #[derive(Debug, Clone)]
 pub enum JSError {
     SyntaxError(SyntaxError),
+    /// The checker refused the program, so none of it ran.
+    Rejected(Box<Rejection>),
     TypeError(TypeError),
     ReferenceError(ReferenceError),
     RangeError(RangeError),
@@ -107,6 +110,7 @@ impl JSError {
             JSError::Fault { kind, .. } => *kind,
             JSError::OutOfMemory => FaultKind::OutOfMemory,
             JSError::SyntaxError(_)
+            | JSError::Rejected(_)
             | JSError::TypeError(_)
             | JSError::ReferenceError(_)
             | JSError::RangeError(_)
@@ -139,6 +143,7 @@ impl fmt::Display for JSError {
                     write!(f, "SyntaxError: {}", e.message)
                 }
             }
+            JSError::Rejected(rejection) => rejection.fmt(f),
             JSError::TypeError(e) => write!(f, "TypeError: {}", e.message),
             JSError::ReferenceError(e) => write!(f, "ReferenceError: {} is not defined", e.name),
             JSError::RangeError(e) => write!(f, "RangeError: {}", e.message),

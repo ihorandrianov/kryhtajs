@@ -2,9 +2,7 @@
 //!
 //! Uses Runtime with CEKH machine for direct AST interpretation.
 
-use vuzol::parser::Parser;
-use vuzol::string_pool::StringPool;
-use vuzol::typecheck::Session;
+use vuzol::typecheck::diagnostics::render_all;
 use vuzol::{JSError, JSValue, Result, RunOutcome, Runtime};
 
 use std::io::{self, BufRead, Write};
@@ -142,7 +140,7 @@ fn main() -> Result<()> {
         Some(path) => {
             let source = std::fs::read_to_string(path)
                 .map_err(|_| JSError::InternalError("Failed to read file"))?;
-            run(&source, fuel, memory)
+            run(path, &source, fuel, memory)
         }
         None => {
             if fuel.is_some() {
@@ -158,34 +156,38 @@ fn main() -> Result<()> {
     }
 }
 
+/// `path` is where the program came from.
+fn print_error(path: &str, error: &JSError) {
+    match error {
+        JSError::Rejected(rejection) => eprint!("{}", rejection.render(path)),
+        _ => eprintln!("Error: {error}"),
+    }
+}
+
+/// Prints the warnings before `source` runs. Its errors come from the run.
+fn print_warnings(runtime: &Runtime, path: &str, source: &str) {
+    if let Ok(warnings) = runtime.check(source) {
+        eprint!("{}", render_all(&warnings, path, source));
+    }
+}
+
 fn check(path: &str) -> Result<()> {
-    let mut strings = StringPool::new();
-    let session = Session::new(&mut strings);
-    let parsed = std::fs::read_to_string(path)
+    let checked = std::fs::read_to_string(path)
         .map_err(|e| JSError::Message(format!("cannot read {path}: {e}")))
         .and_then(|source| {
-            let program = Parser::with_strings(&source, strings)?.parse_program()?;
-            Ok((source, program))
+            let warnings = Runtime::new().check(&source)?;
+            Ok(render_all(&warnings, path, &source))
         });
-    let (source, program) = match parsed {
-        Ok(parsed) => parsed,
+    match checked {
+        Ok(warnings) => {
+            eprint!("{warnings}");
+            Ok(())
+        }
         Err(e) => {
-            eprintln!("Error: {}", e);
+            print_error(path, &e);
             std::process::exit(1);
         }
-    };
-
-    let (diagnostics, accepted) = match session.check(&program) {
-        Ok(checked) => (checked.warnings, true),
-        Err(diagnostics) => (diagnostics, false),
-    };
-    for diagnostic in diagnostics {
-        eprintln!("{}", diagnostic.render(path, &source));
     }
-    if !accepted {
-        std::process::exit(1);
-    }
-    Ok(())
 }
 
 fn resume(path: &str) -> Result<()> {
@@ -232,12 +234,13 @@ fn record(log_path: &str, script_path: &str, fuel: Option<u64>, memory: Option<u
             std::process::exit(1);
         }
     }
+    print_warnings(&runtime, script_path, &source);
     if let Err(e) = runtime
         .record_to(log_path)
         .and_then(|_| runtime.eval_hosted(&source))
         .map(|outcome| report_outcome(outcome, &runtime))
     {
-        eprintln!("Error: {}", e);
+        print_error(script_path, &e);
         std::process::exit(1);
     }
     Ok(())
@@ -250,7 +253,7 @@ fn replay_log(path: &str) -> Result<()> {
             Ok(())
         }
         Err(e) => {
-            eprintln!("Error: {}", e);
+            print_error(path, &e);
             std::process::exit(1);
         }
     }
@@ -304,10 +307,11 @@ fn repl() -> Result<()> {
                     continue;
                 }
 
-                match eval_line(&mut runtime, line) {
+                print_warnings(&runtime, "<repl>", line);
+                match runtime.eval(line) {
                     Ok(JSValue::Unit) => {}
                     Ok(result) => println!("{}", runtime.interpreter.to_source(result)),
-                    Err(e) => eprintln!("Error: {}", e),
+                    Err(e) => print_error("<repl>", &e),
                 }
             }
             Err(e) => {
@@ -321,11 +325,7 @@ fn repl() -> Result<()> {
     Ok(())
 }
 
-fn eval_line(runtime: &mut Runtime, source: &str) -> Result<JSValue> {
-    runtime.eval(source)
-}
-
-fn run(source: &str, fuel: Option<u64>, memory: Option<u64>) -> Result<()> {
+fn run(path: &str, source: &str, fuel: Option<u64>, memory: Option<u64>) -> Result<()> {
     let mut runtime = Runtime::new();
     if let Some(n) = fuel {
         if let Err(e) = runtime.set_fuel(Some(n)) {
@@ -339,10 +339,11 @@ fn run(source: &str, fuel: Option<u64>, memory: Option<u64>) -> Result<()> {
             std::process::exit(1);
         }
     }
+    print_warnings(&runtime, path, source);
     match runtime.eval_hosted(source) {
         Ok(outcome) => report_outcome(outcome, &runtime),
         Err(e) => {
-            eprintln!("Error: {}", e);
+            print_error(path, &e);
             std::process::exit(1);
         }
     }

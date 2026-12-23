@@ -9,7 +9,7 @@ use crate::object::{Object, ObjectKind};
 use crate::runtime::FiberId;
 use crate::string_pool::StrId;
 use crate::type_table::{PayloadShape, RecordId, VariantId};
-use crate::types::TypeDefId;
+use crate::types::{Names, Type, TypeBody, TypeDefId, TypeParamId};
 use crate::value::{JSValue, ObjId};
 use std::collections::HashSet;
 
@@ -91,9 +91,13 @@ fn fault(message: impl std::fmt::Display) -> JSError {
     JSError::Message(format!("host boundary: {message}"))
 }
 
+fn wrong(message: String) -> JSError {
+    JSError::Message(message)
+}
+
 fn check_depth(depth: usize) -> Result<()> {
     if depth > MAX_DEPTH as usize {
-        return Err(fault(format_args!(
+        return Err(wrong(format!(
             "a value nested deeper than {MAX_DEPTH} cannot cross"
         )));
     }
@@ -109,7 +113,7 @@ pub fn to_host_value(interp: &CEKH, v: JSValue) -> Result<HostValue> {
 
 /// `visiting` has the objects that `v` is inside of.
 fn convert_out(interp: &CEKH, v: JSValue, visiting: &mut HashSet<ObjId>) -> Result<HostValue> {
-    check_depth(visiting.len())?;
+    check_depth(visiting.len()).map_err(fault)?;
     let id = match v {
         JSValue::Unit => return Ok(HostValue::Unit),
         JSValue::Bool(b) => return Ok(HostValue::Bool(b)),
@@ -159,7 +163,7 @@ fn convert_out(interp: &CEKH, v: JSValue, visiting: &mut HashSet<ObjId>) -> Resu
         },
         ObjectKind::Enum(data) => {
             let shape = interp
-                .types
+                .types()
                 .variant(data.variant)
                 .ok_or(JSError::InternalError("host boundary: unknown variant"))?;
             let payload = match &shape.payload {
@@ -218,7 +222,7 @@ fn convert_fields_out(
     visiting: &mut HashSet<ObjId>,
 ) -> Result<Vec<(String, HostValue)>> {
     let names = interp
-        .types
+        .types()
         .field_names(record)
         .ok_or(JSError::InternalError("host boundary: unknown type"))?;
     names
@@ -231,58 +235,286 @@ fn convert_fields_out(
         .collect()
 }
 
-/// Whether the program can take `value`: every type, variant and field it names
-/// is declared, and nothing is missing. Changes nothing, so that a host answer
-/// can be checked before it goes into the replay log.
-pub fn check_host_value(interp: &CEKH, value: &HostValue) -> Result<()> {
-    check_in(interp, value, 0)
+/// Checks an answer of the host against the declared result type of `effect`.
+/// Changes nothing, so that a wrong answer never gets into the replay log.
+pub(crate) fn check_answer(interp: &CEKH, effect: StrId, answer: &HostValue) -> Result<()> {
+    let signature = interp.session.host_signature(effect);
+    let signature = signature.ok_or(JSError::InternalError(
+        "the program waits for an effect that no host has",
+    ))?;
+    let expected = TypeIn {
+        ty: &signature.ret,
+        scope: None,
+    };
+    check_type(interp, expected, answer, 0).map_err(|Misfit { path, message }| {
+        let rest = if path.len() > MAX_SHOWN_STEPS { ".." } else { "" };
+        let shown = path.into_iter().rev().take(MAX_SHOWN_STEPS);
+        let path: String = shown.collect();
+        let place = if path.is_empty() {
+            path
+        } else {
+            format!("at `{path}{rest}`: ")
+        };
+        let effect = interp.name_text(effect);
+        JSError::Message(format!("host answer to `{effect}!`: {place}{message}"))
+    })
 }
 
-fn check_in(interp: &CEKH, value: &HostValue, depth: usize) -> Result<()> {
-    check_depth(depth)?;
-    let inner: Vec<&HostValue> = match value {
-        HostValue::Unit
-        | HostValue::Bool(_)
-        | HostValue::Int(_)
-        | HostValue::Float(_)
-        | HostValue::Str(_) => return Ok(()),
-        HostValue::Array(items) | HostValue::Tuple(items) => items.iter().collect(),
-        HostValue::Struct { name, fields } => find_struct(interp, name, fields)?.1,
-        HostValue::Enum {
-            name,
-            variant,
-            payload,
-        } => find_payload(interp, name, variant, payload)?.1,
-        HostValue::Map(entries) => {
-            let mut seen = HashSet::with_capacity(entries.len());
-            for (key, _) in entries {
-                if !seen.insert(key) {
-                    return Err(repeated_key(key));
-                }
-            }
-            entries.iter().map(|(_, value)| value).collect()
+/// Why a value does not have the type that its place needs.
+struct Misfit {
+    /// The steps to the value, from the innermost one out.
+    path: Vec<String>,
+    message: String,
+}
+
+impl Misfit {
+    fn new(message: String) -> Self {
+        Self {
+            path: vec![],
+            message,
         }
-    };
-    inner
-        .into_iter()
-        .try_for_each(|value| check_in(interp, value, depth + 1))
+    }
 }
 
-fn repeated_key(key: &HostKey) -> JSError {
-    let key: &dyn std::fmt::Debug = match key {
-        HostKey::Bool(b) => b,
-        HostKey::Int(n) => n,
-        HostKey::Str(s) => s,
+impl From<JSError> for Misfit {
+    fn from(error: JSError) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
+/// Adds the way to the value that contains the wrong one.
+fn at(step: impl FnOnce() -> String) -> impl FnOnce(Misfit) -> Misfit {
+    |mut misfit| {
+        misfit.path.push(step());
+        misfit
+    }
+}
+
+/// A type whose generic parameters stand for the arguments in `scope`. The
+/// arguments are not put into the type, because a chain of declarations can
+/// double it at each step.
+#[derive(Clone, Copy)]
+struct TypeIn<'a> {
+    ty: &'a Type,
+    scope: Option<&'a Scope<'a>>,
+}
+
+/// The arguments of one struct or enum. They are types in the scope around it.
+struct Scope<'a> {
+    params: &'a [TypeParamId],
+    args: &'a [Type],
+    outer: Option<&'a Scope<'a>>,
+}
+
+impl<'a> TypeIn<'a> {
+    fn inside(self, ty: &'a Type) -> Self {
+        Self { ty, ..self }
+    }
+
+    /// Replaces a parameter by what it stands for.
+    fn known(mut self) -> Self {
+        while let (Type::Param(param), Some(scope)) = (self.ty, self.scope) {
+            let place = scope.params.iter().position(|known| known == param);
+            let Some(place) = place else {
+                debug_assert!(false, "a declaration uses only its own parameters");
+                break;
+            };
+            self = Self {
+                ty: &scope.args[place],
+                scope: scope.outer,
+            };
+        }
+        self
+    }
+
+    /// The type with its arguments, unless it has more parts than `left`.
+    fn written(self, left: &mut usize) -> Option<Type> {
+        *left = left.checked_sub(1)?;
+        let known = self.known();
+        let mut part = |ty: &'a Type| known.inside(ty).written(left);
+        Some(match known.ty {
+            Type::Tuple(items) => Type::Tuple(items.iter().map(part).collect::<Option<_>>()?),
+            Type::Nominal(def, args) => {
+                Type::Nominal(*def, args.iter().map(part).collect::<Option<_>>()?)
+            }
+            Type::Vec(item) => Type::vec(part(item)?),
+            Type::Map(key, value) => Type::map(part(key)?, part(value)?),
+            // No other type that can cross has parts.
+            ty => ty.clone(),
+        })
+    }
+}
+
+fn check_type(
+    interp: &CEKH,
+    expected: TypeIn,
+    value: &HostValue,
+    depth: usize,
+) -> std::result::Result<(), Misfit> {
+    check_depth(depth)?;
+    let expected = expected.known();
+    let check = |ty, value| check_type(interp, expected.inside(ty), value, depth + 1);
+    match (expected.ty, value) {
+        (Type::Unit, HostValue::Unit)
+        | (Type::Bool, HostValue::Bool(_))
+        | (Type::I64, HostValue::Int(_))
+        | (Type::F64, HostValue::Float(_))
+        | (Type::Str, HostValue::Str(_)) => Ok(()),
+        (Type::Unit, HostValue::Tuple(items)) if items.is_empty() => Ok(()),
+        (Type::Tuple(types), HostValue::Tuple(items)) if types.len() == items.len() => {
+            for (place, (ty, item)) in types.iter().zip(items).enumerate() {
+                check(ty, item).map_err(at(|| format!(".{place}")))?;
+            }
+            Ok(())
+        }
+        (Type::Vec(ty), HostValue::Array(items)) => {
+            for (place, item) in items.iter().enumerate() {
+                check(ty, item).map_err(at(|| format!("[{place}]")))?;
+            }
+            Ok(())
+        }
+        (Type::Map(key_type, ty), HostValue::Map(entries)) => {
+            let mut seen = HashSet::with_capacity(entries.len());
+            for (key, value) in entries {
+                if !key.is_a(key_type) {
+                    let key = format!("the key {}", key.shown());
+                    return Err(misfit(interp, expected, &key));
+                }
+                if !seen.insert(key) {
+                    return Err(Misfit::new(repeated_key(key)));
+                }
+                check(ty, value).map_err(at(|| format!("[{}]", key.shown())))?;
+            }
+            Ok(())
+        }
+        (Type::Nominal(def, args), value) => {
+            let declared = interp.session.declarations().type_def(*def);
+            let name = interp.name_text(declared.name);
+            let (record, types, values): (_, Vec<&Type>, _) = match (declared.body(), value) {
+                (
+                    TypeBody::Struct(fields),
+                    HostValue::Struct {
+                        name: found,
+                        fields: values,
+                    },
+                ) if found == name => {
+                    let record = RecordId::Struct(*def);
+                    let values = in_declaration_order(interp, record, values)?;
+                    (record, fields.iter().map(|field| &field.ty).collect(), values)
+                }
+                (
+                    TypeBody::Enum(variants),
+                    HostValue::Enum {
+                        name: found,
+                        variant,
+                        payload,
+                    },
+                ) if found == name => {
+                    let (id, values) = find_payload(interp, name, variant, payload)?;
+                    let types = variants[id.index.0 as usize].payload.types();
+                    (RecordId::Variant(id), types, values)
+                }
+                _ => return Err(misfit(interp, expected, &value.shown())),
+            };
+            let scope = Scope {
+                params: &declared.type_params,
+                args,
+                outer: expected.scope,
+            };
+            debug_assert_eq!(types.len(), values.len(), "the values are in order");
+            for (place, (ty, value)) in types.into_iter().zip(values).enumerate() {
+                let part = TypeIn {
+                    ty,
+                    scope: Some(&scope),
+                };
+                check_type(interp, part, value, depth + 1)
+                    .map_err(at(|| step_into(interp, record, place)))?;
+            }
+            Ok(())
+        }
+        _ => Err(misfit(interp, expected, &value.shown())),
+    }
+}
+
+/// The way from a struct or an enum to its part at `place`.
+fn step_into(interp: &CEKH, record: RecordId, place: usize) -> String {
+    let part = match interp.types().field_names(record) {
+        Some(fields) => interp.name_text(fields[place]).to_string(),
+        None => place.to_string(),
     };
-    fault(format_args!("a map has the key {key:?} twice"))
+    match record {
+        RecordId::Struct(_) => format!(".{part}"),
+        RecordId::Variant(id) => {
+            let variant = interp.types().variant(id);
+            let name = variant.map_or("?", |variant| interp.name_text(variant.name));
+            format!(".{name}.{part}")
+        }
+    }
+}
+
+/// How many parts of a type a message shows.
+const MAX_SHOWN_PARTS: usize = 100;
+/// How many steps of the way to a wrong value a message shows.
+const MAX_SHOWN_STEPS: usize = 10;
+
+fn misfit(interp: &CEKH, expected: TypeIn, found: &str) -> Misfit {
+    let names = Names {
+        declarations: interp.session.declarations(),
+        strings: &interp.strings,
+    };
+    let mut left = MAX_SHOWN_PARTS;
+    let written = expected.written(&mut left);
+    let expected = names.of(written.as_ref().unwrap_or(expected.ty));
+    Misfit::new(format!("expected `{expected}`, found {found}"))
+}
+
+impl HostValue {
+    /// What a message calls it.
+    fn shown(&self) -> String {
+        match self {
+            HostValue::Unit => "`()`".to_string(),
+            HostValue::Bool(_) => "a bool".to_string(),
+            HostValue::Int(_) => "an i64".to_string(),
+            HostValue::Float(_) => "an f64".to_string(),
+            HostValue::Str(_) => "a str".to_string(),
+            HostValue::Array(_) => "a Vec".to_string(),
+            HostValue::Tuple(items) => format!("a tuple of {}", items.len()),
+            HostValue::Struct { name, .. } => format!("the struct `{name}`"),
+            HostValue::Enum { name, .. } => format!("the enum `{name}`"),
+            HostValue::Map(_) => "a Map".to_string(),
+        }
+    }
+}
+
+impl HostKey {
+    fn is_a(&self, ty: &Type) -> bool {
+        matches!(
+            (ty, self),
+            (Type::Bool, HostKey::Bool(_))
+                | (Type::I64, HostKey::Int(_))
+                | (Type::Str, HostKey::Str(_))
+        )
+    }
+
+    fn shown(&self) -> String {
+        match self {
+            HostKey::Bool(b) => b.to_string(),
+            HostKey::Int(n) => n.to_string(),
+            HostKey::Str(s) => format!("{s:?}"),
+        }
+    }
+}
+
+fn repeated_key(key: &HostKey) -> String {
+    format!("a map has the key {} twice", key.shown())
 }
 
 fn find_type(interp: &CEKH, name: &str) -> Result<StrId> {
     interp
         .strings
         .find(name)
-        .filter(|name| interp.types.find(*name).is_some())
-        .ok_or_else(|| fault(format_args!("unknown type `{name}`")))
+        .filter(|name| interp.types().find(*name).is_some())
+        .ok_or_else(|| wrong(format!("unknown type `{name}`")))
 }
 
 /// The struct `name`, and its values in declaration order.
@@ -291,12 +523,12 @@ fn find_struct<'a>(
     name: &str,
     fields: &'a [(String, HostValue)],
 ) -> Result<(TypeDefId, Vec<&'a HostValue>)> {
-    let name = find_type(interp, name)?;
-    let record = interp.find_record(None, name).map_err(fault)?;
-    let RecordId::Struct(def) = record else {
-        return Err(JSError::InternalError("host boundary: not a struct"));
+    let id = find_type(interp, name)?;
+    let RecordId::Struct(def) = interp.find_record(None, id)? else {
+        return Err(wrong(format!("`{name}` is no struct")));
     };
-    Ok((def, in_declaration_order(interp, record, fields)?))
+    let values = in_declaration_order(interp, RecordId::Struct(def), fields)?;
+    Ok((def, values))
 }
 
 /// The variant `name::variant`, and its values in declaration order.
@@ -311,24 +543,21 @@ fn find_payload<'a>(
     let id = interp
         .strings
         .find(variant)
-        .ok_or_else(|| fault(format_args!("`{name}` has no variant `{variant}`")))?;
+        .ok_or_else(|| wrong(format!("`{name}` has no variant `{variant}`")))?;
     let variant = interp
-        .find_variant(scope, id)
-        .map_err(fault)?
-        .ok_or(JSError::InternalError("host boundary: unknown enum"))?;
+        .find_variant(scope, id)?
+        .ok_or_else(|| wrong(format!("`{name}` is no enum")))?;
     let values = match (interp.payload_shape(variant), payload) {
         (Some(PayloadShape::Unit), HostPayload::Unit) => Vec::new(),
         (Some(PayloadShape::Tuple(count)), HostPayload::Tuple(items)) => {
             let name = || format!("`{}`", interp.variant_name(variant));
-            Arity::Exactly(*count as usize)
-                .check(items.len(), name)
-                .map_err(fault)?;
+            Arity::Exactly(*count as usize).check(items.len(), name)?;
             items.iter().collect()
         }
         (Some(PayloadShape::Struct(_)), HostPayload::Struct(fields)) => {
             in_declaration_order(interp, RecordId::Variant(variant), fields)?
         }
-        _ => return Err(fault(interp.variant_form_fault(variant))),
+        _ => return Err(interp.variant_form_fault(variant)),
     };
     Ok((variant, values))
 }
@@ -343,11 +572,11 @@ fn in_declaration_order<'a>(
         .map(|(name, _)| {
             interp.strings.find(name).ok_or_else(|| {
                 let record = interp.record_name(record);
-                fault(format_args!("`{record}` has no field `{name}`"))
+                wrong(format!("`{record}` has no field `{name}`"))
             })
         })
         .collect::<Result<Vec<StrId>>>()?;
-    let slots = interp.slots(record, names, false).map_err(fault)?;
+    let slots = interp.slots(record, names, false)?;
     let mut values: Vec<(usize, &HostValue)> = slots
         .into_iter()
         .zip(fields.iter().map(|(_, value)| value))
@@ -356,9 +585,9 @@ fn in_declaration_order<'a>(
     Ok(values.into_iter().map(|(_, value)| value).collect())
 }
 
-/// Materialize a host value into the runtime's arenas. Fails where
-/// `check_host_value` does.
-pub fn from_host_value(interp: &mut CEKH, hv: &HostValue) -> Result<JSValue> {
+/// Materialize a host value into the runtime's arenas. [`check_answer`] comes
+/// first.
+pub(crate) fn from_host_value(interp: &mut CEKH, hv: &HostValue) -> Result<JSValue> {
     Ok(match hv {
         HostValue::Unit => JSValue::Unit,
         HostValue::Bool(b) => JSValue::Bool(*b),
@@ -377,7 +606,7 @@ pub fn from_host_value(interp: &mut CEKH, hv: &HostValue) -> Result<JSValue> {
             JSValue::Tuple(ObjId(id.index() as u32))
         }
         HostValue::Struct { name, fields } => {
-            let (def, values) = find_struct(interp, name, fields)?;
+            let (def, values) = find_struct(interp, name, fields).map_err(fault)?;
             let values = convert_all_in(interp, values)?;
             interp.new_struct(def, values)
         }
@@ -386,7 +615,7 @@ pub fn from_host_value(interp: &mut CEKH, hv: &HostValue) -> Result<JSValue> {
             variant,
             payload,
         } => {
-            let (variant, values) = find_payload(interp, name, variant, payload)?;
+            let (variant, values) = find_payload(interp, name, variant, payload).map_err(fault)?;
             let values = convert_all_in(interp, values)?;
             interp.new_variant(variant, values)
         }
@@ -400,7 +629,7 @@ pub fn from_host_value(interp: &mut CEKH, hv: &HostValue) -> Result<JSValue> {
                 };
                 let value = from_host_value(interp, value)?;
                 if data.insert(map_key, value).is_some() {
-                    return Err(repeated_key(key));
+                    return Err(fault(repeated_key(key)));
                 }
             }
             interp.new_map(data)

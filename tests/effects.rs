@@ -12,10 +12,6 @@ fn eval(source: &str) -> JSValue {
         .unwrap_or_else(|error| panic!("{source}: {error}"))
 }
 
-fn fails(source: &str) -> String {
-    Runtime::new().eval(source).unwrap_err().to_string()
-}
-
 #[test]
 fn a_clause_of_an_effect_without_an_answer_takes_no_resume() {
     for (source, value) in [
@@ -54,81 +50,6 @@ fn a_later_program_performs_and_handles_an_effect_of_an_earlier_one() {
         .unwrap();
     let value = rt.eval("handle { get() } with { Get!(resume) -> resume(5) }");
     assert_eq!(value.unwrap(), JSValue::Int(5));
-}
-
-#[test]
-fn performing_an_effect_that_nothing_declares_is_a_fault() {
-    let unknown = "unknown effect `Nope`";
-    assert_eq!(fails("perform Nope!()"), unknown);
-    assert_eq!(
-        fails("handle { perform Nope!() } with { Nope!(resume) -> resume(1) }"),
-        unknown
-    );
-
-    let mut rt = Runtime::new();
-    rt.grant("Nope").unwrap();
-    let error = rt.eval_hosted("perform Nope!()").unwrap_err();
-    assert_eq!(error.to_string(), unknown);
-}
-
-#[test]
-fn a_perform_gives_the_arguments_that_the_effect_declares() {
-    for (source, message) in [
-        (
-            "effect A(x: i64) -> i64; perform A!()",
-            "`A!` takes 1 argument, got 0",
-        ),
-        (
-            "effect A() -> i64; handle { perform A!(1) } with { A!(x, resume) -> x }",
-            "`A!` takes 0 arguments, got 1",
-        ),
-        (
-            "effect A(x: i64) -> i64; handle { perform A!(1) } with { A!(resume) -> resume(1) }",
-            "`A!` handler takes 0 arguments, got 1",
-        ),
-        (
-            "effect Fail(x: i64) -> !; handle { perform Fail!(1) } with { Fail!(x, resume) -> x }",
-            "`Fail!` handler takes 2 arguments, got 1",
-        ),
-    ] {
-        assert_eq!(fails(source), message, "{source}");
-    }
-
-    let mut rt = Runtime::new();
-    rt.grant("Ask").unwrap();
-    let error = rt.eval_hosted("host effect Ask(question: str) -> str; perform Ask!()");
-    assert_eq!(
-        error.unwrap_err().to_string(),
-        "`Ask!` takes 1 argument, got 0"
-    );
-}
-
-#[test]
-fn a_program_with_a_wrong_effect_declaration_does_not_load() {
-    for (source, message) in [
-        (
-            "effect A(); effect A();",
-            "SyntaxError: the effect `A` is already declared at 1:20",
-        ),
-        (
-            "effect A(); host effect A();",
-            "SyntaxError: the effect `A` is already declared at 1:25",
-        ),
-        (
-            "effect Print();",
-            "SyntaxError: `Print` is a built-in effect at 1:8",
-        ),
-        (
-            "host effect Fork();",
-            "SyntaxError: `Fork` is a built-in effect at 1:13",
-        ),
-        (
-            "host effect Quit() -> !;",
-            "SyntaxError: the host always answers, so `Quit` cannot return `!` at 1:23",
-        ),
-    ] {
-        assert_eq!(fails(source), message, "{source}");
-    }
 }
 
 #[test]

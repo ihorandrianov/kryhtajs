@@ -94,7 +94,7 @@ impl CEKH {
                 list("(", elements, close, is_new)
             }
             ObjectKind::Struct(data) => {
-                let fields = self.types.fields(data.def).unwrap_or(&[]);
+                let fields = self.types().fields(data.def).unwrap_or(&[]);
                 let names = fields.iter().map(|field| self.name_text(field.name));
                 record(self.type_name(data.def).into(), names, &data.fields, is_new)
             }
@@ -142,14 +142,14 @@ impl CEKH {
 
     /// `Shape::Circle`
     pub(crate) fn variant_name(&self, id: VariantId) -> String {
-        let name = self.types.variant(id).map(|variant| variant.name);
+        let name = self.types().variant(id).map(|variant| variant.name);
         debug_assert!(name.is_some(), "{id:?} is not in the table");
         let name = name.map_or("?", |name| self.name_text(name));
         format!("{}::{name}", self.type_name(id.def))
     }
 
     pub(crate) fn payload_shape(&self, id: VariantId) -> Option<&PayloadShape> {
-        self.types.variant(id).map(|variant| &variant.payload)
+        self.types().variant(id).map(|variant| &variant.payload)
     }
 }
 

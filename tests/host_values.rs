@@ -6,6 +6,7 @@ const TYPES: &str = "
     struct Point { x: i64, y: i64 }
     enum Shape { Dot, Circle(i64), Rect { w: i64, h: i64 } }
     struct Node { id: i64, mut next: Option<Node> }
+    enum Deep { End, Next(Deep) }
 ";
 
 fn asking(source: &str) -> (Runtime, RunOutcome) {
@@ -40,9 +41,9 @@ fn finish(runtime: &mut Runtime) -> String {
     runtime.interpreter.to_string(value)
 }
 
-/// What the program sees when the host answers `value`.
-fn received(value: HostValue) -> Result<String, String> {
-    let (mut runtime, outcome) = asking("host effect Ask() -> i64; perform Ask!()");
+/// What the program sees when it asks for a `ty` and the host answers `value`.
+fn received(ty: &str, value: HostValue) -> Result<String, String> {
+    let (mut runtime, outcome) = asking(&format!("host effect Ask() -> {ty}; perform Ask!()"));
     answer(&mut runtime, &outcome, value).map_err(|error| error.to_string())?;
     Ok(finish(&mut runtime))
 }
@@ -127,16 +128,30 @@ fn a_program_sends_structs_enums_and_maps() {
 
 #[test]
 fn a_host_answers_structs_enums_and_maps() {
-    for (value, expected) in [
-        (point(&[("x", 1), ("y", 2)]), "Point { x: 1, y: 2 }"),
-        // The names say what is what, not the order.
-        (point(&[("y", 2), ("x", 1)]), "Point { x: 1, y: 2 }"),
-        (variant("Shape", "Dot", HostPayload::Unit), "Shape::Dot"),
+    for (ty, value, expected) in [
         (
+            "Point",
+            point(&[("x", 1), ("y", 2)]),
+            "Point { x: 1, y: 2 }",
+        ),
+        // The names say what is what, not the order.
+        (
+            "Point",
+            point(&[("y", 2), ("x", 1)]),
+            "Point { x: 1, y: 2 }",
+        ),
+        (
+            "Shape",
+            variant("Shape", "Dot", HostPayload::Unit),
+            "Shape::Dot",
+        ),
+        (
+            "Option<Point>",
             some(point(&[("x", 1), ("y", 2)])),
             "Option::Some(Point { x: 1, y: 2 })",
         ),
         (
+            "Shape",
             variant(
                 "Shape",
                 "Rect",
@@ -145,6 +160,7 @@ fn a_host_answers_structs_enums_and_maps() {
             "Shape::Rect { w: 1, h: 2 }",
         ),
         (
+            "Map<bool, i64>",
             HostValue::Map(vec![
                 (HostKey::Bool(true), HostValue::Int(1)),
                 (HostKey::Bool(false), HostValue::Int(2)),
@@ -153,86 +169,101 @@ fn a_host_answers_structs_enums_and_maps() {
         ),
     ] {
         let shown = format!("{value:?}");
-        assert_eq!(received(value).as_deref(), Ok(expected), "{shown}");
+        assert_eq!(received(ty, value).as_deref(), Ok(expected), "{shown}");
     }
 }
 
 #[test]
-fn an_answer_that_names_something_unknown_is_refused() {
+fn an_answer_of_another_type_is_refused() {
     let one = || vec![HostValue::Int(1)];
-    for (value, expected) in [
+    let named = |name: &str| HostValue::Struct {
+        name: name.to_string(),
+        fields: vec![],
+    };
+    for (ty, value, expected) in [
         (
-            HostValue::Struct {
-                name: "Pt".to_string(),
-                fields: vec![],
-            },
-            "host boundary: unknown type `Pt`",
+            "Point",
+            named("Pt"),
+            "expected `Point`, found the struct `Pt`",
         ),
         (
-            HostValue::Struct {
-                name: "Shape".to_string(),
-                fields: vec![],
-            },
-            "host boundary: `Shape` is an enum, name one of its variants",
+            "Point",
+            named("Shape"),
+            "expected `Point`, found the struct `Shape`",
         ),
         (
+            "Shape",
+            named("Shape"),
+            "expected `Shape`, found the struct `Shape`",
+        ),
+        (
+            "Point",
             point(&[("x", 1), ("z", 2)]),
-            "host boundary: `Point` has no field `z`",
+            "`Point` has no field `z`",
         ),
+        ("Point", point(&[("x", 1)]), "`Point` needs its field `y`"),
         (
-            point(&[("x", 1)]),
-            "host boundary: `Point` needs its field `y`",
-        ),
-        (
+            "Point",
             point(&[("x", 1), ("x", 1), ("y", 1)]),
-            "host boundary: the field `x` is given twice",
+            "the field `x` is given twice",
         ),
         (
+            "Shape",
             variant("Oval", "Dot", HostPayload::Unit),
-            "host boundary: unknown type `Oval`",
+            "expected `Shape`, found the enum `Oval`",
         ),
         (
+            "Point",
             variant("Point", "Dot", HostPayload::Unit),
-            "host boundary: `Point` is a struct and has no variants",
+            "expected `Point`, found the enum `Point`",
         ),
         (
+            "Shape",
             variant("Shape", "Oval", HostPayload::Unit),
-            "host boundary: `Shape` has no variant `Oval`",
+            "`Shape` has no variant `Oval`",
         ),
         (
+            "Shape",
             variant("Shape", "Circle", HostPayload::Unit),
-            "host boundary: `Shape::Circle` is written `Shape::Circle(..)`",
+            "`Shape::Circle` is written `Shape::Circle(..)`",
         ),
         (
+            "Shape",
             variant("Shape", "Dot", HostPayload::Tuple(one())),
-            "host boundary: `Shape::Dot` holds no values",
+            "`Shape::Dot` holds no values",
         ),
         (
+            "Shape",
             variant(
                 "Shape",
                 "Circle",
                 HostPayload::Tuple([one(), one()].concat()),
             ),
-            "host boundary: `Shape::Circle` takes 1 argument, got 2",
+            "`Shape::Circle` takes 1 argument, got 2",
         ),
         (
+            "Shape",
             variant("Shape", "Rect", HostPayload::Struct(fields(&[("w", 1)]))),
-            "host boundary: `Shape::Rect` needs its field `h`",
+            "`Shape::Rect` needs its field `h`",
         ),
         (
+            "Map<i64, ()>",
             HostValue::Map(vec![
                 (HostKey::Int(1), HostValue::Unit),
                 (HostKey::Int(1), HostValue::Unit),
             ]),
-            "host boundary: a map has the key 1 twice",
+            "a map has the key 1 twice",
         ),
         // The mistake can be anywhere inside.
         (
+            "Vec<(Option<Point>,)>",
             HostValue::Array(vec![HostValue::Tuple(vec![some(point(&[]))])]),
-            "host boundary: `Point` needs its field `x`",
+            "at `[0].0.Some.0`: `Point` needs its field `x`",
         ),
     ] {
-        assert_eq!(received(value), Err(expected.to_string()));
+        let shown = format!("{value:?}");
+        let expected = format!("host answer to `Ask!`: {expected}");
+        assert_eq!(received(ty, value), Err(expected), "{shown}");
     }
 }
 
@@ -246,16 +277,13 @@ fn a_refused_answer_changes_nothing_and_is_not_recorded() {
     runtime.grant("Ask").unwrap();
     runtime.record_to(log).unwrap();
     let outcome = runtime
-        .eval_hosted(&format!("host effect Ask() -> i64; {TYPES} perform Ask!()"))
+        .eval_hosted(&format!(
+            "host effect Ask() -> Point; {TYPES} perform Ask!()"
+        ))
         .unwrap();
     let before = std::fs::read(log).unwrap();
     let objects = runtime.interpreter.objects.allocations();
-    answer(
-        &mut runtime,
-        &outcome,
-        HostValue::Array(vec![some(HostValue::Unit), point(&[])]),
-    )
-    .unwrap_err();
+    answer(&mut runtime, &outcome, point(&[("x", 1)])).unwrap_err();
     assert_eq!(std::fs::read(log).unwrap(), before);
     assert_eq!(runtime.interpreter.objects.allocations(), objects);
 
@@ -304,7 +332,7 @@ fn a_value_that_is_nested_too_deep_cannot_cross() {
     // A value of `Deep` that holds `levels` others inside of it.
     let nested = |levels: u32| {
         format!(
-            "enum Deep {{ End, Next(Deep) }} host effect Ask(value: Deep) -> i64;
+            "{TYPES} host effect Ask(value: Deep) -> i64;
              let mut v = Deep::End;
              for i in 0..{levels} {{ v = Deep::Next(v); }} perform Ask!(v)"
         )
@@ -325,12 +353,15 @@ fn a_value_that_is_nested_too_deep_cannot_cross() {
         );
     }
 
-    let mut value = HostValue::Unit;
+    let mut value = variant("Deep", "End", HostPayload::Unit);
     for _ in 0..257 {
-        value = HostValue::Array(vec![value]);
+        value = variant("Deep", "Next", HostPayload::Tuple(vec![value]));
     }
+    let first_steps = ".Next.0".repeat(10);
     assert_eq!(
-        received(value),
-        Err("host boundary: a value nested deeper than 256 cannot cross".to_string())
+        received("Deep", value),
+        Err(format!(
+            "host answer to `Ask!`: at `{first_steps}..`: a value nested deeper than 256 cannot cross"
+        ))
     );
 }

@@ -18,15 +18,6 @@ fn assert_printed(cases: &[(&str, &str)]) {
     }
 }
 
-fn assert_faults(cases: &[(&str, &str)]) {
-    for (source, expected) in cases {
-        match Runtime::new().eval(source) {
-            Ok(value) => panic!("{source}: expected a fault, got {value:?}"),
-            Err(error) => assert_eq!(error.to_string(), *expected, "{source}"),
-        }
-    }
-}
-
 fn restored(runtime: &Runtime) -> Runtime {
     let bytes = vuzol::snapshot::write_runtime(runtime, &runtime.ready_queue);
     Runtime::from_snapshot(&bytes).unwrap()
@@ -79,24 +70,6 @@ fn a_key_is_a_bool_an_i64_or_a_str() {
             "Option::Some(1)",
         ),
     ]);
-    assert_faults(&[
-        (
-            "Map::new().insert(1.0, 1)",
-            "the key of a map is a bool, an i64 or a str, got f64",
-        ),
-        (
-            "Map::new().get((1, 2))",
-            "the key of a map is a bool, an i64 or a str, got tuple",
-        ),
-        (
-            "Map::new().contains_key(())",
-            "the key of a map is a bool, an i64 or a str, got unit",
-        ),
-        (
-            "Map::new().remove([1])",
-            "the key of a map is a bool, an i64 or a str, got array",
-        ),
-    ]);
 }
 
 #[test]
@@ -115,24 +88,6 @@ fn a_map_keeps_the_order_in_which_keys_came() {
     ] {
         assert_eq!(printed(&format!("{build} {then}")), expected, "{then}");
     }
-}
-
-#[test]
-fn what_a_map_cannot_do_is_a_fault() {
-    assert_faults(&[
-        ("Map::new", "`Map::new` is written `Map::new()`"),
-        ("Map::new(1)", "`Map::new` takes 0 arguments, got 1"),
-        ("Map::from()", "unknown path `Map::from`"),
-        ("Map::new().push(1)", "map has no method `push`"),
-        ("Map::new().insert(1)", "`insert` takes 2 arguments, got 1"),
-        ("[1].insert(1, 2)", "array has no method `insert`"),
-        ("Map::new()[1]", "cannot index map"),
-        ("Map::new() == Map::new()", "cannot compare map with map"),
-        (
-            "for x in Map::new() { 1; }",
-            "`for` walks an array, got map",
-        ),
-    ]);
 }
 
 #[test]

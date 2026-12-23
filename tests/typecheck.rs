@@ -1,12 +1,10 @@
 //! What the type checker accepts, and what it says about the rest.
 
 use vuzol::parser::{ParsedProgram, Parser};
-use vuzol::runtime::Runtime;
 use vuzol::string_pool::StringPool;
-use vuzol::type_table::{PayloadShape, Shape, TypeTable};
 use vuzol::typecheck::diagnostics::Diagnostic;
 use vuzol::typecheck::{Checked, Session};
-use vuzol::types::{Names, TypeDefId};
+use vuzol::types::Names;
 
 /// Programs checked one after another, as a REPL evaluates them.
 struct Repl {
@@ -2227,75 +2225,6 @@ mod sessions {
         );
         repl.rejects("|n: New| n", &["E0412 ‹New› unknown type `New`"]);
         repl.accepts("struct New { x: bool } New { x: true }", "New");
-    }
-
-    /// A `TypeDefId` must mean the same type to both.
-    #[test]
-    fn the_checker_and_the_runtime_have_one_table_of_types() {
-        let mut repl = Repl::new();
-        let mut runtime = Runtime::new();
-        for source in [
-            "enum B { X(A), Y { a: i64, b: A } } struct A { mut x: i64, y: Option<B> }",
-            "struct C {} effect Ask(question: str, tries: i64) -> C; effect Fail() -> !;",
-        ] {
-            let refused = "struct D {} struct D {} effect Ask() -> !;";
-            repl.check(refused).unwrap_err();
-            runtime.eval(refused).unwrap_err();
-            repl.accepts(source, "()");
-            runtime.eval(source).unwrap();
-        }
-        let show = |table: &TypeTable, strings: &StringPool| -> Vec<String> {
-            let name = |id| strings.get(id).unwrap().to_string();
-            (0..)
-                .map_while(|id| table.get(TypeDefId(id)))
-                .map(|declared| match &declared.shape {
-                    Shape::Struct(fields) => {
-                        let fields = fields.iter().map(|field| (name(field.name), field.mutable));
-                        format!("{} {:?}", name(declared.name), fields.collect::<Vec<_>>())
-                    }
-                    Shape::Enum(variants) => {
-                        let variants = variants.iter().map(|variant| match &variant.payload {
-                            PayloadShape::Struct(fields) => {
-                                let fields: Vec<_> =
-                                    fields.iter().map(|field| name(*field)).collect();
-                                format!("{} {fields:?}", name(variant.name))
-                            }
-                            payload => format!("{} {}", name(variant.name), payload.len()),
-                        });
-                        format!("{} {:?}", name(declared.name), variants.collect::<Vec<_>>())
-                    }
-                })
-                .collect()
-        };
-        let checked = show(repl.session.types(), &repl.strings);
-        assert_eq!(
-            checked,
-            show(&runtime.interpreter.types, &runtime.interpreter.strings)
-        );
-        assert_eq!(
-            checked[checked.len() - 3..],
-            [
-                r#"B ["X 1", "Y [\"a\", \"b\"]"]"#,
-                r#"A [("x", true), ("y", false)]"#,
-                "C []"
-            ]
-        );
-
-        let show = |table: &TypeTable, strings: &StringPool| -> Vec<String> {
-            let effects = table.user_effects().iter();
-            effects
-                .map(|effect| {
-                    let name = strings.get(effect.name).unwrap();
-                    format!("{name} {} {:?}", effect.arity, effect.answer)
-                })
-                .collect()
-        };
-        let checked = show(repl.session.types(), &repl.strings);
-        assert_eq!(
-            checked,
-            show(&runtime.interpreter.types, &runtime.interpreter.strings)
-        );
-        assert_eq!(checked, ["Ask 2 arguments Value", "Fail 0 arguments Never"]);
     }
 
     #[test]

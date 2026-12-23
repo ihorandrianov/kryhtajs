@@ -2,6 +2,9 @@
 //! So a closure keeps what was in scope where it was written, whatever the
 //! same block or a later program declares.
 
+mod common;
+
+use common::rejection;
 use vuzol::host::{HostValue, RunOutcome};
 use vuzol::runtime::Runtime;
 use vuzol::snapshot::write_runtime;
@@ -20,10 +23,6 @@ fn run_session(programs: &[&str]) -> JSValue {
             .unwrap_or_else(|error| panic!("{error}\n{source}"));
     }
     last
-}
-
-fn fault(source: &str) -> String {
-    Runtime::new().eval(source).unwrap_err().to_string()
 }
 
 #[test]
@@ -86,8 +85,15 @@ fn functions_of_one_run_see_each_other_across_a_declaration() {
 
 #[test]
 fn a_name_declared_later_is_unknown() {
-    assert!(fault("fn get() -> i64 { x } let x = 1; get()").contains("`x`"));
-    assert!(fault("let again = |n| again(n); again(1)").contains("`again`"));
+    for (source, expected) in [
+        (
+            "fn get() -> i64 { x } let x = 1; get()",
+            "`x` is declared later",
+        ),
+        ("let again = |n| again(n); again(1)", "unknown name `again`"),
+    ] {
+        assert_eq!(rejection(&mut Runtime::new(), source), expected);
+    }
 }
 
 /// Each resumption runs the rest of the block again, so it must not write the

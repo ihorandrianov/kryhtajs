@@ -9,14 +9,15 @@ use crate::env::EnvId;
 use crate::error::{FaultKind, JSError, Result};
 use crate::fuel::{MeterId, Meters};
 use crate::gc::GC;
-use crate::host::{CallId, HostValue, PendingCall, RunOutcome};
+use crate::host::{CallId, HostValue, PendingCall, RunOutcome, check_answer};
 use crate::object::{FunctionData, ObjectKind};
-use crate::parser::Parser;
+use crate::parser::{ParsedProgram, Parser};
 use crate::replay::{LogEvent, LogHeader, LogMode, LogWriter};
-use crate::span::LineCol;
 use crate::storage::StorageRef;
 use crate::string_pool::{StrId, StringPool};
 use crate::type_table::prelude;
+use crate::typecheck::diagnostics::{Diagnostic, Rejection};
+use crate::typecheck::{Checked, Session};
 use crate::value::JSValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -120,6 +121,25 @@ pub enum EffectResult {
     Spawned(FiberId),
 }
 
+/// Which host effects a run can perform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostEffects {
+    None,
+    Granted,
+}
+
+/// A program that passed every check, with the state that the runtime has once
+/// it starts.
+pub(crate) struct AcceptedProgram {
+    strings: StringPool,
+    ast: AstArena,
+    session: Session,
+}
+
+fn rejected(source: &str, diagnostics: Vec<Diagnostic>) -> JSError {
+    JSError::Rejected(Box::new(Rejection::new(source, diagnostics)))
+}
+
 pub struct Runtime {
     pub interpreter: CEKH,
     pub fibers: Vec<Fiber>,
@@ -132,9 +152,8 @@ pub struct Runtime {
     /// earlier evals stay resolvable.
     pub(crate) ast: AstArena,
     /// Which effect names are handleable by the runtime itself (builtins)
-    /// or granted to cross the host boundary. Anything else faults at the
-    /// perform site unless an in-language handler catches it first.
-    pub effects: HashMap<StrId, EffectKind>,
+    /// or granted to cross the host boundary.
+    pub(crate) effects: HashMap<StrId, EffectKind>,
     /// Replay-log state. Off by default; see src/replay.rs.
     pub(crate) log: LogMode,
     /// Backend for Snapshot! checkpoints, host checkpoints, and replay logs.
@@ -183,7 +202,7 @@ impl Runtime {
     }
 
     /// Grant the script permission to perform `name` as a host effect.
-    /// Ungranted, unhandled effects fail at the perform site. Grants are
+    /// A program that needs an ungranted one does not start. Grants are
     /// frozen once a recorded or replaying run starts: the log header is
     /// the single source of truth for what the run was allowed to do.
     pub fn grant(&mut self, name: &str) -> Result<()> {
@@ -193,6 +212,11 @@ impl Runtime {
             ));
         }
         let id = self.interpreter.strings.intern(name);
+        if let Some(EffectKind::Builtin(_)) = self.effects.get(&id) {
+            return Err(JSError::Message(format!(
+                "grant: `{name}` is a built-in effect, which needs no grant"
+            )));
+        }
         self.effects.insert(id, EffectKind::Host);
         Ok(())
     }
@@ -369,7 +393,7 @@ impl Runtime {
     }
 
     /// Host-triggered checkpoint. Callable between runs — typically after
-    /// `run_hosted` returned `Pending` — when `self.ast` holds the session AST.
+    /// a run returned `Pending` — when `self.ast` holds the session AST.
     pub fn snapshot(&mut self, key: &str) -> Result<()> {
         let ready = self.ready_queue.clone();
         let bytes = crate::snapshot::write_runtime(self, &ready);
@@ -378,71 +402,101 @@ impl Runtime {
         })
     }
 
-    /// Parse and run source against this runtime's persistent session state.
-    /// Parses against clones and commits only on success, so a syntax error
-    /// leaves the session (string pool, AST, top-level bindings) intact.
-    pub fn eval(&mut self, source: &str) -> Result<JSValue> {
-        self.load(source)?;
-        let ast = std::mem::take(&mut self.ast);
-        let result = self.run(&ast);
-        self.ast = ast;
-        result
+    /// Checks `source` against what the programs so far declared, without
+    /// running it. Answers the warnings. The host effects that the program needs
+    /// are no error here, because they depend on how it is run.
+    pub fn check(&self, source: &str) -> Result<Vec<Diagnostic>> {
+        Ok(self.checked(source)?.1.warnings)
     }
 
-    /// Makes `source` the program that runs next. A program that is refused
-    /// changes nothing.
-    pub(crate) fn load(&mut self, source: &str) -> Result<()> {
+    /// Checks `source` and runs it. Later programs see its declarations and its
+    /// top-level bindings. A program that is refused changes nothing.
+    ///
+    /// The whole program must stay inside the language. Use `eval_hosted` for one
+    /// that needs a host effect.
+    pub fn eval(&mut self, source: &str) -> Result<JSValue> {
+        if !matches!(self.log, LogMode::Off) {
+            return Err(JSError::Message(
+                "eval: a recorded run must start via eval_hosted".to_string(),
+            ));
+        }
+        let program = self.accept(source, HostEffects::None)?;
+        match self.start(program)? {
+            RunOutcome::Done(v) => Ok(v),
+            RunOutcome::Pending(_) => Err(JSError::InternalError(
+                "a program without a host effect waits for the host",
+            )),
+            RunOutcome::OutOfFuel { spent } => Err(JSError::Message(format!(
+                "run out of fuel after {spent} steps; use eval_hosted and add_fuel to resume"
+            ))),
+            RunOutcome::OutOfMemory { live, limit } => Err(JSError::Message(format!(
+                "run out of memory: {live} live logical bytes exceeds limit {limit}; use eval_hosted and raise_memory_limit to resume"
+            ))),
+        }
+    }
+
+    fn checked(&self, source: &str) -> Result<(ParsedProgram, Checked)> {
         let program =
             Parser::with_state(source, self.interpreter.strings.clone(), self.ast.clone())?
                 .parse_program()?;
-        let mut types = self.interpreter.types.clone();
-        let declared = types.declare(&program.strings, &program.surface);
-        let first_error = declared
-            .errors
-            .iter()
-            .min_by_key(|error| error.span().start);
-        if let Some(error) = first_error {
-            return Err(JSError::syntax(
-                error.message(&program.strings),
-                LineCol::of(source, error.span().start),
-            ));
+        let mut session = self.interpreter.session.clone();
+        // The last program may have ended before it made all of its bindings.
+        session.keep_globals(self.interpreter.envs.top_level_depth());
+        let checked = session
+            .into_checked(&program)
+            .map_err(|errors| rejected(source, errors))?;
+        Ok((program, checked))
+    }
+
+    /// The only way to a program that can run.
+    pub(crate) fn accept(&self, source: &str, effects: HostEffects) -> Result<AcceptedProgram> {
+        let (program, checked) = self.checked(source)?;
+        let ungranted = checked.ungranted(&program.strings, |name| match effects {
+            HostEffects::None => false,
+            HostEffects::Granted => self.effects.get(&name) == Some(&EffectKind::Host),
+        });
+        if !ungranted.is_empty() {
+            return Err(rejected(source, ungranted));
         }
+        Ok(AcceptedProgram {
+            strings: program.strings,
+            ast: program.arena,
+            session: checked.session,
+        })
+    }
+
+    /// Runs a program that `accept` made for this runtime as it is now.
+    pub(crate) fn start(&mut self, program: AcceptedProgram) -> Result<RunOutcome> {
         self.interpreter.strings = program.strings;
-        self.interpreter.types = types;
+        self.interpreter.session = program.session;
+        self.ast = program.ast;
+        let ast = std::mem::take(&mut self.ast);
+        let result = self.run_from_start(&ast);
+        self.ast = ast;
+        debug_assert!(
+            !matches!(result, Ok(RunOutcome::Done(_)))
+                || self.interpreter.envs.top_level_depth() == self.interpreter.session.depth(),
+            "the machine makes the frames that the checker counted"
+        );
+        result
+    }
+
+    /// Runs a program that the checker may refuse. A crafted snapshot can put the
+    /// machine in the same states, so its own guards need tests.
+    #[cfg(test)]
+    pub(crate) fn eval_unchecked(&mut self, source: &str) -> Result<RunOutcome> {
+        let program =
+            Parser::with_state(source, self.interpreter.strings.clone(), self.ast.clone())?
+                .parse_program()?;
+        self.interpreter.session = self.interpreter.session.clone().declaring(&program);
+        self.interpreter.strings = program.strings;
+        self.ast = AstArena::new();
+        let result = self.run_from_start(&program.arena);
         self.ast = program.arena;
-        Ok(())
+        result
     }
 
-    /// Run to completion, requiring the whole program to stay inside the
-    /// language: a host call surfacing is an error rather than a value.
-    /// Use `run_hosted` for programs that perform granted host effects.
-    pub fn run(&mut self, ast: &AstArena) -> Result<JSValue> {
-        match self.run_hosted(ast)? {
-            RunOutcome::Done(v) => Ok(v),
-            RunOutcome::Pending(calls) => Err(JSError::Message(format!(
-                "effect '{}' suspended to the host; use run_hosted/eval_hosted",
-                calls[0].effect
-            ))),
-            RunOutcome::OutOfFuel { spent } => Err(JSError::Message(format!(
-                "run out of fuel after {spent} steps; use run_hosted/eval_hosted and add_fuel to resume"
-            ))),
-            RunOutcome::OutOfMemory { live, limit } => Err(JSError::Message(format!(
-                "run out of memory: {live} live logical bytes exceeds limit {limit}; use run_hosted/eval_hosted and raise_memory_limit to resume"
-            ))),
-        }
-    }
-
-    pub fn run_hosted(&mut self, ast: &AstArena) -> Result<RunOutcome> {
-        if !matches!(self.log, LogMode::Off) {
-            return Err(JSError::Message(
-                "run_hosted: a recorded run must start via eval_hosted (the log header embeds the source text)"
-                    .to_string(),
-            ));
-        }
-        self.run_hosted_fresh(ast)
-    }
-
-    pub(crate) fn run_hosted_fresh(&mut self, ast: &AstArena) -> Result<RunOutcome> {
+    fn run_from_start(&mut self, ast: &AstArena) -> Result<RunOutcome> {
         // Parse has committed by the time any run starts: everything
         // interned so far (builtins, effect names, AST identifiers and
         // literals) is permanent. The AST is not traced by GC.
@@ -538,6 +592,8 @@ impl Runtime {
         result
     }
 
+    /// Checks `source` and runs it until it ends, waits for the host or is out of
+    /// fuel or memory. A program that is refused changes nothing.
     pub fn eval_hosted(&mut self, source: &str) -> Result<RunOutcome> {
         if matches!(self.log, LogMode::Recording(_) | LogMode::Replaying) {
             return Err(JSError::Message(
@@ -545,12 +601,9 @@ impl Runtime {
                     .to_string(),
             ));
         }
-        self.load(source)?;
+        let program = self.accept(source, HostEffects::Granted)?;
 
-        if matches!(self.log, LogMode::Armed { .. }) {
-            let LogMode::Armed { key } = std::mem::replace(&mut self.log, LogMode::Off) else {
-                unreachable!("checked by matches! above");
-            };
+        if let LogMode::Armed { key } = &self.log {
             let header = LogHeader {
                 source: source.to_string(),
                 grants: self.granted_names(),
@@ -558,17 +611,11 @@ impl Runtime {
                 quantum: self.quantum,
                 memory: self.interpreter.heap.limit,
             };
-            self.log = LogMode::Recording(LogWriter::create(
-                self.storage.clone(),
-                &key,
-                &header,
-            )?);
+            let writer = LogWriter::create(self.storage.clone(), key, &header)?;
+            self.log = LogMode::Recording(writer);
         }
 
-        let ast = std::mem::take(&mut self.ast);
-        let result = self.run_hosted_fresh(&ast);
-        self.ast = ast;
-        result
+        self.start(program)
     }
 
     /// Deliver a host answer to a suspended `perform` and mark its fiber
@@ -582,41 +629,20 @@ impl Runtime {
             ));
         }
         let fiber_id = id.0;
-        let is_pending = self.fibers.iter().any(|f| {
-            f.id == fiber_id && matches!(f.status, FiberStatus::BlockedOnHost { .. })
-        });
-        if !is_pending {
+        let Some((effect, args)) = self.pending_call(fiber_id) else {
             return Err(JSError::Message(format!(
                 "resume_with: no pending host call for fiber {}",
                 fiber_id.0
             )));
-        }
+        };
         // Before the log has it: a wrong answer in the log would fail every
         // replay.
-        crate::host::check_host_value(&self.interpreter, &value)?;
+        check_answer(&self.interpreter, effect, &value)?;
         if matches!(self.log, LogMode::Recording(_)) {
-            // Only the recording path needs effect/args off the fiber — the
-            // clone would be wasted work on every plain (non-logged) call.
-            let (effect, args) = self
-                .fibers
-                .iter()
-                .find_map(|f| match (&f.id, &f.status) {
-                    (fid, FiberStatus::BlockedOnHost { effect, args }) if *fid == fiber_id => {
-                        Some((*effect, args.clone()))
-                    }
-                    _ => None,
-                })
-                .expect("checked pending above");
-            let effect_name = self
-                .interpreter
-                .strings
-                .get(effect)
-                .unwrap_or("")
-                .to_string();
             let event = LogEvent::HostAnswer {
                 call_id: fiber_id.0,
-                effect: effect_name,
-                args,
+                effect: self.interpreter.name_text(effect).to_string(),
+                args: args.to_vec(),
                 answer: value.clone(),
             };
             let steps = self.steps_total;
@@ -629,6 +655,17 @@ impl Runtime {
         self.apply_host_answer(fiber_id, &value)
     }
 
+    /// The host effect that `fiber` waits for, and its arguments.
+    pub(crate) fn pending_call(&self, fiber: FiberId) -> Option<(StrId, &[HostValue])> {
+        self.fibers.iter().find_map(|f| match &f.status {
+            FiberStatus::BlockedOnHost { effect, args } if f.id == fiber => {
+                Some((*effect, args.as_slice()))
+            }
+            _ => None,
+        })
+    }
+
+    /// The answer must have passed `check_answer`.
     pub(crate) fn apply_host_answer(&mut self, fiber_id: FiberId, value: &HostValue) -> Result<()> {
         let v = crate::host::from_host_value(&mut self.interpreter, value)?;
         self.unblock_fiber(fiber_id, v);
@@ -1239,16 +1276,6 @@ mod host_effect_tests {
     use super::*;
 
     #[test]
-    fn ungranted_effect_faults_with_named_error() {
-        let mut rt = Runtime::new();
-        let err = rt.eval("effect Nope(x: i64) -> (); perform Nope!(1)").unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "effect 'Nope' is not handled and not granted"
-        );
-    }
-
-    #[test]
     fn granted_effect_blocks_the_fiber() {
         use crate::host::RunOutcome;
         let mut rt = Runtime::new();
@@ -1296,15 +1323,6 @@ mod host_effect_tests {
     }
 
     #[test]
-    fn plain_eval_errors_when_a_host_call_surfaces() {
-        let mut rt = Runtime::new();
-        rt.grant("Ask").unwrap();
-        let err = rt.eval("host effect Ask(n: i64) -> i64; perform Ask!(1)").unwrap_err();
-        assert!(err.to_string().contains("Ask"), "{err}");
-        assert!(err.to_string().contains("run_hosted"), "{err}");
-    }
-
-    #[test]
     fn resume_with_unknown_call_id_is_an_error() {
         use crate::host::{CallId, HostValue};
         let mut rt = Runtime::new();
@@ -1325,21 +1343,13 @@ mod host_effect_tests {
     }
 
     #[test]
-    fn unconvertible_args_fault_at_perform_site() {
-        let mut rt = Runtime::new();
-        rt.grant("Ask").unwrap();
-        let err = rt.eval("host effect Ask(value: i64) -> i64; perform Ask!(|x| x)").unwrap_err();
-        assert!(err.to_string().contains("cannot convert"), "{err}");
-    }
-
-    #[test]
     fn two_fibers_pend_concurrently_and_answer_out_of_order() {
         use crate::host::{HostValue, RunOutcome};
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
         let outcome = rt
             .eval_hosted(
-                "host effect Ask(question: str) -> str;\n\
+                "host effect Ask(question: str) -> i64;\n\
                  let a = perform Fork!(|| perform Ask!(\"first\"));\n\
                  let b = perform Fork!(|| perform Ask!(\"second\"));\n\
                  match (perform Join!(a), perform Join!(b)) {\n\
@@ -1383,7 +1393,7 @@ mod host_effect_tests {
         rt.grant("Ask").unwrap();
         let outcome = rt
             .eval_hosted(
-                "host effect Ask(question: str) -> str;\n\
+                "host effect Ask(question: str) -> i64;\n\
                  let a = perform Fork!(|| perform Ask!(\"one\"));\n\
                  let b = perform Fork!(|| perform Ask!(\"two\"));\n\
                  let ra = perform Join!(a);\n\
@@ -1430,7 +1440,7 @@ mod host_effect_tests {
         // completes on its own. run_hosted_continue must report the root's
         // recorded result once the child is answered, not the () placeholder.
         let outcome = rt
-            .eval_hosted("host effect Ask(question: str) -> str; let a = perform Fork!(|| perform Ask!(\"bg\")); 7")
+            .eval_hosted("host effect Ask(question: str) -> i64; let a = perform Fork!(|| perform Ask!(\"bg\")); 7")
             .unwrap();
         let RunOutcome::Pending(calls) = outcome else {
             panic!("expected Pending, child should be blocked on Ask");
@@ -1451,7 +1461,7 @@ mod host_effect_tests {
         use crate::host::{HostValue, RunOutcome};
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
-        let RunOutcome::Pending(calls) = rt.eval_hosted("host effect Ask(question: str) -> str; perform Ask!(\"q\")").unwrap() else {
+        let RunOutcome::Pending(calls) = rt.eval_hosted("host effect Ask(question: str) -> i64; perform Ask!(\"q\")").unwrap() else {
             panic!()
         };
 
@@ -1490,7 +1500,7 @@ mod host_effect_tests {
         // asked.
         let outcome = rt
             .eval_hosted(
-                "host effect Ask(shared: Shared) -> ();\n\
+                "host effect Ask(shared: Shared) -> i64;\n\
                  struct Shared { mut v: i64 }\n\
                  let o = Shared { v: 1 };\n\
                  let a = perform Fork!(|| perform Ask!(o));\n\
@@ -1717,15 +1727,6 @@ mod fuel_fork_tests {
             .eval("let f = perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(5000) }); 1")
             .unwrap_err();
         assert!(err.to_string().contains("insufficient fuel"), "{err}");
-    }
-
-    #[test]
-    fn fork_with_non_integer_fuel_is_a_type_error() {
-        let mut rt = Runtime::new();
-        let err = rt
-            .eval("perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(\"lots\") })")
-            .unwrap_err();
-        assert!(err.to_string().contains("fuel"), "{err}");
     }
 
     #[test]

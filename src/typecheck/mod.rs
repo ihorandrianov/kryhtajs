@@ -12,6 +12,7 @@ pub mod unify;
 mod context;
 mod declare;
 mod effect;
+mod encode;
 mod expr;
 mod handle;
 mod item;
@@ -26,6 +27,7 @@ mod scope;
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{AstArena, Expr, ExprId, Stmt, StmtId};
+use crate::env::{EnvArena, TopLevelDepth};
 use crate::parser::ParsedProgram;
 use crate::span::Span;
 use crate::string_pool::{StrId, StringPool};
@@ -37,11 +39,11 @@ use crate::types::{
 };
 use context::{Body, Owner};
 use declare::{NominalUse, Place};
-use diagnostics::{Diagnostic, Severity};
+use diagnostics::{Code, Diagnostic, Severity};
 use effect::{Fork, Performed};
 use map::PendingKey;
 use operator::PendingOperator;
-use scope::{Binding, GenericName, Scopes};
+use scope::{GenericName, Global, Scopes};
 use unify::Solver;
 
 /// What the programs so far declared, for checking the next one.
@@ -51,11 +53,15 @@ use unify::Solver;
 #[derive(Debug, Clone)]
 pub struct Session {
     declarations: Declarations,
-    /// The names and shapes of the types in `declarations`, under the same ids.
-    /// A runtime that loads the same programs has the same table.
+    /// The names and shapes of the types in `declarations`, under the same ids,
+    /// for the machine.
     types: TypeTable,
     effects: HashMap<StrId, Effect>,
-    globals: HashMap<StrId, Binding>,
+    /// In the order of their frames. A program sees the last one of each name,
+    /// but if the machine never makes that one, it sees the one before.
+    globals: Vec<Global>,
+    /// The last frame that the top level has once every program ran to its end.
+    depth: TopLevelDepth,
     /// `_`, the name of a generic parameter that the checker made up.
     unnamed: StrId,
 }
@@ -127,7 +133,8 @@ impl Session {
             declarations: Declarations::default(),
             types: TypeTable::without_prelude(strings),
             effects: HashMap::new(),
-            globals: HashMap::new(),
+            globals: vec![],
+            depth: TopLevelDepth::ROOT,
             unnamed: strings.intern("_"),
         };
         let program = parse_prelude(std::mem::replace(strings, StringPool::new()));
@@ -200,6 +207,52 @@ impl Session {
         session
     }
 
+    /// Forgets the globals after `depth`, because the program that declares them
+    /// ended before it made them. Shadowed ones go too, because no program can
+    /// see them again.
+    pub(crate) fn keep_globals(&mut self, depth: TopLevelDepth) {
+        debug_assert!(depth <= self.depth, "the machine made a frame too many");
+        self.globals.retain(|global| global.frame <= depth);
+        self.depth = depth;
+        let mut last = HashMap::new();
+        for global in &self.globals {
+            last.insert(global.name, global.frame);
+        }
+        self.globals
+            .retain(|global| last[&global.name] == global.frame);
+    }
+
+    pub(crate) fn depth(&self) -> TopLevelDepth {
+        self.depth
+    }
+
+    /// Whether every global that the machine made up to now is in its frame.
+    pub(crate) fn fits_top_level(&self, envs: &EnvArena) -> bool {
+        let depth = envs.top_level_depth();
+        let mut made = self.globals.iter().filter(|global| global.frame <= depth);
+        depth <= self.depth && made.all(|global| envs.top_level_binds(global.name, global.frame))
+    }
+
+    /// The signature of the host effect `name`.
+    pub(crate) fn host_signature(&self, name: StrId) -> Option<&Signature> {
+        let Effect::Known(id) = self.effects.get(&name)? else {
+            return None;
+        };
+        match self.declarations.effect_def(*id).origin() {
+            EffectOrigin::Host(signature) => Some(signature),
+            EffectOrigin::User(_) | EffectOrigin::BuiltIn(_) => None,
+        }
+    }
+
+    /// Every name that the session holds. Nothing else keeps them alive.
+    pub(crate) fn names(&self) -> impl Iterator<Item = StrId> + '_ {
+        let params = self.declarations.type_param_names().iter();
+        let params = params.chain(self.declarations.row_param_names()).copied();
+        let globals = self.globals.iter().map(|global| global.name);
+        let names = self.types.names().chain(params).chain(globals);
+        names.chain([self.unnamed])
+    }
+
     pub fn declarations(&self) -> &Declarations {
         &self.declarations
     }
@@ -211,7 +264,50 @@ impl Session {
     /// Checks a program without changing this session. The diagnostics are in
     /// source order, and at least one of them is an error.
     pub fn check(&self, program: &ParsedProgram) -> Result<Checked, Vec<Diagnostic>> {
-        Checker::new(self.clone(), program).run()
+        self.clone().into_checked(program)
+    }
+
+    /// The session with only the declarations of `program`, mistakes left out.
+    #[cfg(test)]
+    pub(crate) fn declaring(self, program: &ParsedProgram) -> Self {
+        let mut checker = Checker::new(self, program);
+        checker.declarations();
+        checker.session
+    }
+
+    pub(crate) fn into_checked(self, program: &ParsedProgram) -> Result<Checked, Vec<Diagnostic>> {
+        Checker::new(self, program).run()
+    }
+}
+
+impl Checked {
+    /// An error for each host effect that the program needs and
+    /// `is_granted` refuses.
+    pub(crate) fn ungranted(
+        &self,
+        strings: &StringPool,
+        is_granted: impl Fn(StrId) -> bool,
+    ) -> Vec<Diagnostic> {
+        let mut diagnostics = vec![];
+        for HostUse { effect, span } in &self.host_uses {
+            let name = self.session.declarations.effect_def(*effect).name;
+            if is_granted(name) {
+                continue;
+            }
+            let name = strings.get(name).unwrap_or("?");
+            diagnostics.push(
+                Diagnostic::new(
+                    Code::NotGranted,
+                    format!("the host effect `{name}` is not granted"),
+                    *span,
+                    format!("this needs the host effect `{name}`, which is not granted"),
+                )
+                .with_help(format!(
+                    "a host calls `grant(\"{name}\")` and then runs the program with `eval_hosted`"
+                )),
+            );
+        }
+        diagnostics
     }
 }
 
@@ -223,6 +319,8 @@ struct Checker<'p> {
     session: Session,
     solver: Solver,
     scopes: Scopes,
+    /// How many globals earlier programs declared.
+    known_globals: usize,
     /// The generic parameters of each `fn` around the current place.
     generics: Vec<HashMap<StrId, GenericName>>,
     /// Types whose declaration was reported, so their uses are not.
@@ -266,12 +364,13 @@ enum UnknownOrigin {
 }
 
 impl<'p> Checker<'p> {
-    fn new(mut session: Session, program: &'p ParsedProgram) -> Self {
+    fn new(session: Session, program: &'p ParsedProgram) -> Self {
         Self {
             arena: &program.arena,
             surface: &program.surface,
             strings: &program.strings,
-            scopes: Scopes::new(std::mem::take(&mut session.globals)),
+            scopes: Scopes::new(&session.globals),
+            known_globals: session.globals.len(),
             session,
             solver: Solver::default(),
             generics: vec![],
@@ -367,8 +466,8 @@ impl<'p> Checker<'p> {
         for ty in types.types.iter_mut().flatten() {
             *ty = self.finished(ty);
         }
-        let mut globals = std::mem::take(&mut self.scopes).into_globals();
-        for binding in globals.values_mut() {
+        let mut globals = std::mem::take(&mut self.session.globals);
+        for Global { binding, .. } in &mut globals[self.known_globals..] {
             binding.scheme.ty = self.finished(&binding.scheme.ty);
             binding.forget_program();
         }

@@ -20,9 +20,8 @@ fn fault(source: &str) -> String {
 /// The fate of a fiber that runs `body`, when it ends before the `Join!` and
 /// when the `Join!` waits for it.
 fn fates(body: &str) -> [String; 2] {
-    let fork = format!(
-        "struct Slot {{ mut item: Option<i64> }} let f = perform Fork!(|| {{ {body} }});"
-    );
+    let fork =
+        format!("struct Slot {{ mut item: Option<i64> }} let f = perform Fork!(|| {{ {body} }});");
     [
         printed(&format!("{fork} perform Join!(f)")),
         printed(&format!(
@@ -58,7 +57,10 @@ fn join_answers_the_fault_that_ended_the_fiber() {
              }",
             "Fault::NoMatch",
         ),
-        ("nobody", "Fault::Internal(\"unknown name `nobody`\")"),
+        (
+            "perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(-1) }); 0",
+            "Fault::Internal(\"ForkWith: `fuel` must be an `Option` of an i64 that is not negative\")",
+        ),
     ] {
         let expected = format!("Result::Err({expected})");
         assert_eq!(fates(body), [expected.clone(), expected], "{body}");
@@ -102,38 +104,11 @@ fn fork_with_limits_the_fuel_of_a_fiber() {
 }
 
 #[test]
-fn a_wrong_fork_is_a_fault() {
-    for (source, expected) in [
-        ("perform Fork!()", "`Fork!` takes 1 argument, got 0"),
-        ("perform Fork!(|| 1, 2)", "`Fork!` takes 1 argument, got 2"),
-        ("perform Fork!(1)", "Fork: expected function"),
-        (
-            "perform ForkWith!(|| 1)",
-            "`ForkWith!` takes 2 arguments, got 1",
-        ),
-        (
-            "perform ForkWith!(1, ForkOptions { fuel: Option::None })",
-            "ForkWith: expected function",
-        ),
-        (
-            "perform ForkWith!(|| 1, 5)",
-            "ForkWith: the options must be a `ForkOptions`, got i64",
-        ),
-        (
-            "struct Other { fuel: i64 } perform ForkWith!(|| 1, Other { fuel: 5 })",
-            "ForkWith: the options must be a `ForkOptions`, got Other",
-        ),
-        (
-            "perform ForkWith!(|| 1, ForkOptions { fuel: 5 })",
-            "ForkWith: `fuel` must be an `Option` of an i64 that is not negative",
-        ),
-        (
-            "perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(-1) })",
-            "ForkWith: `fuel` must be an `Option` of an i64 that is not negative",
-        ),
-    ] {
-        assert_eq!(fault(source), expected, "{source}");
-    }
+fn the_fuel_of_a_fork_is_not_negative() {
+    assert_eq!(
+        fault("perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(-1) })"),
+        "ForkWith: `fuel` must be an `Option` of an i64 that is not negative"
+    );
 }
 
 #[test]
@@ -264,7 +239,9 @@ fn a_join_that_closes_a_circle_answers_a_fault() {
              perform Join!(perform Fork!(|| ()));
              (slots[0].fate, slots[1].fate, slots[2].fate)"
         )),
-        format!("(Option::Some(Result::Ok(())), Option::Some(Result::Ok(())), Option::Some({circle}))")
+        format!(
+            "(Option::Some(Result::Ok(())), Option::Some(Result::Ok(())), Option::Some({circle}))"
+        )
     );
 }
 

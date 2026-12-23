@@ -1,5 +1,8 @@
 //! `i64` and `f64` as programs and embedders observe them.
 
+mod common;
+
+use common::rejection;
 use vuzol::{HostValue, JSError, JSValue, PendingCall, Result, RunOutcome, Runtime};
 
 /// 2^53 + 1, the first integer an `f64` cannot hold.
@@ -81,15 +84,25 @@ fn temp_file(name: &str) -> String {
         .to_string()
 }
 
-const ECHO: &str = "host effect Ask() -> i64; host effect Echo(n: i64) -> ();
-    let n = perform Ask!(); perform Echo!(n); n";
+/// Asks for a number of the kind of `n`, echoes it and ends with it.
+fn echo(n: &HostValue) -> String {
+    let ty = match n {
+        HostValue::Int(_) => "i64",
+        HostValue::Float(_) => "f64",
+        _ => panic!("{n:?} is no number"),
+    };
+    format!(
+        "host effect Ask() -> {ty}; host effect Echo(n: {ty}) -> ();
+         let n = perform Ask!(); perform Echo!(n); n"
+    )
+}
 
 #[test]
 fn numbers_cross_the_host_boundary_unchanged() {
     for n in FRAGILE {
         let mut runtime = granted("Ask");
         runtime.grant("Echo").unwrap();
-        let first = runtime.eval_hosted(ECHO).unwrap();
+        let first = runtime.eval_hosted(&echo(&n)).unwrap();
         let second = answer(&mut runtime, first, n.clone());
         assert_eq!(pending(second.clone()).args, vec![n.clone()]);
         let last = answer(&mut runtime, second, HostValue::Unit);
@@ -102,7 +115,7 @@ fn numbers_survive_a_snapshot() {
     for n in FRAGILE {
         let mut runtime = granted("Ask");
         runtime.grant("Echo").unwrap();
-        let first = runtime.eval_hosted(ECHO).unwrap();
+        let first = runtime.eval_hosted(&echo(&n)).unwrap();
         answer(&mut runtime, first, n.clone());
 
         let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
@@ -136,7 +149,7 @@ fn numbers_survive_record_and_replay() {
         let mut runtime = granted("Ask");
         runtime.grant("Echo").unwrap();
         runtime.record_to(&log).unwrap();
-        let first = runtime.eval_hosted(ECHO).unwrap();
+        let first = runtime.eval_hosted(&echo(&n)).unwrap();
         let second = answer(&mut runtime, first, n.clone());
         let last = answer(&mut runtime, second, HostValue::Unit);
         assert_eq!(done_as_host(&runtime, last), n);
@@ -151,8 +164,9 @@ fn numbers_survive_record_and_replay() {
 fn snapshots_and_logs_of_earlier_versions_are_unsupported() {
     let mut runtime = Runtime::new();
     let mut bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
-    // 10 is from before i64, 11 from before the Rust-shaped syntax.
-    for version in [10, 11] {
+    // 10 is from before i64, 11 from before the Rust-shaped syntax, and 16 has
+    // no types of the bindings.
+    for version in [10, 11, 16] {
         bytes[4] = version;
         let error = Runtime::from_snapshot(&bytes).err().unwrap().to_string();
         assert!(
@@ -165,7 +179,8 @@ fn snapshots_and_logs_of_earlier_versions_are_unsupported() {
     runtime.record_to(&log).unwrap();
     runtime.eval_hosted("1").unwrap();
     let mut bytes = std::fs::read(&log).unwrap();
-    for version in [7, 8] {
+    // The programs of 12 were never checked.
+    for version in [7, 8, 12] {
         bytes[4] = version;
         std::fs::write(&log, &bytes).unwrap();
         let error = Runtime::resume_from_log(&log).err().unwrap().to_string();
@@ -175,20 +190,6 @@ fn snapshots_and_logs_of_earlier_versions_are_unsupported() {
         );
     }
     std::fs::remove_file(&log).ok();
-}
-
-#[test]
-fn a_fiber_id_past_u32_names_no_fiber() {
-    let source = "host effect Ask() -> i64; let id = perform Ask!(); perform Fork!(|| 7); perform Join!(id)";
-    // Both truncate to fiber 1, which is the forked child.
-    for id in [1 + (1_i64 << 32), 1 - (1_i64 << 32)] {
-        let mut runtime = granted("Ask");
-        let call = pending(runtime.eval_hosted(source).unwrap());
-        runtime.resume_with(call.id, HostValue::Int(id)).unwrap();
-        let fate = done(runtime.run_hosted_continue().unwrap());
-        let fate = runtime.interpreter.to_string(fate);
-        assert!(fate.contains("was joined before"), "{id}: {fate}");
-    }
 }
 
 #[test]
@@ -224,8 +225,8 @@ fn integer_literals_are_exact_i64() {
 fn i64_min_is_written_with_its_minus_sign() {
     assert_eq!(eval("-9223372036854775808"), JSValue::Int(i64::MIN));
     assert_eq!(eval("- 9223372036854775808"), JSValue::Int(i64::MIN));
-    let error = run("-9223372036854775808[0]").unwrap_err().to_string();
-    assert!(error.contains("cannot index"), "{error}");
+    // The sign belongs to the number, which has no index.
+    assert_eq!(rejection(&mut Runtime::new(), "-9223372036854775808[0]"), "`i64` has no index");
 }
 
 #[test]
@@ -275,7 +276,7 @@ fn a_float_literal_needs_a_digit_on_both_sides_of_the_point() {
 fn a_wide_literal_survives_a_snapshot() {
     let mut runtime = granted("Ask");
     runtime
-        .eval_hosted("host effect Ask() -> i64; perform Ask!(); 9007199254740993")
+        .eval_hosted("host effect Ask(); perform Ask!(); 9007199254740993")
         .unwrap();
     let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
     let mut restored = Runtime::from_snapshot(&bytes).unwrap();
@@ -336,15 +337,6 @@ fn casting_nan_and_infinity_to_i64_faults() {
         let error = runtime.run_hosted_continue().unwrap_err().to_string();
         assert!(error.contains(expected), "{value}: {error}");
     }
-}
-
-#[test]
-fn a_cast_takes_a_number() {
-    assert_faults(&[
-        ("\"7\" as i64", "`as i64` takes a number, got string"),
-        ("true as f64", "`as f64` takes a number, got boolean"),
-        ("() as i64", "`as i64` takes a number, got unit"),
-    ]);
 }
 
 #[test]
@@ -472,38 +464,6 @@ fn f64_arithmetic_follows_ieee_754() {
 }
 
 #[test]
-fn i64_and_f64_operands_do_not_mix() {
-    let both_orders = [("1", "2.0", "i64", "f64"), ("1.0", "2", "f64", "i64")];
-    for (left, right, left_kind, right_kind) in both_orders {
-        assert_faults(&[(
-            &format!("{left} + {right}"),
-            &format!("cannot add {left_kind} and {right_kind}"),
-        )]);
-        for op in ["-", "*", "/", "%"] {
-            assert_faults(&[(
-                &format!("{left} {op} {right}"),
-                &format!("`{op}` takes two i64 or two f64, got {left_kind} and {right_kind}"),
-            )]);
-        }
-        for op in ["==", "!=", "<", "<=", ">", ">="] {
-            assert_faults(&[(
-                &format!("{left} {op} {right}"),
-                &format!("cannot compare {left_kind} with {right_kind}"),
-            )]);
-        }
-    }
-}
-
-#[test]
-fn power_takes_f64_only() {
-    assert_faults(&[
-        ("Math::pow(2, 3)", "`Math::pow` takes f64 arguments, got i64"),
-        ("Math::pow(2.0, 3)", "`Math::pow` takes f64 arguments, got i64"),
-        ("Math::pow(2, 3.0)", "`Math::pow` takes f64 arguments, got i64"),
-    ]);
-}
-
-#[test]
 fn math_functions_take_and_return_f64() {
     for (source, expected) in [
         ("Math::floor(2.5)", 2.0),
@@ -525,21 +485,12 @@ fn math_functions_take_and_return_f64() {
     ] {
         assert_eq!(eval(source), JSValue::Float(expected), "{source}");
     }
-    assert_faults(&[
-        ("Math::floor(5)", "`Math::floor` takes f64 arguments, got i64"),
-        (
-            "Math::max(1.0, 2)",
-            "`Math::max` takes f64 arguments, got i64",
-        ),
-    ]);
 }
 
 #[test]
-fn a_number_pattern_matches_only_its_own_kind() {
+fn a_number_pattern_matches_only_its_own_value() {
     for (source, expected) in [
-        ("match 1 { 1.0 => 10, 1 => 20 }", 20),
-        ("match 1.0 { 1 => 10, 1.0 => 20 }", 20),
-        ("match 1.0 { 1 => 10, _ => 30 }", 30),
+        ("match 1.0 { 1.5 => 10, 1.0 => 20, _ => 30 }", 20),
         (
             "match 9007199254740993 { 9007199254740992 => 10, _ => 30 }",
             30,
@@ -552,11 +503,6 @@ fn a_number_pattern_matches_only_its_own_kind() {
 #[test]
 fn an_array_index_is_an_i64_in_range() {
     assert_faults(&[
-        ("[7][0.0]", "array index must be an i64, got f64"),
-        (
-            "let a = [7]; a[1.0] = 8",
-            "array index must be an i64, got f64",
-        ),
         ("[7][4294967296]", "index 4294967296 is out of range"),
         (
             "[7][-9223372036854775808]",
@@ -569,17 +515,3 @@ fn an_array_index_is_an_i64_in_range() {
     ]);
 }
 
-#[test]
-fn fuel_and_fiber_ids_are_i64() {
-    assert_faults(&[
-        (
-            "perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(5000.0) })",
-            "`fuel` must be an `Option` of an i64 that is not negative",
-        ),
-        (
-            "perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(-1) })",
-            "`fuel` must be an `Option` of an i64 that is not negative",
-        ),
-        ("perform Join!(1.0)", "expected fiber id"),
-    ]);
-}

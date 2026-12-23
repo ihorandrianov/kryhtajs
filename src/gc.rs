@@ -78,7 +78,7 @@ impl GC {
         for key in effects.keys() {
             self.work_list.push(WorkItem::Value(JSValue::String(*key)));
         }
-        for name in interpreter.types.names() {
+        for name in interpreter.session.names() {
             self.work_list.push(WorkItem::Value(JSValue::String(name)));
         }
         let control = interpreter.control.clone();

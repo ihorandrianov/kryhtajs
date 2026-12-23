@@ -10,7 +10,7 @@ use crate::storage::StorageRef;
 // Legacy wire identifier retained so logs created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub(crate) const LOG_MAGIC: &[u8; 4] = b"KRLG";
-pub(crate) const LOG_VERSION: u8 = 12;
+pub(crate) const LOG_VERSION: u8 = 13;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LogHeader {
@@ -380,7 +380,7 @@ pub(crate) enum LogMode {
     Replaying,
 }
 
-use crate::runtime::Runtime;
+use crate::runtime::{HostEffects, Runtime};
 
 impl Runtime {
     /// Arm recording. The run itself must start via `eval_hosted` — the
@@ -439,12 +439,9 @@ impl Runtime {
         rt.set_memory_limit(header.memory)?;
         rt.log = LogMode::Replaying;
 
-        // Mirror eval_hosted's load-then-run, minus its mode guards.
-        rt.load(&header.source)?;
-        let ast = std::mem::take(&mut rt.ast);
-        let initial = rt.run_hosted_fresh(&ast);
-        rt.ast = ast;
-        let mut outcome = initial?;
+        // Like eval_hosted, minus its mode guards.
+        let program = rt.accept(&header.source, HostEffects::Granted)?;
+        let mut outcome = rt.start(program)?;
 
         let mut unflushed_answers = false;
         let mut unflushed_resume = false;
@@ -467,7 +464,10 @@ impl Runtime {
                         .map_err(|e| {
                             JSError::Message(format!("replay diverged at event {i}: {e}"))
                         })?;
-                    rt.apply_host_answer(FiberId(*call_id), answer)?;
+                    let fiber = FiberId(*call_id);
+                    let (effect, _) = rt.pending_call(fiber).expect("verified above");
+                    crate::host::check_answer(&rt.interpreter, effect, answer)?;
+                    rt.apply_host_answer(fiber, answer)?;
                     unflushed_answers = true;
                 }
                 LogEvent::Continue => {
@@ -730,7 +730,7 @@ mod tests {
         // and must replay bit-faithfully, landing on the same final value
         // and the same execution index as its live run.
         use crate::host::{HostValue, RunOutcome, to_host_value};
-        let source = "host effect Ask(question: str) -> str;\n\
+        let source = "host effect Ask(question: str) -> i64;\n\
                       let a = perform Fork!(|| perform Ask!(\"first\"));\n\
                       let b = perform Fork!(|| perform Ask!(\"second\"));\n\
                       match (perform Join!(a), perform Join!(b)) {\n\
@@ -789,7 +789,7 @@ mod tests {
         // both host answer orderings, proving StrId reuse is
         // schedule-independent, not just GC-free-path independent.
         use crate::host::{HostValue, RunOutcome, to_host_value};
-        let source = "host effect Ask(question: str) -> str;\n\
+        let source = "host effect Ask(question: str) -> i64;\n\
                       let digits = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\"];\n\
                       fn decimal(n: i64) -> str { if n < 10 { digits[n] } else { decimal(n / 10) + digits[n % 10] } }\n\
                       let mut w = 0; while w < 5000 { let s = \"x\" + decimal(w); w = w + 1; }\n\
@@ -907,7 +907,7 @@ mod tests {
         rt.record_to(&path).unwrap();
         let RunOutcome::Pending(calls) = rt
             .eval_hosted(
-                "host effect Ask(question: str) -> str;\n\
+                "host effect Ask(question: str) -> i64;\n\
                  let a = perform Fork!(|| perform Ask!(\"first\"));\n\
                  let b = perform Fork!(|| perform Ask!(\"second\"));\n\
                  match (perform Join!(a), perform Join!(b)) {\n\
@@ -991,7 +991,7 @@ mod tests {
     #[test]
     fn flagship_record_crash_recover_then_full_replay() {
         let path = temp_path("flagship.klog");
-        let script = "host effect Ask(question: str) -> str;\n\
+        let script = "host effect Ask(question: str) -> i64;\n\
                       let a = perform Fork!(|| perform Ask!(\"one\"));\n\
                       let b = perform Fork!(|| perform Ask!(\"two\"));\n\
                       match (perform Join!(a), perform Join!(b)) {\n\
@@ -1066,7 +1066,7 @@ mod tests {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
         rt.record_to(&path).unwrap();
-        let RunOutcome::Pending(calls) = rt.eval_hosted("host effect Ask(question: str) -> str; perform Ask!(\"q\")").unwrap() else {
+        let RunOutcome::Pending(calls) = rt.eval_hosted("host effect Ask(question: str) -> i64; perform Ask!(\"q\")").unwrap() else {
             panic!()
         };
         // answer but never call run_hosted_continue — died mid-batch
@@ -1205,8 +1205,8 @@ mod tests {
         // so tampering it alone must not be caught at its own event — only
         // once it flows into a later verified arg (here, the pass-back).
         let path = temp_path("tamper_answer.klog");
-        let script = "host effect Ask(question: str) -> str;\n\
-                      let x = perform Ask!(\"gimme\");\n\
+        let script = "host effect Ask(n: i64) -> i64;\n\
+                      let x = perform Ask!(0);\n\
                       let y = perform Ask!(x);\n\
                       y";
         let mut rt = Runtime::new();
@@ -1268,7 +1268,7 @@ mod tests {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
         rt.record_to(&path).unwrap();
-        let RunOutcome::Pending(calls) = rt.eval_hosted("host effect Ask(question: str) -> str; perform Ask!(\"q\")").unwrap() else {
+        let RunOutcome::Pending(calls) = rt.eval_hosted("host effect Ask(question: str) -> i64; perform Ask!(\"q\")").unwrap() else {
             panic!()
         };
         rt.resume_with(calls[0].id, HV::Int(5)).unwrap();
@@ -1290,8 +1290,8 @@ mod tests {
     #[test]
     fn nan_crossing_the_boundary_replays_without_false_divergence() {
         let path = temp_path("nan.klog");
-        let script = "host effect Ask(question: str) -> str;\n\
-                      let x = perform Ask!(\"gimme\");\n\
+        let script = "host effect Ask(value: f64) -> f64;\n\
+                      let x = perform Ask!(0.5);\n\
                       let y = perform Ask!(x);\n\
                       y";
         let mut rt = Runtime::new();
@@ -1306,7 +1306,7 @@ mod tests {
         let RunOutcome::Pending(calls2) = rt.run_hosted_continue().unwrap() else {
             panic!()
         };
-        rt.resume_with(calls2[0].id, HV::Int(1)).unwrap();
+        rt.resume_with(calls2[0].id, HV::Float(1.0)).unwrap();
         rt.run_hosted_continue().unwrap();
         drop(rt);
 

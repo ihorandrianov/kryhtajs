@@ -19,6 +19,10 @@ pub(super) struct PendingKey {
     span: Span,
 }
 
+pub(super) fn is_key(ty: &Type) -> bool {
+    matches!(ty, Type::Bool | Type::I64 | Type::Str | Type::Never)
+}
+
 impl Checker<'_> {
     pub(super) fn new_map(&mut self, id: ExprId, callee: ExprId, args: &[ExprId]) -> Type {
         let (key, value) = (self.solver.fresh_type(), self.solver.fresh_type());
@@ -48,8 +52,9 @@ impl Checker<'_> {
 
     pub(super) fn check_key(&mut self, ty: &Type, span: Span) -> bool {
         match self.solver.resolve(ty) {
-            Type::Bool | Type::I64 | Type::Str | Type::Never | Type::Error => return true,
+            Type::Error => return true,
             Type::Var(_) => unreachable!("only a key that waits can be unknown"),
+            key if is_key(&key) => return true,
             _ => {}
         }
         let shown = self.show(ty);

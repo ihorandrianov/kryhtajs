@@ -13,8 +13,8 @@ use crate::type_table::{
     DeclarationError, FieldShape, PayloadShape, Problem, RecordId, Shape, VariantId, VariantShape,
 };
 use crate::types::{
-    EffectDefId, EffectOrigin, NotHostData, Payload, PayloadField, Signature, StructField, Type,
-    TypeBody, TypeDefId, Variant, VariantIndex,
+    Declarations, EffectDefId, EffectOrigin, NotHostData, Payload, PayloadField, Signature,
+    StructField, Type, TypeBody, TypeDefId, Variant, VariantIndex,
 };
 
 /// Where this program declares a field or a part of a payload.
@@ -37,8 +37,6 @@ impl<'p> Checker<'p> {
     /// The declarations of the program, which all of it sees.
     pub(super) fn declarations(&mut self) {
         let surface = self.surface;
-        // The runtime makes its table with the same call, so a `TypeDefId` means
-        // the same type to both.
         let declared = self.session.types.declare(self.strings, surface);
         for error in &declared.errors {
             self.report_declaration(error);
@@ -228,23 +226,18 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// The types that contain themselves with other arguments than their own
-    /// parameters. `enum Nest<T> { Deep(Nest<Vec<T>>) }` contains a
-    /// `Nest<Vec<T>>`, that a `Nest<Vec<Vec<T>>>`, and so on, so nothing that
-    /// looks at the parts of a type would end.
+    /// Reports the types that [`Uses::is_irregular`] finds, and returns them.
     fn irregular_types(&mut self, uses: &[(TypeDefId, NominalUse)]) -> HashSet<TypeDefId> {
-        let mut used_by: HashMap<TypeDefId, Vec<TypeDefId>> = HashMap::new();
-        for (owner, used) in uses {
-            used_by.entry(*owner).or_default().push(used.def);
-        }
+        let all = Uses::new(uses.iter().map(|(owner, used)| (*owner, used.def)));
         let mut irregular = HashSet::new();
         for (owner, used) in uses {
-            let params = &self.session.declarations.type_def(*owner).type_params;
-            let own: Vec<Type> = params.iter().copied().map(Type::Param).collect();
-            if used.args == own || irregular.contains(owner) || !reaches(&used_by, used.def, *owner)
+            let declarations = &self.session.declarations;
+            if irregular.contains(owner)
+                || !all.is_irregular(declarations, *owner, used.def, &used.args)
             {
                 continue;
             }
+            let own = own_params(declarations, *owner);
             // The other type is part of the same mistake.
             irregular.extend([*owner, used.def]);
             if !used.args.iter().any(contains_error) {
@@ -345,15 +338,50 @@ fn first_of(fields: &[FieldDecl], name: StrId) -> &FieldDecl {
         .expect("the table has the fields of the declaration")
 }
 
-fn reaches(used_by: &HashMap<TypeDefId, Vec<TypeDefId>>, from: TypeDefId, to: TypeDefId) -> bool {
-    let mut seen = HashSet::from([from]);
-    let mut waiting = vec![from];
-    while let Some(id) = waiting.pop() {
-        if id == to {
-            return true;
+/// The parameters of `id` as types.
+fn own_params(declarations: &Declarations, id: TypeDefId) -> Vec<Type> {
+    let params = &declarations.type_def(id).type_params;
+    params.iter().copied().map(Type::Param).collect()
+}
+
+/// The types that the body of each type names.
+pub(super) struct Uses(HashMap<TypeDefId, Vec<TypeDefId>>);
+
+impl Uses {
+    /// Each item is a type and one that its body names.
+    pub(super) fn new(uses: impl IntoIterator<Item = (TypeDefId, TypeDefId)>) -> Self {
+        let mut used_by: HashMap<TypeDefId, Vec<TypeDefId>> = HashMap::new();
+        for (owner, used) in uses {
+            used_by.entry(owner).or_default().push(used);
         }
-        let next = used_by.get(&id).into_iter().flatten();
-        waiting.extend(next.filter(|id| seen.insert(**id)));
+        Self(used_by)
     }
-    false
+
+    /// Whether `owner` contains itself with other arguments than its own
+    /// parameters because its body names `used` with `args`.
+    /// `enum Nest<T> { Deep(Nest<Vec<T>>) }` contains a `Nest<Vec<T>>`, that a
+    /// `Nest<Vec<Vec<T>>>`, and so on, so nothing that looks at the parts of a
+    /// type would end.
+    pub(super) fn is_irregular(
+        &self,
+        declarations: &Declarations,
+        owner: TypeDefId,
+        used: TypeDefId,
+        args: &[Type],
+    ) -> bool {
+        args != own_params(declarations, owner) && self.reaches(used, owner)
+    }
+
+    fn reaches(&self, from: TypeDefId, to: TypeDefId) -> bool {
+        let mut seen = HashSet::from([from]);
+        let mut waiting = vec![from];
+        while let Some(id) = waiting.pop() {
+            if id == to {
+                return true;
+            }
+            let next = self.0.get(&id).into_iter().flatten();
+            waiting.extend(next.filter(|id| seen.insert(**id)));
+        }
+        false
+    }
 }

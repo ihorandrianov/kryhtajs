@@ -158,11 +158,19 @@ impl<'a> Iterator for BindingsIter<'a> {
 
 /// How many frames of the top level come before a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct TopLevelDepth(u32);
+pub(crate) struct TopLevelDepth(pub(crate) u32);
 
 impl TopLevelDepth {
+    /// The frame that is there before any program runs.
+    pub(crate) const ROOT: Self = Self(0);
+
     /// A lookup walks at most this many frames of the top level.
     const LANDMARK_EVERY: u32 = 16;
+
+    /// The frame inside of this one.
+    pub(crate) fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
 
     fn is_landmark(self) -> bool {
         self.0 % Self::LANDMARK_EVERY == Self::LANDMARK_EVERY - 1
@@ -199,7 +207,7 @@ impl TopLevel {
     fn new(root: EnvId) -> Self {
         Self {
             env: root,
-            depth: TopLevelDepth(0),
+            depth: TopLevelDepth::ROOT,
             holders: HashMap::new(),
         }
     }
@@ -361,6 +369,16 @@ impl EnvArena {
         self.top_level.env
     }
 
+    pub(crate) fn top_level_depth(&self) -> TopLevelDepth {
+        self.top_level.depth
+    }
+
+    /// Whether the frame of the top level at `depth` binds `name`.
+    pub(crate) fn top_level_binds(&self, name: StrId, depth: TopLevelDepth) -> bool {
+        let frames = self.top_level.holders.get(&name);
+        frames.is_some_and(|frames| frames.iter().any(|(at, _)| *at == depth))
+    }
+
     /// Makes `env`, a new frame inside the top level, the scope that the rest
     /// of the program and the next one run in.
     pub fn grow_top_level(&mut self, env: EnvId) {
@@ -370,7 +388,7 @@ impl EnvArena {
             return;
         };
         debug_assert_eq!(frame.parent, Some(top_level.env), "the top level is a line");
-        let depth = TopLevelDepth(top_level.depth.0 + 1);
+        let depth = top_level.depth.next();
         frame.landmark = depth.is_landmark().then_some(depth);
         for (name, _) in frame.iter_bindings() {
             top_level
