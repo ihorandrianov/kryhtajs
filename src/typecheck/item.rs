@@ -6,6 +6,7 @@ use super::Checker;
 use super::context::{Expected, Function, FunctionKind, ReasonKind};
 use super::diagnostics::{Code, Diagnostic};
 use super::effect::RefusedEffects;
+use super::report::list;
 use super::scope::{Binding, BindingKind, GenericName};
 use crate::ast::{Expr, ExprId, Stmt, StmtId};
 use crate::string_pool::StrId;
@@ -345,9 +346,20 @@ impl<'p> Checker<'p> {
         if refused.reports.is_empty() || types.into_iter().any(super::contains_error) {
             return;
         }
-        let help = format!("change the signature to `{}`", self.signature(item, &row));
+        let signature = self.signature(item, &row);
+        let help = if refused.missing.repeats(&item.ty.effects) {
+            let effects = list(&self.effect_names(&refused.missing.effects, None));
+            vec![
+                format!(
+                    "write the type of the handler or closure that this uses, with {effects} once in its row"
+                ),
+                format!("or change the signature to `{signature}`, and those of its callers"),
+            ]
+        } else {
+            vec![format!("change the signature to `{signature}`")]
+        };
         for report in refused.reports {
-            self.diagnostics[report].help.push(help.clone());
+            self.diagnostics[report].help.extend(help.iter().cloned());
         }
     }
 

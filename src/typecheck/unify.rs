@@ -112,6 +112,16 @@ impl RowPart {
         self.effects.is_empty() && self.param.is_none()
     }
 
+    /// Whether `row` lists all of this already, so that only the count is wrong.
+    pub fn repeats(&self, row: &EffectRow) -> bool {
+        self.param.is_none()
+            && !self.effects.is_empty()
+            && self
+                .effects
+                .iter()
+                .all(|effect| row.effects().contains(effect))
+    }
+
     /// `row` with this part added. `None` if it would have two parameters.
     pub fn added_to(&self, row: &EffectRow) -> Option<EffectRow> {
         let tail = match (self.param, row.tail()) {

@@ -255,7 +255,11 @@ impl Checker<'_> {
         self.poison(ty);
     }
 
-    fn effect_names(&self, effects: &[EffectDefId], param: Option<RowParamId>) -> Vec<String> {
+    pub(super) fn effect_names(
+        &self,
+        effects: &[EffectDefId],
+        param: Option<RowParamId>,
+    ) -> Vec<String> {
         let names = self.names();
         effects
             .iter()
@@ -314,10 +318,12 @@ impl Checker<'_> {
         span: Span,
         refused: &mut RefusedEffects,
     ) {
-        let RowPart { effects, param } = refused.add(missing);
-        if effects.is_empty() && param.is_none() {
+        let new = refused.add(missing);
+        if new.is_empty() {
             return;
         }
+        let repeats = new.repeats(&function.ambient);
+        let RowPart { effects, param } = new;
 
         let shown = self.effect_names(&effects, param);
         let plural = if shown.len() == 1 { "" } else { "s" };
@@ -347,8 +353,12 @@ impl Checker<'_> {
             },
             (FunctionKind::Fn(name), _) => {
                 let text = self.text(name.id);
-                missing(format!("`{text}` does not declare {shown}"))
-                    .with_label(name.span, "declared here")
+                let label = if repeats {
+                    format!("`{text}` declares {shown}, but the row of this lists it more often")
+                } else {
+                    format!("`{text}` does not declare {shown}")
+                };
+                missing(label).with_label(name.span, "declared here")
             }
             (FunctionKind::Closure(reason), _) => {
                 let diagnostic = missing(format!("this closure must not perform {shown}"));

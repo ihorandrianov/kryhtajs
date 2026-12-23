@@ -2414,7 +2414,6 @@ mod reports {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_row_that_lists_an_effect_twice_says_so() {
         assert_eq!(
             rendered(
