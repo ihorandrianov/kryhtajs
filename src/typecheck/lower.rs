@@ -157,9 +157,8 @@ impl Checker<'_> {
         let def = self.session.types.find(name.id);
         let wanted = match (text, def) {
             ("bool" | "i64" | "f64" | "str", _) => 0,
-            ("Vec", _) => 1,
+            ("Vec" | "Fiber", _) => 1,
             ("Map", _) => 2,
-            ("Fiber", _) => return self.unsupported(span, "`Fiber` types are"),
             (_, Some(def)) => {
                 let def = self.session.declarations.type_def(def);
                 def.type_params.len()
@@ -178,6 +177,7 @@ impl Checker<'_> {
             ("f64", _) => Type::F64,
             ("str", _) => Type::Str,
             ("Vec", _) => Type::vec(lowered.remove(0)),
+            ("Fiber", _) => Type::fiber(lowered.remove(0)),
             ("Map", _) => {
                 let value = lowered.remove(1);
                 let key = lowered.remove(0);
@@ -247,11 +247,6 @@ impl Checker<'_> {
             .filter_map(|name| match self.session.effects.get(&name.id) {
                 Some(Effect::Known(id)) => Some(*id),
                 Some(Effect::Reported) => None,
-                Some(Effect::NotSupported) => {
-                    let text = self.text(name.id);
-                    self.unsupported(name.span, &format!("the effect `{text}` is"));
-                    None
-                }
                 None => {
                     self.report_unknown_effect(name.id, name.span);
                     None

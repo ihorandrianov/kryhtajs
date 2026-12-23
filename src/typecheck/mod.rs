@@ -32,11 +32,13 @@ use crate::string_pool::{StrId, StringPool};
 use crate::surface::Surface;
 use crate::type_table::{RecordId, TypeTable, parse_prelude, prelude};
 use crate::types::{
-    BuiltInSignature, Declarations, EffectDefId, EffectOrigin, EffectRow, Scheme, Signature, Type,
+    BuiltInSignature, Declarations, EffectDefId, EffectOrigin, EffectRow, Generics, RowTail,
+    Scheme, Signature, Type,
 };
 use context::{Body, Owner};
 use declare::{NominalUse, Place};
 use diagnostics::{Diagnostic, Severity};
+use effect::{Fork, Performed};
 use map::PendingKey;
 use operator::PendingOperator;
 use scope::{Binding, GenericName, Scopes};
@@ -62,8 +64,6 @@ pub struct Session {
 #[derive(Debug, Clone, Copy)]
 enum Effect {
     Known(EffectDefId),
-    /// Built in, and the checker reports every use.
-    NotSupported,
     /// Its declaration was reported, so its uses are not.
     Reported,
 }
@@ -76,9 +76,21 @@ pub struct Checked {
     pub types: ExprTypes,
     /// The type of the program's value.
     pub value: Scheme,
-    /// What the program may perform when it runs, each effect once.
+    /// What the program may perform when it runs, each effect once. The effects
+    /// of the fibers that it forks are not here, because those run on their own.
     pub effects: EffectRow,
+    /// The host effects that the program or one of its fibers may perform, each
+    /// once and in the order of the source.
+    pub host_uses: Vec<HostUse>,
     pub warnings: Vec<Diagnostic>,
+}
+
+/// A host effect that a program needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostUse {
+    pub effect: EffectDefId,
+    /// The first place that performs it, or the `Fork` of a fiber that does.
+    pub span: Span,
 }
 
 /// The type of each expression that one parse made.
@@ -125,6 +137,22 @@ impl Session {
         session = checker.session;
         *strings = program.strings;
 
+        let output = session.declarations.declare_type_param(strings.intern("T"));
+        let performed = session.declarations.declare_row_param(strings.intern("E"));
+        let fork = |options: Vec<Type>| {
+            let row = EffectRow::new([], RowTail::Param(performed));
+            let function = Type::function(vec![], Type::Param(output), row);
+            BuiltInSignature::Generic {
+                generics: Generics {
+                    types: vec![output],
+                    rows: vec![performed],
+                },
+                signature: Signature {
+                    params: [vec![function], options].concat(),
+                    ret: Type::fiber(Type::Param(output)),
+                },
+            }
+        };
         for (name, signature) in [
             ("Print", BuiltInSignature::Variadic { ret: Type::Unit }),
             (
@@ -141,16 +169,33 @@ impl Session {
                     ret: Type::Nominal(prelude::SNAPSHOT_STATE, vec![]),
                 }),
             ),
+            ("Fork", fork(vec![])),
+            (
+                "ForkWith",
+                fork(vec![Type::Nominal(prelude::FORK_OPTIONS, vec![])]),
+            ),
+            (
+                "Join",
+                BuiltInSignature::Generic {
+                    generics: Generics {
+                        types: vec![output],
+                        rows: vec![],
+                    },
+                    signature: Signature {
+                        params: vec![Type::fiber(Type::Param(output))],
+                        ret: Type::Nominal(
+                            prelude::RESULT,
+                            vec![Type::Param(output), Type::Nominal(prelude::FAULT, vec![])],
+                        ),
+                    },
+                },
+            ),
         ] {
             let name = strings.intern(name);
             let id = session.declarations.declare_effect(name);
             let origin = EffectOrigin::BuiltIn(signature);
             session.declarations.define_effect(id, origin);
             session.effects.insert(name, Effect::Known(id));
-        }
-        for name in ["Fork", "ForkWith", "Join"] {
-            let name = strings.intern(name);
-            session.effects.insert(name, Effect::NotSupported);
         }
         session
     }
@@ -191,6 +236,9 @@ struct Checker<'p> {
     bodies: Vec<Body>,
     pending: Vec<PendingOperator>,
     keys: Vec<PendingKey>,
+    forks: Vec<Fork>,
+    /// What each closure performs that is written as the function of a fork.
+    forked_closures: HashMap<ExprId, Vec<Performed>>,
     unknowns: Vec<Unknown>,
     /// Expected types that met a `!`, which solves nothing.
     met_never: Vec<Type>,
@@ -233,6 +281,8 @@ impl<'p> Checker<'p> {
             bodies: vec![Body::new(Owner::Program)],
             pending: vec![],
             keys: vec![],
+            forks: vec![],
+            forked_closures: HashMap::new(),
             unknowns: vec![],
             met_never: vec![],
             types: ExprTypes::new(&program.surface),
@@ -256,7 +306,7 @@ impl<'p> Checker<'p> {
         };
         self.check_sizes();
         self.decide_unknowns();
-        let effects = self.program_effects();
+        let (effects, host_uses) = self.program_effects();
 
         self.diagnostics
             .sort_by_key(|diagnostic| diagnostic.primary.span.start);
@@ -267,7 +317,7 @@ impl<'p> Checker<'p> {
         {
             return Err(self.diagnostics);
         }
-        Ok(self.finish(value, effects))
+        Ok(self.finish(value, effects, host_uses))
     }
 
     /// Reports a type that got too large after its expression was checked. The
@@ -312,7 +362,7 @@ impl<'p> Checker<'p> {
     }
 
     /// Turns what the solver knows into types without variables.
-    fn finish(mut self, value: Scheme, effects: EffectRow) -> Checked {
+    fn finish(mut self, value: Scheme, effects: EffectRow, host_uses: Vec<HostUse>) -> Checked {
         let mut types = self.types.clone();
         for ty in types.types.iter_mut().flatten() {
             *ty = self.finished(ty);
@@ -334,6 +384,7 @@ impl<'p> Checker<'p> {
             types,
             value,
             effects,
+            host_uses,
             warnings: self.diagnostics,
         }
     }

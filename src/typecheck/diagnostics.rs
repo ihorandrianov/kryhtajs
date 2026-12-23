@@ -71,7 +71,6 @@ pub enum Code {
     NotIndexable,
     NotCallable,
     InfiniteType,
-    NotSupported,
     UnreachableArm,
 }
 
@@ -138,8 +137,7 @@ impl Code {
             | Code::UnknownMember
             | Code::NotIndexable
             | Code::NotCallable
-            | Code::InfiniteType
-            | Code::NotSupported => Severity::Error,
+            | Code::InfiniteType => Severity::Error,
         }
     }
 }
@@ -189,7 +187,6 @@ impl fmt::Display for Code {
             Code::NotIndexable => "E0608",
             Code::NotCallable => "E0618",
             Code::InfiniteType => "E0644",
-            Code::NotSupported => "E0658",
             Code::UnreachableArm => "W0001",
         })
     }

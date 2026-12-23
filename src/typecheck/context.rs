@@ -191,6 +191,9 @@ impl Checker<'_> {
         for key in &self.keys {
             self.solver.add_free_vars(&key.ty, &mut fixed);
         }
+        for fork in &self.forks {
+            self.solver.add_free_row_vars(&fork.row, &mut fixed);
+        }
         fixed
     }
 }

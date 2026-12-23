@@ -384,7 +384,6 @@ impl<'p> Checker<'p> {
                 }
                 self.report_cannot_handle(name);
             }
-            Some(Effect::NotSupported) => self.report_cannot_handle(name),
             Some(Effect::Reported) => {}
             None => self.report_unknown_effect(name.id, name.span),
         }

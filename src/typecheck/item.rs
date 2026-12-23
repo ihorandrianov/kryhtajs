@@ -334,7 +334,7 @@ impl<'p> Checker<'p> {
         self.check(item.body, &ret);
         self.settle_operators(waiting);
 
-        let refused = self.end_function(&[]);
+        let (refused, _) = self.end_function(&[]);
         self.explain_missing_effects(&item, refused);
         self.generics.pop();
     }

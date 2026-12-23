@@ -13,12 +13,12 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
-use super::Checker;
 use super::context::{Function, HandlePart, Owner};
 use super::unify::{FreeVars, RowError, RowPart};
+use super::{Checker, HostUse};
 use crate::ast::ExprId;
 use crate::span::Span;
-use crate::types::{EffectDefId, EffectRow, RowParamId, RowTail, Type};
+use crate::types::{EffectDefId, EffectOrigin, EffectRow, RowParamId, RowTail, Type};
 
 /// The effects of one call, one `perform` or one `handle`.
 #[derive(Debug)]
@@ -34,6 +34,18 @@ pub(super) struct Performed {
     settled: bool,
 }
 
+/// One `perform` of `Fork` or `ForkWith`. The fiber starts outside of every
+/// `handle`, so what it performs is checked on its own. Another call can still
+/// add to that, so this waits until the program ends.
+#[derive(Debug)]
+pub(super) struct Fork {
+    pub(super) row: EffectRow,
+    /// The name of the effect.
+    pub(super) name: Span,
+    /// `None` if the argument is missing.
+    pub(super) function: Option<ExprId>,
+}
+
 /// Effects that a function performs and its row does not allow. Each is
 /// reported where it comes first.
 #[derive(Debug, Default)]
@@ -45,7 +57,7 @@ pub(super) struct RefusedEffects {
 
 /// One part of a row.
 #[derive(Clone, Copy)]
-enum OneOf {
+pub(super) enum OneOf {
     Effect(EffectDefId),
     Param(RowParamId),
 }
@@ -113,14 +125,15 @@ impl Checker<'_> {
 
     /// Ends the innermost function and its scope. `given` are types that the
     /// place of a closure gave to it, so their variables are not its own.
-    pub(super) fn end_function(&mut self, given: &[&Type]) -> RefusedEffects {
+    pub(super) fn end_function(&mut self, given: &[&Type]) -> (RefusedEffects, Vec<Performed>) {
         self.scopes.pop();
         let body = self.bodies.pop().expect("the program is always around");
         let Owner::Function(function) = body.owner else {
             unreachable!("only the end of a function ends it");
         };
         let refusals = self.settle(&body.performed, Some(&function.ambient), given);
-        self.report_refusals(&body.performed, refusals, Some(&function))
+        let refused = self.report_refusals(&body.performed, refusals, Some(&function));
+        (refused, body.performed)
     }
 
     /// Ends a `handle` whose parts performed what the function has from `start`
@@ -286,14 +299,16 @@ impl Checker<'_> {
         }
     }
 
-    /// The effects of the program, each once. Reports those that only a
-    /// `handle` can handle, where the program first performs them.
-    pub(super) fn program_effects(&mut self) -> EffectRow {
+    /// The effects of the program, each once, and the host effects that it or a
+    /// fiber needs. Reports those that only a `handle` can handle, where the
+    /// program first performs them.
+    pub(super) fn program_effects(&mut self) -> (EffectRow, Vec<HostUse>) {
         let performed = std::mem::take(&mut self.body_mut().performed);
         let refusals = self.settle(&performed, None, &[]);
         self.report_refusals(&performed, refusals, None);
 
         let mut effects = BTreeSet::new();
+        let mut uses = vec![];
         for (index, it) in performed.iter().enumerate() {
             if it.part.is_some() {
                 continue;
@@ -302,16 +317,67 @@ impl Checker<'_> {
             let row = self.solver.zonk_row(&it.row);
             let mut unhandled = RowPart::default();
             for effect in row.effects() {
-                let def = self.session.declarations.effect_def(*effect);
-                if effects.insert(*effect) && !def.runs_at_root() {
-                    unhandled.effects.push(*effect);
+                if !effects.insert(*effect) {
+                    continue;
+                }
+                match self.session.declarations.effect_def(*effect).origin() {
+                    EffectOrigin::User(_) => unhandled.effects.push(*effect),
+                    EffectOrigin::Host(_) => uses.push(HostUse {
+                        effect: *effect,
+                        span: self.source(&performed, index, OneOf::Effect(*effect)),
+                    }),
+                    EffectOrigin::BuiltIn(_) => {}
                 }
             }
             for (span, unhandled) in self.sources(&performed, index, &unhandled) {
                 self.report_unhandled(&unhandled.effects, span);
             }
         }
-        EffectRow::closed(effects)
+        self.settle_forks(&mut uses);
+        uses.sort_by_key(|used| used.span.start);
+        let mut known = BTreeSet::new();
+        uses.retain(|used| known.insert(used.effect));
+        (EffectRow::closed(effects), uses)
+    }
+
+    /// Checks that the runtime can handle all that the fibers perform, and adds
+    /// the host effects to `uses`.
+    fn settle_forks(&mut self, uses: &mut Vec<HostUse>) {
+        for fork in std::mem::take(&mut self.forks) {
+            self.solver.close_row(&fork.row);
+            let row = self.solver.zonk_row(&fork.row);
+            let mut refused = vec![];
+            let mut known = BTreeSet::new();
+            for effect in row.effects().iter().filter(|effect| known.insert(**effect)) {
+                let one = OneOf::Effect(*effect);
+                let span = self.place_in_fiber(&fork, one);
+                match self.session.declarations.effect_def(*effect).origin() {
+                    EffectOrigin::User(_) => refused.push((span, one)),
+                    EffectOrigin::Host(_) => uses.push(HostUse {
+                        effect: *effect,
+                        span,
+                    }),
+                    EffectOrigin::BuiltIn(_) => {}
+                }
+            }
+            if let RowTail::Param(param) = row.tail() {
+                let one = OneOf::Param(param);
+                refused.push((self.place_in_fiber(&fork, one), one));
+            }
+            for (span, one) in refused {
+                self.report_fiber_effect(&fork, one, span);
+            }
+        }
+    }
+
+    /// Where the fiber performs `one`, if its function is written at the fork.
+    fn place_in_fiber(&self, fork: &Fork, one: OneOf) -> Span {
+        let closure = fork.function.and_then(|id| self.forked_closures.get(&id));
+        let performed: &[Performed] = closure.map_or(&[], Vec::as_slice);
+        let own = performed
+            .iter()
+            .position(|it| it.part.is_none() && self.has(&it.row, one));
+        own.map_or(fork.name, |index| self.source(performed, index, one))
     }
 
     fn report_refusals(
@@ -383,11 +449,14 @@ impl Checker<'_> {
 
     /// Whether `one` goes from an entry through `part`, which it is in.
     fn leaves(&self, it: &Performed, part: &HandlePart, one: OneOf) -> bool {
-        let row = self.solver.zonk_row(&it.row);
+        let is_handled = matches!(one, OneOf::Effect(effect) if part.handled.contains(&effect));
+        !is_handled && self.has(&it.row, one)
+    }
+
+    fn has(&self, row: &EffectRow, one: OneOf) -> bool {
+        let row = self.solver.zonk_row(row);
         match one {
-            OneOf::Effect(effect) => {
-                row.effects().contains(&effect) && !part.handled.contains(&effect)
-            }
+            OneOf::Effect(effect) => row.effects().contains(&effect),
             OneOf::Param(param) => row.tail() == RowTail::Param(param),
         }
     }

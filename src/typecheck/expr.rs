@@ -6,6 +6,7 @@
 
 use super::context::{Expected, Function, FunctionKind, LoopExit, Owner, Reason, ReasonKind};
 use super::diagnostics::{Code, Diagnostic};
+use super::effect::Fork;
 use super::scope::{Binding, BindingKind};
 use super::{Checker, Effect, Unknown, UnknownOrigin};
 use crate::arity::Arity;
@@ -15,7 +16,10 @@ use crate::span::{BytePos, Span};
 use crate::string_pool::StrId;
 use crate::surface::{ExprDetail, Name};
 use crate::type_table::prelude;
-use crate::types::{BuiltInSignature, EffectOrigin, EffectRow, FnType, Scheme, Type};
+use crate::types::{
+    BuiltInSignature, EffectOrigin, EffectRow, FnType, Generics, Scheme, Signature, Substitution,
+    Type,
+};
 use crate::value::{JSValue, Kind};
 
 /// The one type of several branches.
@@ -171,6 +175,8 @@ impl<'p> Checker<'p> {
             Ok(()) => expected.ty.clone(),
             Err(error) => {
                 self.report_mismatch(id, &error, expected.reason);
+                // What this value had to decide is part of the mistake.
+                self.poison(&expected.ty);
                 Type::Error
             }
         }
@@ -804,7 +810,10 @@ impl<'p> Checker<'p> {
         if wanted.is_some() {
             given.push(&ret.ty);
         }
-        self.end_function(&given);
+        let (_, performed) = self.end_function(&given);
+        if let Some(kept) = self.forked_closures.get_mut(&id) {
+            *kept = performed;
+        }
 
         if wanted.is_none() {
             self.close_own_row(&row, &params.iter().collect::<Vec<_>>());
@@ -977,10 +986,6 @@ impl<'p> Checker<'p> {
         let text = self.text(effect);
         let def = match self.session.effects.get(&effect) {
             Some(Effect::Known(def)) => *def,
-            // The arguments may be fibers, which run under other effects.
-            Some(Effect::NotSupported) => {
-                return self.unsupported(span, &format!("the effect `{text}` is"));
-            }
             Some(Effect::Reported) => {
                 self.infer_all_misplaced(args);
                 return Type::Error;
@@ -1005,12 +1010,63 @@ impl<'p> Checker<'p> {
                 }
                 ret
             }
-            EffectOrigin::BuiltIn(BuiltInSignature::Generic { .. }) => {
-                unreachable!("the session knows no generic effect")
+            EffectOrigin::BuiltIn(BuiltInSignature::Generic {
+                generics,
+                signature,
+            }) => {
+                let signature = self.perform_generic(id, &generics, &signature, args);
+                let params = signature.params.into_iter().map(Expected::plain);
+                if !self.arguments(id, &format!("`{text}!`"), params.collect(), args) {
+                    self.poison(&signature.ret);
+                }
+                signature.ret
             }
         };
         self.perform_row(EffectRow::closed([def]), span);
         ret
+    }
+
+    /// The signature of a built-in effect at one `perform`. Only a fork has a row,
+    /// which is what its fiber performs.
+    fn perform_generic(
+        &mut self,
+        id: ExprId,
+        generics: &Generics,
+        signature: &Signature,
+        args: &[ExprId],
+    ) -> Signature {
+        let types: Vec<Type> = generics
+            .types
+            .iter()
+            .map(|_| self.solver.fresh_type())
+            .collect();
+        for (param, ty) in generics.types.iter().zip(&types) {
+            self.unknowns.push(Unknown {
+                ty: ty.clone(),
+                span: self.span(id),
+                origin: UnknownOrigin::Generic(self.session.declarations.type_param_name(*param)),
+            });
+        }
+        // A `handle` around a call of the same function must not add an effect.
+        let rows: Vec<EffectRow> = generics
+            .rows
+            .iter()
+            .map(|_| self.solver.fresh_least_row())
+            .collect();
+        for row in &rows {
+            let function = args.first().copied();
+            if let Some(function) = function
+                && let Expr::Closure { .. } = self.expr(function)
+            {
+                self.forked_closures.insert(function, vec![]);
+            }
+            self.forks.push(Fork {
+                row: row.clone(),
+                name: self.name_span(id),
+                function,
+            });
+        }
+        signature.substitute(&Substitution::new(generics, types, rows))
     }
 
     /// The place of the name that is part of an expression.

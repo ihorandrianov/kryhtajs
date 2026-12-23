@@ -447,6 +447,18 @@ mod functions {
     use super::*;
 
     #[test]
+    fn a_wrong_argument_of_a_generic_call_is_reported_once() {
+        rejects(
+            "fn run<T>(f: fn() -> T) -> T { f() } run(1)",
+            &["E0308 ‹1› expected `fn() -> _`, found `i64`"],
+        );
+        rejects(
+            "fn both<T>(a: Vec<T>, b: T) -> T { b } let x = both(1, []);",
+            &["E0308 ‹1› expected `Vec<_>`, found `i64`"],
+        );
+    }
+
+    #[test]
     fn a_function_has_its_declared_type() {
         accepts(
             "fn add(a: i64, b: i64) -> i64 { a + b } add",
@@ -3441,38 +3453,301 @@ mod maps {
     }
 }
 
-mod unsupported {
+mod fibers {
     use super::*;
 
+    const EFFECTS: &str = "effect Get() -> i64; host effect Ask(question: str) -> i64;
+        host effect Send(to: str) -> ();\n";
+
     #[track_caller]
-    fn assert_unsupported(source: &str, marked: &[&str]) {
-        let Err(diagnostics) = Repl::new().check(source) else {
-            panic!("{source}: accepted");
+    fn fiber_accepts(source: &str, expected: &str) {
+        accepts(&format!("{EFFECTS}{source}"), expected);
+    }
+
+    #[track_caller]
+    fn fiber_rejects(source: &str, expected: &[&str]) {
+        rejects(&format!("{EFFECTS}{source}"), expected);
+    }
+
+    /// The host effects that the host must grant, and the place of each.
+    #[track_caller]
+    fn needs(source: &str) -> Vec<String> {
+        let source = format!("{EFFECTS}{source}");
+        let mut repl = Repl::new();
+        let checked = repl
+            .check(&source)
+            .unwrap_or_else(|diagnostics| panic!("{:#?}", summaries(&diagnostics, &source)));
+        let names = Names {
+            declarations: checked.session.declarations(),
+            strings: &repl.strings,
         };
-        let found: Vec<_> = diagnostics
+        checked
+            .host_uses
             .iter()
-            .map(|diagnostic| {
-                assert_eq!(
-                    diagnostic.code.to_string(),
-                    "E0658",
-                    "{source}: {diagnostic:?}"
-                );
-                assert!(
-                    diagnostic
-                        .message
-                        .ends_with("not supported by the checker yet"),
-                    "{}",
-                    diagnostic.message
-                );
-                diagnostic.primary.span.text(source)
-            })
-            .collect();
-        assert_eq!(found, marked, "{source}");
+            .map(|used| format!("{} ‹{}›", names.of(&used.effect), used.span.text(&source)))
+            .collect()
     }
 
     #[test]
-    fn what_the_checker_cannot_check_is_never_accepted() {
-        assert_unsupported("perform Fork!(|| 1);", &["perform Fork!(|| 1)"]);
-        assert_unsupported("fn f(x: Fiber<i64>) {}", &["Fiber<i64>"]);
+    fn a_fork_makes_a_fiber_of_what_the_function_returns() {
+        fiber_accepts("perform Fork!(|| 1)", "Fiber<i64> / {Fork}");
+        fiber_accepts(
+            "perform ForkWith!(|| \"a\", ForkOptions { fuel: Option::Some(5) })",
+            "Fiber<str> / {ForkWith}",
+        );
+        fiber_accepts(
+            "let f = perform Fork!(|| (1, true)); perform Join!(f)",
+            "Result<(i64, bool), Fault> / {Fork, Join}",
+        );
+        fiber_accepts(
+            "match perform Join!(perform Fork!(|| 1)) { Result::Ok(n) => n, Result::Err(_) => 0 }",
+            "i64 / {Fork, Join}",
+        );
+        fiber_accepts("perform Fork!(|| { while true {} })", "Fiber<!> / {Fork}");
+        fiber_accepts(
+            "perform Fork!(|| perform Fork!(|| 1))",
+            "Fiber<Fiber<i64>> / {Fork}",
+        );
+    }
+
+    #[test]
+    fn each_fork_and_join_has_its_own_type() {
+        fiber_accepts(
+            "fn f() -> (Fiber<i64>, Fiber<str>) / {Fork} {
+                 (perform Fork!(|| 1), perform Fork!(|| \"a\"))
+             }
+             f()",
+            "(Fiber<i64>, Fiber<str>) / {Fork}",
+        );
+        fiber_accepts(
+            "let start = |x| perform Fork!(|| x); (start(1), start(\"a\"))",
+            "(Fiber<i64>, Fiber<str>) / {Fork}",
+        );
+        fiber_accepts(
+            "fn wait<T>(f: Fiber<T>, other: T) -> T / {Join} {
+                 match perform Join!(f) { Result::Ok(x) => x, Result::Err(_) => other }
+             }
+             wait(perform Fork!(|| true), false)",
+            "bool / {Fork, Join}",
+        );
+    }
+
+    #[test]
+    fn a_fiber_is_a_value() {
+        fiber_accepts(
+            "struct Job { name: str, run: Fiber<i64> }
+             let jobs = [Job { name: \"a\", run: perform Fork!(|| 1) }];
+             jobs.push(Job { name: \"b\", run: perform Fork!(|| 2) });
+             let first = perform Join!(jobs[0].run);
+             perform Join!(jobs[0].run)",
+            "Result<i64, Fault> / {Fork, Join}",
+        );
+        fiber_accepts(
+            "let waiting: Map<str, Fiber<i64>> = Map::new();
+             waiting.insert(\"a\", perform Fork!(|| 1));
+             waiting.get(\"a\")",
+            "Option<Fiber<i64>> / {Fork}",
+        );
+        fiber_rejects(
+            "perform Fork!(|| 1) == perform Fork!(|| 1)",
+            &["E0369 ‹perform Fork!(|| 1)› `==` does not take `Fiber<i64>`"],
+        );
+        fiber_rejects(
+            "let m: Map<Fiber<i64>, i64> = Map::new();",
+            &["E0277 ‹Fiber<i64>› `Fiber<i64>` cannot be the key of a `Map`"],
+        );
+        fiber_rejects(
+            "host effect Give(f: Fiber<i64>) -> ();",
+            &["E0204 ‹Fiber<i64>› only the program can use a `Fiber<i64>`"],
+        );
+        fiber_rejects(
+            "fn f(x: Fiber) {}",
+            &["E0107 ‹Fiber› `Fiber` takes 1 type argument, got 0"],
+        );
+    }
+
+    #[test]
+    fn the_arguments_of_a_fork_and_a_join_are_checked() {
+        fiber_rejects(
+            "perform Fork!()",
+            &["E0061 ‹perform Fork!()› `Fork!` takes 1 argument, got 0"],
+        );
+        fiber_rejects(
+            "perform Fork!(1)",
+            &["E0308 ‹1› expected `fn() -> _ / _`, found `i64`"],
+        );
+        fiber_rejects(
+            "perform Fork!(|x: i64| x)",
+            &["E0308 ‹|x: i64| x› expected `fn() -> _ / _`, found `fn(i64) -> i64`"],
+        );
+        fiber_rejects(
+            "perform ForkWith!(|| 1, 5)",
+            &["E0308 ‹5› expected `ForkOptions`, found `i64`"],
+        );
+        fiber_rejects(
+            "perform Join!(1)",
+            &["E0308 ‹1› expected `Fiber<_>`, found `i64`"],
+        );
+        fiber_rejects(
+            "let f = perform Fork!(|| 1); let r: Result<str, Fault> = perform Join!(f);",
+            &["E0308 ‹perform Join!(f)› expected `Result<str, Fault>`, found `Result<i64, Fault>`"],
+        );
+        fiber_rejects(
+            "fn f() -> Fiber<i64> { perform Fork!(|| 1) }",
+            &["E0401 ‹perform Fork!(|| 1)› `f` does not declare `Fork`"],
+        );
+    }
+
+    #[test]
+    fn a_fiber_handles_the_effects_of_the_program_itself() {
+        fiber_accepts(
+            "perform Fork!(|| handle { perform Get!() } with { Get!(resume) -> resume(1) })",
+            "Fiber<i64> / {Fork}",
+        );
+        fiber_rejects(
+            "perform Fork!(|| perform Get!())",
+            &["E0411 ‹perform Get!()› the fiber performs `Get`, and nothing in it handles it"],
+        );
+        // The fiber starts outside of every `handle`.
+        fiber_rejects(
+            "handle { perform Fork!(|| 1 + perform Get!()) } with { Get!(resume) -> resume(1) }",
+            &["E0411 ‹perform Get!()› the fiber performs `Get`, and nothing in it handles it"],
+        );
+        fiber_rejects(
+            "fn get() -> i64 / {Get, Print} { perform Get!() }
+             handle { perform Fork!(get) } with { Get!(resume) -> resume(1) };
+             perform ForkWith!(|| { handle { get() } with { Ask!(_, k) -> k(1) } }, ForkOptions { fuel: Option::None })",
+            &[
+                "E0411 ‹Fork› the fiber performs `Get`, and nothing in it handles it",
+                "E0411 ‹get()› the fiber performs `Get`, and nothing in it handles it",
+            ],
+        );
+    }
+
+    #[test]
+    fn what_a_fiber_performs_can_be_known_later() {
+        fiber_accepts(
+            "let run = |f| perform Fork!(f);
+             run(|| perform Print!(1));
+             run(|| ())",
+            "Fiber<()> / {Fork}",
+        );
+        fiber_rejects(
+            "let run = |f| perform Fork!(f);
+             run(|| 1);
+             run(|| perform Get!())",
+            &["E0411 ‹Fork› the fiber performs `Get`, and nothing in it handles it"],
+        );
+        // The `handle` allows `Get`, but that does not make `f` perform it.
+        fiber_accepts(
+            "let run = |f| {
+                 let fiber = perform Fork!(f);
+                 handle { f() } with { Get!(resume) -> resume(1) }
+             };
+             run(|| 1)",
+            "i64 / {Fork}",
+        );
+        fiber_rejects(
+            "let run = |f| {
+                 let fiber = perform Fork!(f);
+                 handle { f() } with { Get!(resume) -> resume(1) }
+             };
+             run(|| perform Get!())",
+            &[
+                "E0411 ‹Fork› the fiber performs `Get`, and nothing in it handles it",
+                "E0411 ‹run(|| perform Get!())› this performs `Get`, and nothing handles it",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_fiber_cannot_have_a_row_parameter() {
+        fiber_rejects(
+            "fn start<effect E>(f: fn() -> i64 / E) -> Fiber<i64> / {Fork} { perform Fork!(f) }",
+            &["E0411 ‹Fork› the fiber performs `..E`, which may need a `handle`"],
+        );
+        fiber_rejects(
+            "fn start<effect E>(f: fn() -> i64 / {Print, ..E}) -> Fiber<i64> / {Fork} {
+                 perform Fork!(|| f() + 1)
+             }",
+            &["E0411 ‹f()› the fiber performs `..E`, which may need a `handle`"],
+        );
+        fiber_accepts(
+            "fn start(f: fn() -> i64 / {Print, Ask}) -> Fiber<i64> / {Fork} { perform Fork!(f) }
+             start(|| 1)",
+            "Fiber<i64> / {Fork}",
+        );
+    }
+
+    #[test]
+    fn a_program_needs_the_host_effects_of_its_fibers_too() {
+        assert_eq!(needs("1"), [""; 0]);
+        assert_eq!(
+            needs("perform Send!(\"a\"); perform Ask!(\"b\"); perform Ask!(\"c\")"),
+            ["Send ‹perform Send!(\"a\")›", "Ask ‹perform Ask!(\"b\")›"]
+        );
+        assert_eq!(
+            needs("perform Fork!(|| { perform Print!(1); perform Ask!(\"a\") })"),
+            ["Ask ‹perform Ask!(\"a\")›"]
+        );
+        // A `handle` around the `Fork` does not answer the fiber.
+        assert_eq!(
+            needs(
+                "handle { perform Fork!(|| perform Ask!(\"a\")); perform Ask!(\"b\") } with {
+                     Ask!(_, resume) -> resume(1)
+                 }"
+            ),
+            ["Ask ‹perform Ask!(\"a\")›"]
+        );
+        // Nothing calls `idle`, but it can fork a fiber that asks.
+        assert_eq!(
+            needs(
+                "fn ask() -> i64 / {Ask} { perform Ask!(\"a\") }
+                 fn idle() -> Fiber<i64> / {Fork} { perform Fork!(ask) }"
+            ),
+            ["Ask ‹Fork›"]
+        );
+        assert_eq!(
+            needs("fn ask() -> i64 / {Ask} { perform Ask!(\"a\") }"),
+            [""; 0]
+        );
+        assert_eq!(
+            needs("fn ask() -> i64 / {Ask} { perform Ask!(\"a\") } ask()"),
+            ["Ask ‹ask()›"]
+        );
+    }
+
+    #[test]
+    fn mistakes_in_a_fork_are_explained() {
+        assert_eq!(
+            rendered(
+                "effect Get() -> i64;\nhandle {\n    perform Fork!(|| perform Get!())\n} with { Get!(resume) -> resume(1) }"
+            ),
+            "\
+error[E0411]: a fiber cannot perform `Get`
+ --> job.vzl:3:22
+  |
+3 |     perform Fork!(|| perform Get!())
+  |             ----     ^^^^^^^^^^^^^^ the fiber performs `Get`, and nothing in it handles it
+  |             |
+  |             the fiber starts here
+  |
+  = help: a `handle` around the `Fork` does not count, so write the `handle` inside of the function
+"
+        );
+        assert_eq!(
+            rendered(
+                "fn start<effect E>(f: fn() -> i64 / E) -> Fiber<i64> / {Fork} {\n    perform Fork!(f)\n}"
+            ),
+            "\
+error[E0411]: a fiber cannot perform `..E`
+ --> job.vzl:2:13
+  |
+2 |     perform Fork!(f)
+  |             ^^^^ the fiber performs `..E`, which may need a `handle`
+  |
+  = help: write the effects out, as in `fn() -> i64 / {Print}`
+"
+        );
     }
 }

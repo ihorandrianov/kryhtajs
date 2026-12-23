@@ -2,7 +2,7 @@
 
 use super::context::{Function, FunctionKind, HandlePart, Reason, ReasonKind};
 use super::diagnostics::{Code, Diagnostic};
-use super::effect::RefusedEffects;
+use super::effect::{Fork, OneOf, RefusedEffects};
 use super::scope::UnknownName;
 use super::unify::{Cause, MAX_TYPE_DEPTH, MAX_TYPE_SIZE, RowError, RowPart, UnifyError};
 use super::{Checker, Unknown, UnknownOrigin};
@@ -47,17 +47,6 @@ impl Checker<'_> {
             )
             .with_help("a `struct` or `enum` counts as one part, however much is in it"),
         );
-    }
-
-    /// `what` is a plural or singular with its verb, as in "struct literals are".
-    pub(super) fn unsupported(&mut self, span: Span, what: &str) -> Type {
-        self.report(Diagnostic::new(
-            Code::NotSupported,
-            format!("{what} not supported by the checker yet"),
-            span,
-            "",
-        ));
-        Type::Error
     }
 
     /// The expression that gives `id` its value: the last one of a block.
@@ -320,6 +309,34 @@ impl Checker<'_> {
                 clauses.join(", ")
             )),
         );
+    }
+
+    /// Reports what a fiber performs at `span` and the runtime cannot handle.
+    pub(super) fn report_fiber_effect(&mut self, fork: &Fork, one: OneOf, span: Span) {
+        let (shown, why, help) = match one {
+            OneOf::Effect(effect) => (
+                self.effect_names(&[effect], None),
+                "and nothing in it handles it",
+                "a `handle` around the `Fork` does not count, so write the `handle` inside of the \
+                 function",
+            ),
+            OneOf::Param(param) => (
+                self.effect_names(&[], Some(param)),
+                "which may need a `handle`",
+                "write the effects out, as in `fn() -> i64 / {Print}`",
+            ),
+        };
+        let shown = list(&shown);
+        let mut diagnostic = Diagnostic::new(
+            Code::UnhandledEffect,
+            format!("a fiber cannot perform {shown}"),
+            span,
+            format!("the fiber performs {shown}, {why}"),
+        );
+        if span != fork.name {
+            diagnostic = diagnostic.with_label(fork.name, "the fiber starts here");
+        }
+        self.report(diagnostic.with_help(help));
     }
 
     /// `Ask!(_, resume)`, how a clause for `effect` starts.
