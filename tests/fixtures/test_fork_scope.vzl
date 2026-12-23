@@ -1,0 +1,15 @@
+// A forked function body must run in a fresh frame — its declarations
+// must not leak into the captured (parent) environment.
+let x = 1;
+
+let f = perform Fork!(|| {
+    let x = 99;
+    x
+});
+
+let r = perform Join!(f);
+
+match r {
+    Result::Ok(value) => value == 99 && x == 1,
+    Result::Err(_) => false
+}

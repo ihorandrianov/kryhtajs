@@ -1,0 +1,54 @@
+// Test pattern matching
+
+// Literal matching
+let t1 = match 1 { 1 => true, _ => false };
+let t2 = match 2 { 1 => false, 2 => true, _ => false };
+let t3 = match "hello" { "hello" => true, _ => false };
+
+// Wildcard
+let t4 = match 42 { _ => true };
+
+// Variable binding
+let t5 = match 5 { x => x == 5 };
+let t6 = match 10 { n => n * 2 } == 20;
+
+// Multiple arms
+fn grade(score: i64) -> str {
+    match score {
+        100 => "perfect",
+        _ => "other"
+    }
+}
+let t7 = grade(100) == "perfect" && grade(50) == "other";
+
+// Match in recursion
+fn factorial(n: i64) -> i64 {
+    match n {
+        0 => 1,
+        1 => 1,
+        x => x * factorial(x - 1)
+    }
+}
+let t8 = factorial(5) == 120;
+
+// Array destructuring
+let t9 = match [1, 2] { [a, b] => a + b, _ => 0 } == 3;
+let t10 = match [1, 2, 3] { [x, y, z] => x + y + z, _ => 0 } == 6;
+
+// Struct destructuring
+struct Point { x: i64, y: i64 }
+struct Three { a: i64, b: i64, c: i64 }
+struct Place { point: Point }
+let t11 = match (Point { x: 10, y: 20 }) { Point { x, y } => x + y } == 30;
+let t12 = match (Three { a: 1, b: 2, c: 3 }) { Three { a, c, .. } => a + c } == 4;
+
+// Nested patterns
+let place = Place { point: Point { x: 3, y: 4 } };
+let t13 = match place { Place { point: Point { x, y } } => x + y } == 7;
+let t14 = match [[1, 2], [3, 4]] { [[a, b], [c, d]] => a + b + c + d, _ => 0 } == 10;
+
+// Mixed array/struct
+let points = [Point { x: 1, y: 0 }, Point { x: 2, y: 0 }];
+let t15 = match points { [Point { x: a, .. }, Point { x: b, .. }] => a + b, _ => 0 } == 3;
+
+t1 && t2 && t3 && t4 && t5 && t6 && t7 && t8 && t9 && t10 && t11 && t12 && t13 && t14 && t15

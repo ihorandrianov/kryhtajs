@@ -6,19 +6,27 @@ use crate::ast::AstArena;
 use crate::cekh::{CEKH, Control};
 use crate::cont::ContId;
 use crate::env::EnvId;
-use crate::error::{JSError, Result};
+use crate::error::{FaultKind, JSError, Result};
 use crate::fuel::{MeterId, Meters};
 use crate::gc::GC;
-use crate::host::{CallId, HostValue, PendingCall, RunOutcome};
-use crate::object::{Object, ObjectKind};
-use crate::parser::Parser;
+use crate::host::{CallId, HostValue, PendingCall, RunOutcome, check_answer};
+use crate::object::{FunctionData, ObjectKind};
+use crate::parser::{ParsedProgram, Parser};
 use crate::replay::{LogEvent, LogHeader, LogMode, LogWriter};
 use crate::storage::StorageRef;
 use crate::string_pool::{StrId, StringPool};
-use crate::value::{JSValue, ObjId};
+use crate::type_table::prelude;
+use crate::typecheck::diagnostics::{Diagnostic, Rejection};
+use crate::typecheck::{Checked, Session};
+use crate::value::JSValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FiberId(pub u32);
+
+impl FiberId {
+    /// The fiber that runs the program itself.
+    pub(crate) const ROOT: Self = Self(0);
+}
 
 #[derive(Debug, Clone)]
 pub enum FiberStatus {
@@ -32,21 +40,44 @@ pub enum FiberStatus {
     Failed(JSError),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinEffect {
     Print,
     Fork,
+    ForkWith,
     Join,
     Gc,
     Snapshot,
 }
 
 impl BuiltinEffect {
+    pub const ALL: [BuiltinEffect; 6] = [
+        BuiltinEffect::Print,
+        BuiltinEffect::Fork,
+        BuiltinEffect::ForkWith,
+        BuiltinEffect::Join,
+        BuiltinEffect::Gc,
+        BuiltinEffect::Snapshot,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BuiltinEffect::Print => "Print",
+            BuiltinEffect::Fork => "Fork",
+            BuiltinEffect::ForkWith => "ForkWith",
+            BuiltinEffect::Join => "Join",
+            BuiltinEffect::Gc => "Gc",
+            BuiltinEffect::Snapshot => "Snapshot",
+        }
+    }
+
     pub(crate) fn arity(self) -> Arity {
         match self {
             BuiltinEffect::Print => Arity::Variadic,
-            BuiltinEffect::Fork => Arity::Between(1, 2),
-            BuiltinEffect::Join | BuiltinEffect::Snapshot => Arity::Exactly(1),
+            BuiltinEffect::ForkWith => Arity::Exactly(2),
+            BuiltinEffect::Fork | BuiltinEffect::Join | BuiltinEffect::Snapshot => {
+                Arity::Exactly(1)
+            }
             BuiltinEffect::Gc => Arity::Exactly(0),
         }
     }
@@ -90,6 +121,25 @@ pub enum EffectResult {
     Spawned(FiberId),
 }
 
+/// Which host effects a run can perform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostEffects {
+    None,
+    Granted,
+}
+
+/// A program that passed every check, with the state that the runtime has once
+/// it starts.
+pub(crate) struct AcceptedProgram {
+    strings: StringPool,
+    ast: AstArena,
+    session: Session,
+}
+
+fn rejected(source: &str, diagnostics: Vec<Diagnostic>) -> JSError {
+    JSError::Rejected(Box::new(Rejection::new(source, diagnostics)))
+}
+
 pub struct Runtime {
     pub interpreter: CEKH,
     pub fibers: Vec<Fiber>,
@@ -102,9 +152,8 @@ pub struct Runtime {
     /// earlier evals stay resolvable.
     pub(crate) ast: AstArena,
     /// Which effect names are handleable by the runtime itself (builtins)
-    /// or granted to cross the host boundary. Anything else faults at the
-    /// perform site unless an in-language handler catches it first.
-    pub effects: HashMap<StrId, EffectKind>,
+    /// or granted to cross the host boundary.
+    pub(crate) effects: HashMap<StrId, EffectKind>,
     /// Replay-log state. Off by default; see src/replay.rs.
     pub(crate) log: LogMode,
     /// Backend for Snapshot! checkpoints, host checkpoints, and replay logs.
@@ -120,17 +169,10 @@ pub struct Runtime {
 impl Runtime {
     /// The builtin effect names every runtime understands out of the box.
     pub(crate) fn builtin_effects(strings: &mut StringPool) -> HashMap<StrId, EffectKind> {
-        use BuiltinEffect::*;
-        [
-            ("Print", Print),
-            ("Fork", Fork),
-            ("Join", Join),
-            ("Gc", Gc),
-            ("Snapshot", Snapshot),
-        ]
-        .into_iter()
-        .map(|(name, b)| (strings.intern(name), EffectKind::Builtin(b)))
-        .collect()
+        BuiltinEffect::ALL
+            .into_iter()
+            .map(|effect| (strings.intern(effect.name()), EffectKind::Builtin(effect)))
+            .collect()
     }
 
     pub fn new() -> Self {
@@ -160,7 +202,7 @@ impl Runtime {
     }
 
     /// Grant the script permission to perform `name` as a host effect.
-    /// Ungranted, unhandled effects fail at the perform site. Grants are
+    /// A program that needs an ungranted one does not start. Grants are
     /// frozen once a recorded or replaying run starts: the log header is
     /// the single source of truth for what the run was allowed to do.
     pub fn grant(&mut self, name: &str) -> Result<()> {
@@ -170,6 +212,11 @@ impl Runtime {
             ));
         }
         let id = self.interpreter.strings.intern(name);
+        if let Some(EffectKind::Builtin(_)) = self.effects.get(&id) {
+            return Err(JSError::Message(format!(
+                "grant: `{name}` is a built-in effect, which needs no grant"
+            )));
+        }
         self.effects.insert(id, EffectKind::Host);
         Ok(())
     }
@@ -346,7 +393,7 @@ impl Runtime {
     }
 
     /// Host-triggered checkpoint. Callable between runs — typically after
-    /// `run_hosted` returned `Pending` — when `self.ast` holds the session AST.
+    /// a run returned `Pending` — when `self.ast` holds the session AST.
     pub fn snapshot(&mut self, key: &str) -> Result<()> {
         let ready = self.ready_queue.clone();
         let bytes = crate::snapshot::write_runtime(self, &ready);
@@ -355,57 +402,113 @@ impl Runtime {
         })
     }
 
-    /// Parse and run source against this runtime's persistent session state.
-    /// Parses against clones and commits only on success, so a syntax error
-    /// leaves the session (string pool, AST, top-level bindings) intact.
-    pub fn eval(&mut self, source: &str) -> Result<JSValue> {
-        let parser =
-            Parser::with_state(source, self.interpreter.strings.clone(), self.ast.clone())?;
-        let (arena, strings) = parser.parse_program()?;
-        self.interpreter.strings = strings;
-        self.ast = arena;
+    /// What the next program can use: the declarations of the programs so far and
+    /// the bindings that they made.
+    pub fn session(&self) -> Session {
+        let mut session = self.interpreter.session.clone();
+        // The last program may have ended before it made all of its bindings.
+        session.keep_globals(self.interpreter.envs.top_level_depth());
+        session
+    }
 
+    /// Checks `source` against what the programs so far declared, without
+    /// running it. Answers the warnings. The host effects that the program needs
+    /// are no error here, because they depend on how it is run.
+    pub fn check(&self, source: &str) -> Result<Vec<Diagnostic>> {
+        Ok(self.checked(source)?.1.warnings)
+    }
+
+    /// Checks `source` and runs it. Later programs see its declarations and its
+    /// top-level bindings. A program that is refused changes nothing.
+    ///
+    /// The whole program must stay inside the language. Use `eval_hosted` for one
+    /// that needs a host effect.
+    pub fn eval(&mut self, source: &str) -> Result<JSValue> {
+        if !matches!(self.log, LogMode::Off) {
+            return Err(JSError::Message(
+                "eval: a recorded run must start via eval_hosted".to_string(),
+            ));
+        }
+        let program = self.accept(source, HostEffects::None)?;
+        match self.start(program)? {
+            RunOutcome::Done(v) => Ok(v),
+            RunOutcome::Pending(_) => Err(JSError::InternalError(
+                "a program without a host effect waits for the host",
+            )),
+            RunOutcome::OutOfFuel { spent } => Err(JSError::Message(format!(
+                "run out of fuel after {spent} steps; use eval_hosted and add_fuel to resume"
+            ))),
+            RunOutcome::OutOfMemory { live, limit } => Err(JSError::Message(format!(
+                "run out of memory: {live} live logical bytes exceeds limit {limit}; use eval_hosted and raise_memory_limit to resume"
+            ))),
+        }
+    }
+
+    fn checked(&self, source: &str) -> Result<(ParsedProgram, Checked)> {
+        let program =
+            Parser::with_state(source, self.interpreter.strings.clone(), self.ast.clone())?
+                .parse_program()?;
+        let checked = self
+            .session()
+            .into_checked(&program)
+            .map_err(|errors| rejected(source, errors))?;
+        Ok((program, checked))
+    }
+
+    /// The only way to a program that can run.
+    pub(crate) fn accept(&self, source: &str, effects: HostEffects) -> Result<AcceptedProgram> {
+        let (program, checked) = self.checked(source)?;
+        let ungranted = checked.ungranted(&program.strings, |name| match effects {
+            HostEffects::None => false,
+            HostEffects::Granted => self.effects.get(&name) == Some(&EffectKind::Host),
+        });
+        if !ungranted.is_empty() {
+            return Err(rejected(source, ungranted));
+        }
+        Ok(AcceptedProgram {
+            strings: program.strings,
+            ast: program.arena,
+            session: checked.session,
+        })
+    }
+
+    /// Runs a program that `accept` made for this runtime as it is now.
+    pub(crate) fn start(&mut self, program: AcceptedProgram) -> Result<RunOutcome> {
+        self.interpreter.strings = program.strings;
+        self.interpreter.session = program.session;
+        self.ast = program.ast;
         let ast = std::mem::take(&mut self.ast);
-        let result = self.run(&ast);
+        let result = self.run_from_start(&ast);
         self.ast = ast;
+        debug_assert!(
+            !matches!(result, Ok(RunOutcome::Done(_)))
+                || self.interpreter.envs.top_level_depth() == self.interpreter.session.depth(),
+            "the machine makes the frames that the checker counted"
+        );
         result
     }
 
-    /// Run to completion, requiring the whole program to stay inside the
-    /// language: a host call surfacing is an error rather than a value.
-    /// Use `run_hosted` for programs that perform granted host effects.
-    pub fn run(&mut self, ast: &AstArena) -> Result<JSValue> {
-        match self.run_hosted(ast)? {
-            RunOutcome::Done(v) => Ok(v),
-            RunOutcome::Pending(calls) => Err(JSError::Message(format!(
-                "effect '{}' suspended to the host; use run_hosted/eval_hosted",
-                calls[0].effect
-            ))),
-            RunOutcome::OutOfFuel { spent } => Err(JSError::Message(format!(
-                "run out of fuel after {spent} steps; use run_hosted/eval_hosted and add_fuel to resume"
-            ))),
-            RunOutcome::OutOfMemory { live, limit } => Err(JSError::Message(format!(
-                "run out of memory: {live} live logical bytes exceeds limit {limit}; use run_hosted/eval_hosted and raise_memory_limit to resume"
-            ))),
-        }
+    /// Runs a program that the checker may refuse. A crafted snapshot can put the
+    /// machine in the same states, so its own guards need tests.
+    #[cfg(test)]
+    pub(crate) fn eval_unchecked(&mut self, source: &str) -> Result<RunOutcome> {
+        let program =
+            Parser::with_state(source, self.interpreter.strings.clone(), self.ast.clone())?
+                .parse_program()?;
+        self.interpreter.session = self.interpreter.session.clone().declaring(&program);
+        self.interpreter.strings = program.strings;
+        self.ast = AstArena::new();
+        let result = self.run_from_start(&program.arena);
+        self.ast = program.arena;
+        result
     }
 
-    pub fn run_hosted(&mut self, ast: &AstArena) -> Result<RunOutcome> {
-        if !matches!(self.log, LogMode::Off) {
-            return Err(JSError::Message(
-                "run_hosted: a recorded run must start via eval_hosted (the log header embeds the source text)"
-                    .to_string(),
-            ));
-        }
-        self.run_hosted_fresh(ast)
-    }
-
-    pub(crate) fn run_hosted_fresh(&mut self, ast: &AstArena) -> Result<RunOutcome> {
+    fn run_from_start(&mut self, ast: &AstArena) -> Result<RunOutcome> {
         // Parse has committed by the time any run starts: everything
         // interned so far (builtins, effect names, AST identifiers and
         // literals) is permanent. The AST is not traced by GC.
         self.interpreter.strings.pin_all();
-        self.interpreter.fresh_exec_setup(ast);
+        self.interpreter.fresh_exec_setup(ast)?;
 
         // Each run is a fresh top-level execution: fibers from a previous
         // run are dead (completed, failed, or abandoned blocked waiters).
@@ -423,7 +526,7 @@ impl Runtime {
         self.steps_total = 0;
 
         let root_fiber = Fiber {
-            id: FiberId(0),
+            id: FiberId::ROOT,
             control: self.interpreter.control.clone(),
             cont: self.interpreter.cont,
             env: self.interpreter.env,
@@ -432,8 +535,10 @@ impl Runtime {
         };
 
         self.fibers.push(root_fiber);
-        self.ready_queue.push_back(FiberId(0));
-        self.next_fiber_id = 1;
+        self.ready_queue.push_back(FiberId::ROOT);
+        // Never an id of an earlier run: the program can still hold it, and
+        // then it would join a fiber of another type.
+        self.next_fiber_id = self.next_fiber_id.max(1);
 
         let result = self.run_scheduler(ast);
         self.finish_run(result)
@@ -494,6 +599,8 @@ impl Runtime {
         result
     }
 
+    /// Checks `source` and runs it until it ends, waits for the host or is out of
+    /// fuel or memory. A program that is refused changes nothing.
     pub fn eval_hosted(&mut self, source: &str) -> Result<RunOutcome> {
         if matches!(self.log, LogMode::Recording(_) | LogMode::Replaying) {
             return Err(JSError::Message(
@@ -501,16 +608,9 @@ impl Runtime {
                     .to_string(),
             ));
         }
-        let parser =
-            Parser::with_state(source, self.interpreter.strings.clone(), self.ast.clone())?;
-        let (arena, strings) = parser.parse_program()?;
-        self.interpreter.strings = strings;
-        self.ast = arena;
+        let program = self.accept(source, HostEffects::Granted)?;
 
-        if matches!(self.log, LogMode::Armed { .. }) {
-            let LogMode::Armed { key } = std::mem::replace(&mut self.log, LogMode::Off) else {
-                unreachable!("checked by matches! above");
-            };
+        if let LogMode::Armed { key } = &self.log {
             let header = LogHeader {
                 source: source.to_string(),
                 grants: self.granted_names(),
@@ -518,17 +618,11 @@ impl Runtime {
                 quantum: self.quantum,
                 memory: self.interpreter.heap.limit,
             };
-            self.log = LogMode::Recording(LogWriter::create(
-                self.storage.clone(),
-                &key,
-                &header,
-            )?);
+            let writer = LogWriter::create(self.storage.clone(), key, &header)?;
+            self.log = LogMode::Recording(writer);
         }
 
-        let ast = std::mem::take(&mut self.ast);
-        let result = self.run_hosted_fresh(&ast);
-        self.ast = ast;
-        result
+        self.start(program)
     }
 
     /// Deliver a host answer to a suspended `perform` and mark its fiber
@@ -542,38 +636,20 @@ impl Runtime {
             ));
         }
         let fiber_id = id.0;
-        let is_pending = self.fibers.iter().any(|f| {
-            f.id == fiber_id && matches!(f.status, FiberStatus::BlockedOnHost { .. })
-        });
-        if !is_pending {
+        let Some((effect, args)) = self.pending_call(fiber_id) else {
             return Err(JSError::Message(format!(
                 "resume_with: no pending host call for fiber {}",
                 fiber_id.0
             )));
-        }
+        };
+        // Before the log has it: a wrong answer in the log would fail every
+        // replay.
+        check_answer(&self.interpreter, effect, &value)?;
         if matches!(self.log, LogMode::Recording(_)) {
-            // Only the recording path needs effect/args off the fiber — the
-            // clone would be wasted work on every plain (non-logged) call.
-            let (effect, args) = self
-                .fibers
-                .iter()
-                .find_map(|f| match (&f.id, &f.status) {
-                    (fid, FiberStatus::BlockedOnHost { effect, args }) if *fid == fiber_id => {
-                        Some((*effect, args.clone()))
-                    }
-                    _ => None,
-                })
-                .expect("checked pending above");
-            let effect_name = self
-                .interpreter
-                .strings
-                .get(effect)
-                .unwrap_or("")
-                .to_string();
             let event = LogEvent::HostAnswer {
                 call_id: fiber_id.0,
-                effect: effect_name,
-                args,
+                effect: self.interpreter.name_text(effect).to_string(),
+                args: args.to_vec(),
                 answer: value.clone(),
             };
             let steps = self.steps_total;
@@ -583,13 +659,24 @@ impl Runtime {
                 w.append(&event, steps)?;
             }
         }
-        self.apply_host_answer(fiber_id, &value);
-        Ok(())
+        self.apply_host_answer(fiber_id, &value)
     }
 
-    pub(crate) fn apply_host_answer(&mut self, fiber_id: FiberId, value: &HostValue) {
-        let v = crate::host::from_host_value(&mut self.interpreter, value);
+    /// The host effect that `fiber` waits for, and its arguments.
+    pub(crate) fn pending_call(&self, fiber: FiberId) -> Option<(StrId, &[HostValue])> {
+        self.fibers.iter().find_map(|f| match &f.status {
+            FiberStatus::BlockedOnHost { effect, args } if f.id == fiber => {
+                Some((*effect, args.as_slice()))
+            }
+            _ => None,
+        })
+    }
+
+    /// The answer must have passed `check_answer`.
+    pub(crate) fn apply_host_answer(&mut self, fiber_id: FiberId, value: &HostValue) -> Result<()> {
+        let v = crate::host::from_host_value(&mut self.interpreter, value)?;
         self.unblock_fiber(fiber_id, v);
+        Ok(())
     }
 
     /// Pending-call derivation (single source of truth — never stored).
@@ -617,8 +704,16 @@ impl Runtime {
         calls
     }
 
+    fn root_status(&self) -> Option<&FiberStatus> {
+        let root = self.fibers.iter().find(|f| f.id == FiberId::ROOT);
+        root.map(|fiber| &fiber.status)
+    }
+
     fn run_scheduler(&mut self, ast: &AstArena) -> Result<RunOutcome> {
-        let mut main_result = JSValue::Unit;
+        // Its fault ended the run, and the other fibers with it.
+        if let Some(FiberStatus::Failed(error)) = self.root_status() {
+            return Err(error.clone());
+        }
 
         loop {
             if self.current.is_none() {
@@ -627,15 +722,15 @@ impl Runtime {
                     if !pending.is_empty() {
                         return Ok(RunOutcome::Pending(pending));
                     }
-                    // Prefer the root fiber's recorded result: on a continued
-                    // or resumed run, the root may have completed in an
-                    // earlier scheduler entry, where the local `main_result`
-                    // never saw it.
-                    let root = self.fibers.iter().find_map(|f| match (&f.id, &f.status) {
-                        (FiberId(0), FiberStatus::Completed(v)) => Some(*v),
-                        _ => None,
-                    });
-                    return Ok(RunOutcome::Done(root.unwrap_or(main_result)));
+                    return match self.root_status() {
+                        Some(FiberStatus::Completed(value)) => Ok(RunOutcome::Done(*value)),
+                        Some(_) => Err(JSError::InternalError(
+                            "the program waits for a fiber that cannot run",
+                        )),
+                        None => Err(JSError::Message(
+                            "there is no program to go on with".to_string(),
+                        )),
+                    };
                 }
             }
 
@@ -655,8 +750,8 @@ impl Runtime {
                         });
                     }
                     // Carved meter ran dry: the fiber fails, contained
-                    // like any child failure; parents see {err} at Join.
-                    self.fail_current_fiber(JSError::Message("out_of_fuel".to_string()));
+                    // like any child failure; parents see it at Join.
+                    self.fail_current_fiber(JSError::fault(FaultKind::OutOfFuel, "out_of_fuel"));
                     self.current = None;
                     continue;
                 }
@@ -670,9 +765,6 @@ impl Runtime {
 
             match result {
                 Ok(Outcome::Done(value)) => {
-                    if self.current == Some(FiberId(0)) {
-                        main_result = value;
-                    }
                     self.complete_current_fiber(value);
                     self.current = None;
                 }
@@ -683,33 +775,21 @@ impl Runtime {
                             self.current = None;
                         }
                         Ok(EffectResult::Spawned(id)) => {
-                            self.interpreter.control = Control::Value(JSValue::Int(id.0 as i32));
+                            self.interpreter.control =
+                                Control::Value(JSValue::Int(i64::from(id.0)));
                         }
-                        Err(err) => {
-                            // Contain like the interpreter-error arm below:
-                            // the root fiber's failure is the program's
-                            // failure; a child fiber's effect-handler failure
-                            // (e.g. a carve fork with insufficient fuel) is
-                            // contained and surfaces at whoever joins it.
-                            if self.current == Some(FiberId(0)) {
-                                return Err(err);
-                            }
-                            self.fail_current_fiber(err);
-                            self.current = None;
-                        }
+                        // Such as a `ForkWith!` for more fuel than there is.
+                        Err(err) => self.end_current_fiber(err)?,
                     }
                 }
                 Ok(Outcome::Preempted) => {
                     self.save_current_fiber_state();
                     let id = self.current.take().expect("preempted without current");
                     self.ready_queue.push_back(id);
-                    // The new GC opportunity: fiber state is fully saved,
-                    // no loose values in flight (unlike the Suspended arm,
-                    // whose taken args are not GC roots — that check stays
-                    // in handle_effect untouched).
+                    // The state of the fiber is saved, so nothing else holds a value.
                     if self.gc.should_collect(&self.interpreter) {
                         self.gc
-                            .collect(&mut self.interpreter, &self.fibers, &self.effects);
+                            .collect(&mut self.interpreter, &self.fibers, &self.effects, &[]);
                     }
                 }
                 Ok(Outcome::MemoryPressure) => {
@@ -720,7 +800,7 @@ impl Runtime {
                     let id = self.current.take().expect("memory pressure without current");
                     self.ready_queue.push_front(id);
                     self.gc
-                        .collect(&mut self.interpreter, &self.fibers, &self.effects);
+                        .collect(&mut self.interpreter, &self.fibers, &self.effects, &[]);
                     let counters = self.interpreter.heap_counters();
                     let live = self.interpreter.heap.estimate(&counters);
                     if let Some(limit) = self.interpreter.heap.limit {
@@ -729,18 +809,18 @@ impl Runtime {
                         }
                     }
                 }
-                Err(err) => {
-                    // The root fiber's failure is the program's failure;
-                    // a child fiber's failure is contained and surfaces
-                    // as a throw in whoever joins it.
-                    if self.current == Some(FiberId(0)) {
-                        return Err(err);
-                    }
-                    self.fail_current_fiber(err);
-                    self.current = None;
-                }
+                Err(err) => self.end_current_fiber(err)?,
             }
         }
+    }
+
+    /// The failure of the root fiber is that of the program. The failure of
+    /// another fiber is what its `Join!` answers.
+    fn end_current_fiber(&mut self, error: JSError) -> Result<()> {
+        let is_root = self.current == Some(FiberId::ROOT);
+        self.fail_current_fiber(error.clone());
+        self.current = None;
+        if is_root { Err(error) } else { Ok(()) }
     }
 
     fn select_next_fiber(&mut self) -> Option<FiberId> {
@@ -792,7 +872,7 @@ impl Runtime {
 
         if let Some(waiters) = self.join_waiters.remove(&fiber_id) {
             for waiter_id in waiters {
-                let result = self.join_result("ok", value);
+                let result = self.interpreter.new_variant(prelude::OK, vec![value]);
                 self.unblock_fiber(waiter_id, result);
             }
             // Result delivered to every joiner — the fiber is consumed.
@@ -824,8 +904,8 @@ impl Runtime {
         env: EnvId,
         control: Control,
         meter: MeterId,
-    ) -> FiberId {
-        let id = self.get_next_fiber_id();
+    ) -> Result<FiberId> {
+        let id = self.take_fiber_id()?;
 
         let fiber = Fiber {
             id,
@@ -838,13 +918,15 @@ impl Runtime {
 
         self.fibers.push(fiber);
         self.ready_queue.push_back(id);
-        id
+        Ok(id)
     }
 
-    fn get_next_fiber_id(&mut self) -> FiberId {
+    fn take_fiber_id(&mut self) -> Result<FiberId> {
         let id = FiberId(self.next_fiber_id);
-        self.next_fiber_id += 1;
-        id
+        self.next_fiber_id = id.0.checked_add(1).ok_or_else(|| {
+            JSError::Message("Fork: the runtime has no number left for a fiber".to_string())
+        })?;
+        Ok(id)
     }
 
     fn handle_effect(
@@ -854,18 +936,21 @@ impl Runtime {
         ast: &AstArena,
     ) -> Result<EffectResult> {
         if self.gc.should_collect(&self.interpreter) {
+            // The machine has given the arguments away, and a closure that is
+            // written in a `Fork!` is nowhere else.
             self.gc
-                .collect(&mut self.interpreter, &self.fibers, &self.effects);
+                .collect(&mut self.interpreter, &self.fibers, &self.effects, &args);
         }
 
         match self.effects.get(&effect).copied() {
             Some(EffectKind::Builtin(b)) => {
-                b.arity().check(args.len(), || {
-                    format!("`{}!`", self.interpreter.strings.get(effect).unwrap_or("?"))
-                })?;
                 match b {
                     BuiltinEffect::Print => self.handle_print(args),
-                    BuiltinEffect::Fork => self.handle_fork(args, ast),
+                    BuiltinEffect::Fork => {
+                        let meter = self.current_fiber_meter();
+                        self.fork("Fork", args[0], meter)
+                    }
+                    BuiltinEffect::ForkWith => self.handle_fork_with(args),
                     BuiltinEffect::Join => self.handle_join(args),
                     BuiltinEffect::Gc => self.handle_gc(),
                     BuiltinEffect::Snapshot => self.handle_snapshot(args, ast),
@@ -891,7 +976,7 @@ impl Runtime {
         // queue drains; if the args were left as JSValue and converted
         // later, a shared arg object mutated by a sibling after this block
         // would change the host-visible call, and a sibling adding a
-        // function property to it would turn draining itself into a
+        // function to it would turn draining itself into a
         // fallible operation that could wedge the whole run.
         let mut host_args = Vec::with_capacity(args.len());
         for arg in args {
@@ -912,65 +997,71 @@ impl Runtime {
         Ok(EffectResult::Block)
     }
 
-    fn handle_fork(&mut self, args: Vec<JSValue>, _ast: &AstArena) -> Result<EffectResult> {
-        let JSValue::Function(k) = args[0] else {
-            return Err(JSError::type_error("Fork: expected function"));
-        };
+    /// Start a fiber that calls `function` and pays from `meter`.
+    fn fork(&mut self, effect: &str, function: JSValue, meter: MeterId) -> Result<EffectResult> {
+        let func_data = self.forked_function(effect, function)?;
+        let cont = self.interpreter.conts.alloc(Kont::Halt);
+        let id = self.spawn_fiber(cont, func_data.env, Control::Expr(func_data.body), meter)?;
+        Ok(EffectResult::Spawned(id))
+    }
 
-        let fn_obj = self
+    fn forked_function(&self, effect: &str, function: JSValue) -> Result<FunctionData> {
+        let JSValue::Function(id) = function else {
+            return Err(JSError::Message(format!("{effect}: expected function")));
+        };
+        let object = self
             .interpreter
             .objects
-            .get(k.into_arena_id())
+            .get(id.into_arena_id())
             .ok_or(JSError::InternalError("Invalid function object"))?;
-
-        let ObjectKind::Function(func_data) = &fn_obj.kind else {
-            return Err(JSError::type_error("Fork: not a function"));
+        let ObjectKind::Function(func_data) = &object.kind else {
+            return Err(JSError::Message(format!("{effect}: not a function")));
         };
+        self.interpreter.check_function_arity(func_data, 0)?;
+        Ok(func_data.clone())
+    }
 
-        let func_data = func_data.clone();
-        self.interpreter.check_function_arity(&func_data, 0)?;
-
-        let env = func_data.env;
-        let halt = self.interpreter.conts.alloc(Kont::Halt);
-        // A block body gets the frame a call gives it, so falling off its end
-        // yields () as it does in a call.
-        let (control, cont) = match func_data.expr_body {
-            Some(expr_body) => (Control::Expr(expr_body), halt),
-            None => (
-                Control::Stmt(func_data.body),
-                self.interpreter.conts.alloc(Kont::ReturnK { env, k: halt }),
-            ),
+    fn handle_fork_with(&mut self, args: Vec<JSValue>) -> Result<EffectResult> {
+        // First, so that a wrong function leaves the fuel where it was.
+        self.forked_function("ForkWith", args[0])?;
+        let parent = self.current_fiber_meter();
+        let meter = match self.fork_fuel(args[1])? {
+            Some(amount) => self.meters.carve(parent, amount)?,
+            None => parent,
         };
+        self.fork("ForkWith", args[0], meter)
+    }
 
-        let parent_meter = self.current_fiber_meter();
-        let child_meter = match args.get(1).copied() {
-            None => parent_meter,
-            Some(JSValue::Object(oid)) => {
-                let fuel_key = self.interpreter.strings.intern("fuel");
-                let obj = self
-                    .interpreter
-                    .objects
-                    .get(oid.into_arena_id())
-                    .ok_or(JSError::InternalError("Invalid options object"))?;
-                match obj.get(fuel_key) {
-                    None => parent_meter,
-                    Some(JSValue::Int(n)) if n >= 0 => {
-                        self.meters.carve(parent_meter, n as u64)?
-                    }
-                    Some(_) => {
-                        return Err(JSError::type_error(
-                            "Fork: fuel must be a non-negative integer",
-                        ));
-                    }
-                }
+    /// The `fuel` in the `ForkOptions` value `options`.
+    fn fork_fuel(&self, options: JSValue) -> Result<Option<u64>> {
+        let wrong_options = |got: &dyn std::fmt::Display| {
+            Err(JSError::Message(format!(
+                "ForkWith: the options must be a `ForkOptions`, got {got}"
+            )))
+        };
+        let JSValue::Struct(id) = options else {
+            return wrong_options(&options.kind());
+        };
+        let data = self.interpreter.struct_data(id)?;
+        if data.def != prelude::FORK_OPTIONS {
+            return wrong_options(&self.interpreter.type_name(data.def));
+        }
+        let fuel = data.fields[0];
+        if let JSValue::Enum(id) = fuel {
+            let data = self.interpreter.enum_data(id)?;
+            if data.variant == prelude::NONE {
+                return Ok(None);
             }
-            Some(_) => {
-                return Err(JSError::type_error("Fork: options must be an object"));
+            if data.variant == prelude::SOME
+                && let Some(amount) = data.payload[0].as_int()
+                && let Ok(amount) = u64::try_from(amount)
+            {
+                return Ok(Some(amount));
             }
-        };
-
-        let id = self.spawn_fiber(cont, env, control, child_meter);
-        Ok(EffectResult::Spawned(id))
+        }
+        Err(JSError::Message(
+            "ForkWith: `fuel` must be an `Option` of an i64 that is not negative".to_string(),
+        ))
     }
 
     fn handle_join(&mut self, args: Vec<JSValue>) -> Result<EffectResult> {
@@ -978,30 +1069,34 @@ impl Runtime {
             return Err(JSError::type_error("Join: expected fiber id"));
         };
 
-        let target_id = FiberId(id as u32);
         let current_id = self.current.expect("No current fiber");
 
-        let target = self
-            .fibers
-            .iter()
-            .find(|f| f.id == target_id)
-            .ok_or(JSError::runtime_error("Join: fiber not found"))?;
+        // An id past u32 names no fiber. Truncating it would join another one.
+        let target = u32::try_from(id)
+            .ok()
+            .and_then(|id| self.fibers.iter().find(|f| f.id == FiberId(id)));
+        let Some(target) = target else {
+            return self.refuse_join("this fiber was joined before, or its program ended");
+        };
+        let target_id = target.id;
 
         match &target.status {
             FiberStatus::Completed(value) => {
                 let value = *value;
-                let result = self.join_result("ok", value);
+                let result = self.interpreter.new_variant(prelude::OK, vec![value]);
                 self.interpreter.control = Control::Value(result);
                 self.remove_fiber(target_id);
                 Ok(EffectResult::Resume)
             }
             FiberStatus::Failed(err) => {
                 let err = err.clone();
-                let err_val = self.error_value(&err);
-                let result = self.join_result("err", err_val);
+                let result = self.failure_value(&err);
                 self.interpreter.control = Control::Value(result);
                 self.remove_fiber(target_id);
                 Ok(EffectResult::Resume)
+            }
+            _ if self.waits_for(target_id, current_id) => {
+                self.refuse_join("this fiber waits for the one that joins it")
             }
             _ => {
                 self.join_waiters
@@ -1013,6 +1108,28 @@ impl Runtime {
                 Ok(EffectResult::Block)
             }
         }
+    }
+
+    /// A `Join!` that no fiber can answer is a fault as a value, like the fault
+    /// of a fiber.
+    fn refuse_join(&mut self, why: &str) -> Result<EffectResult> {
+        let error = JSError::Message(format!("Join: {why}"));
+        let result = self.failure_value(&error);
+        self.interpreter.control = Control::Value(result);
+        Ok(EffectResult::Resume)
+    }
+
+    /// Whether `fiber` is `other`, or joins a fiber for which this is true.
+    fn waits_for(&self, fiber: FiberId, other: FiberId) -> bool {
+        let joins: HashMap<FiberId, FiberId> = self
+            .join_waiters
+            .iter()
+            .flat_map(|(joined, waiters)| waiters.iter().map(|waiter| (*waiter, *joined)))
+            .collect();
+        // The bound is for a snapshot that has a circle already.
+        std::iter::successors(Some(fiber), |fiber| joins.get(fiber).copied())
+            .take(joins.len() + 1)
+            .any(|fiber| fiber == other)
     }
 
     fn save_current_fiber_state(&mut self) {
@@ -1039,7 +1156,7 @@ impl Runtime {
 
     fn handle_gc(&mut self) -> Result<EffectResult> {
         self.gc
-            .collect(&mut self.interpreter, &self.fibers, &self.effects);
+            .collect(&mut self.interpreter, &self.fibers, &self.effects, &[]);
         self.interpreter.control = Control::Value(JSValue::Unit);
         Ok(EffectResult::Resume)
     }
@@ -1055,12 +1172,11 @@ impl Runtime {
             .unwrap_or("")
             .to_string();
 
-        let restored = self.interpreter.strings.intern("restored");
-        let saved = self.interpreter.strings.intern("saved");
+        let restored = self.interpreter.new_variant(prelude::RESTORED, Vec::new());
         let fiber_id = self.current.expect("No current fiber for Snapshot");
 
-        // The file must contain a machine that wakes up seeing "restored".
-        self.interpreter.control = Control::Value(JSValue::String(restored));
+        // The file must contain a machine that wakes up seeing `Restored`.
+        self.interpreter.control = Control::Value(restored);
         self.save_current_fiber_state();
 
         let mut ready = self.ready_queue.clone();
@@ -1068,18 +1184,22 @@ impl Runtime {
 
         // Replay is read-only reconstruction: the original run already
         // wrote this snapshot, and on a from-start run Snapshot! always
-        // returned "saved" — deterministic, so nothing needs the log.
+        // returned `Saved` — deterministic, so nothing needs the log.
         if !matches!(self.log, LogMode::Replaying) {
             let prev_ast = std::mem::replace(&mut self.ast, ast.clone());
             let bytes = crate::snapshot::write_runtime(self, &ready);
             self.ast = prev_ast;
             self.storage.put(&key, &bytes).map_err(|e| {
-                JSError::Message(format!("Snapshot: cannot store key '{key}': {e}"))
+                JSError::fault(
+                    FaultKind::HostError,
+                    format!("Snapshot: cannot store key '{key}': {e}"),
+                )
             })?;
         }
 
-        // The live run continues, seeing "saved".
-        self.interpreter.control = Control::Value(JSValue::String(saved));
+        // The live run continues, seeing `Saved`.
+        let saved = self.interpreter.new_variant(prelude::SAVED, Vec::new());
+        self.interpreter.control = Control::Value(saved);
         Ok(EffectResult::Resume)
     }
 
@@ -1103,7 +1223,12 @@ impl Runtime {
     fn fail_current_fiber(&mut self, error: JSError) {
         let fiber_id = self.current.expect("No current fiber to fail");
 
-        let err_val = self.error_value(&error);
+        let waiters = self.join_waiters.remove(&fiber_id);
+        let results: Vec<JSValue> = waiters
+            .iter()
+            .flatten()
+            .map(|_| self.failure_value(&error))
+            .collect();
         let fiber = self
             .fibers
             .iter_mut()
@@ -1112,9 +1237,8 @@ impl Runtime {
 
         fiber.status = FiberStatus::Failed(error);
 
-        if let Some(waiters) = self.join_waiters.remove(&fiber_id) {
-            for waiter_id in waiters {
-                let result = self.join_result("err", err_val);
+        if let Some(waiters) = waiters {
+            for (waiter_id, result) in waiters.into_iter().zip(results) {
                 self.unblock_fiber(waiter_id, result);
             }
             // Error delivered to every joiner — the fiber is consumed.
@@ -1122,19 +1246,24 @@ impl Runtime {
         }
     }
 
-    /// A fiber's error, surfaced as a plain JS value in another fiber.
-    fn error_value(&mut self, error: &JSError) -> JSValue {
-        JSValue::String(self.interpreter.strings.intern(&error.to_string()))
-    }
-
-    /// A fiber's fate as a value: {ok: result} or {err: reason}.
-    /// Allocated per receiver so joiners don't alias one wrapper object.
-    fn join_result(&mut self, key: &str, value: JSValue) -> JSValue {
-        let key = self.interpreter.strings.intern(key);
-        let mut obj = Object::new();
-        obj.set(key, value);
-        let id = self.interpreter.objects.alloc(obj);
-        JSValue::Object(ObjId(id.index() as u32))
+    /// What `Join!` answers for a fiber that `error` ended.
+    fn failure_value(&mut self, error: &JSError) -> JSValue {
+        let kind = error.fault_kind();
+        let payload = match kind {
+            FaultKind::HostError | FaultKind::Internal => {
+                let text = self.interpreter.strings.intern(&error.to_string());
+                vec![JSValue::String(text)]
+            }
+            FaultKind::OutOfFuel
+            | FaultKind::OutOfMemory
+            | FaultKind::IndexOutOfBounds
+            | FaultKind::DivisionByZero
+            | FaultKind::Overflow
+            | FaultKind::InvalidCast
+            | FaultKind::NoMatch => Vec::new(),
+        };
+        let fault = self.interpreter.new_variant(prelude::fault(kind), payload);
+        self.interpreter.new_variant(prelude::ERR, vec![fault])
     }
 
     fn unblock_fiber(&mut self, fiber_id: FiberId, value: JSValue) {
@@ -1153,23 +1282,13 @@ mod host_effect_tests {
     use super::*;
 
     #[test]
-    fn ungranted_effect_faults_with_named_error() {
-        let mut rt = Runtime::new();
-        let err = rt.eval("perform Nope!(1)").unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "effect 'Nope' is not handled and not granted"
-        );
-    }
-
-    #[test]
     fn granted_effect_blocks_the_fiber() {
         use crate::host::RunOutcome;
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
         // eval_hosted surfaces the block as RunOutcome::Pending rather than
         // leaving the caller to inspect fiber internals.
-        let outcome = rt.eval_hosted("perform Ask!(\"q\")").unwrap();
+        let outcome = rt.eval_hosted("host effect Ask(question: str) -> str; perform Ask!(\"q\")").unwrap();
         let RunOutcome::Pending(calls) = outcome else {
             panic!("expected Pending");
         };
@@ -1187,7 +1306,7 @@ mod host_effect_tests {
         use crate::host::{HostValue, RunOutcome};
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
-        let outcome = rt.eval_hosted("perform Ask!(\"q\", 42)").unwrap();
+        let outcome = rt.eval_hosted("host effect Ask(question: str, n: i64) -> str; perform Ask!(\"q\", 42)").unwrap();
         let RunOutcome::Pending(calls) = outcome else {
             panic!("expected Pending");
         };
@@ -1210,15 +1329,6 @@ mod host_effect_tests {
     }
 
     #[test]
-    fn plain_eval_errors_when_a_host_call_surfaces() {
-        let mut rt = Runtime::new();
-        rt.grant("Ask").unwrap();
-        let err = rt.eval("perform Ask!(1)").unwrap_err();
-        assert!(err.to_string().contains("Ask"), "{err}");
-        assert!(err.to_string().contains("run_hosted"), "{err}");
-    }
-
-    #[test]
     fn resume_with_unknown_call_id_is_an_error() {
         use crate::host::{CallId, HostValue};
         let mut rt = Runtime::new();
@@ -1233,17 +1343,9 @@ mod host_effect_tests {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
         let v = rt
-            .eval("handle { perform Ask!(1) } with { Ask!(x, resume) -> resume(x + 1) }")
+            .eval("effect Ask(n: i64) -> i64; handle { perform Ask!(1) } with { Ask!(x, resume) -> resume(x + 1) }")
             .unwrap();
         assert_eq!(v, JSValue::Int(2));
-    }
-
-    #[test]
-    fn unconvertible_args_fault_at_perform_site() {
-        let mut rt = Runtime::new();
-        rt.grant("Ask").unwrap();
-        let err = rt.eval("perform Ask!((x) => x)").unwrap_err();
-        assert!(err.to_string().contains("cannot convert"), "{err}");
     }
 
     #[test]
@@ -1253,11 +1355,13 @@ mod host_effect_tests {
         rt.grant("Ask").unwrap();
         let outcome = rt
             .eval_hosted(
-                "let a = perform Fork!(() => perform Ask!(\"first\"));\n\
-                 let b = perform Fork!(() => perform Ask!(\"second\"));\n\
-                 let ra = perform Join!(a);\n\
-                 let rb = perform Join!(b);\n\
-                 [ra.ok, rb.ok]",
+                "host effect Ask(question: str) -> i64;\n\
+                 let a = perform Fork!(|| perform Ask!(\"first\"));\n\
+                 let b = perform Fork!(|| perform Ask!(\"second\"));\n\
+                 match (perform Join!(a), perform Join!(b)) {\n\
+                     (Result::Ok(x), Result::Ok(y)) => [x, y],\n\
+                     _ => [],\n\
+                 }",
             )
             .unwrap();
         let RunOutcome::Pending(calls) = outcome else {
@@ -1295,8 +1399,9 @@ mod host_effect_tests {
         rt.grant("Ask").unwrap();
         let outcome = rt
             .eval_hosted(
-                "let a = perform Fork!(() => perform Ask!(\"one\"));\n\
-                 let b = perform Fork!(() => perform Ask!(\"two\"));\n\
+                "host effect Ask(question: str) -> i64;\n\
+                 let a = perform Fork!(|| perform Ask!(\"one\"));\n\
+                 let b = perform Fork!(|| perform Ask!(\"two\"));\n\
                  let ra = perform Join!(a);\n\
                  let rb = perform Join!(b);\n\
                  0",
@@ -1341,7 +1446,7 @@ mod host_effect_tests {
         // completes on its own. run_hosted_continue must report the root's
         // recorded result once the child is answered, not the () placeholder.
         let outcome = rt
-            .eval_hosted("let a = perform Fork!(() => perform Ask!(\"bg\")); 7")
+            .eval_hosted("host effect Ask(question: str) -> i64; let a = perform Fork!(|| perform Ask!(\"bg\")); 7")
             .unwrap();
         let RunOutcome::Pending(calls) = outcome else {
             panic!("expected Pending, child should be blocked on Ask");
@@ -1362,7 +1467,7 @@ mod host_effect_tests {
         use crate::host::{HostValue, RunOutcome};
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
-        let RunOutcome::Pending(calls) = rt.eval_hosted("perform Ask!(\"q\")").unwrap() else {
+        let RunOutcome::Pending(calls) = rt.eval_hosted("host effect Ask(question: str) -> i64; perform Ask!(\"q\")").unwrap() else {
             panic!()
         };
 
@@ -1401,9 +1506,11 @@ mod host_effect_tests {
         // asked.
         let outcome = rt
             .eval_hosted(
-                "let o = {v: 1};\n\
-                 let a = perform Fork!(() => perform Ask!(o));\n\
-                 let b = perform Fork!(() => { o.v = 2; 0 });\n\
+                "host effect Ask(shared: Shared) -> i64;\n\
+                 struct Shared { mut v: i64 }\n\
+                 let o = Shared { v: 1 };\n\
+                 let a = perform Fork!(|| perform Ask!(o));\n\
+                 let b = perform Fork!(|| { o.v = 2; 0; });\n\
                  0",
             )
             .unwrap();
@@ -1414,11 +1521,11 @@ mod host_effect_tests {
         assert_eq!(calls[0].effect, "Ask");
         assert_eq!(
             calls[0].args,
-            vec![HostValue::Object(vec![(
-                "v".to_string(),
-                HostValue::Int(1)
-            )])],
-            "pending call must reflect the object's value at block time, not after b's later mutation"
+            vec![HostValue::Struct {
+                name: "Shared".to_string(),
+                fields: vec![("v".to_string(), HostValue::Int(1))],
+            }],
+            "pending call must reflect the struct's value at block time, not after b's later mutation"
         );
 
         rt.resume_with(calls[0].id, HostValue::Int(99)).unwrap();
@@ -1438,7 +1545,7 @@ mod fuel_budget_tests {
     fn root_budget_pauses_an_infinite_loop() {
         let mut rt = Runtime::new();
         rt.set_fuel(Some(5_000)).unwrap();
-        let outcome = rt.eval_hosted("while (true) { let x = 1; }").unwrap();
+        let outcome = rt.eval_hosted("while true { let x = 1; }").unwrap();
         let RunOutcome::OutOfFuel { spent } = outcome else {
             panic!("expected OutOfFuel, got {outcome:?}");
         };
@@ -1450,7 +1557,7 @@ mod fuel_budget_tests {
         let mut rt = Runtime::new();
         rt.set_fuel(Some(50)).unwrap();
         let outcome = rt
-            .eval_hosted("let x = 0; while (x < 100) { x = x + 1; } x;")
+            .eval_hosted("let mut x = 0; while x < 100 { x = x + 1; } x")
             .unwrap();
         assert!(matches!(outcome, RunOutcome::OutOfFuel { .. }));
         rt.add_fuel(1_000_000).unwrap();
@@ -1471,7 +1578,7 @@ mod fuel_budget_tests {
     #[test]
     fn set_fuel_requires_a_fresh_runtime() {
         let mut rt = Runtime::new();
-        rt.eval("1;").unwrap();
+        rt.eval("1").unwrap();
         let err = rt.set_fuel(Some(10)).unwrap_err();
         assert!(err.to_string().contains("fresh"), "{err}");
     }
@@ -1487,7 +1594,7 @@ mod fuel_budget_tests {
     fn plain_run_reports_out_of_fuel_as_error() {
         let mut rt = Runtime::new();
         rt.set_fuel(Some(100)).unwrap();
-        let err = rt.eval("while (true) { let x = 1; }").unwrap_err();
+        let err = rt.eval("while true { let x = 1; }").unwrap_err();
         assert!(err.to_string().contains("out of fuel"), "{err}");
     }
 }
@@ -1505,7 +1612,7 @@ mod fuel_scheduler_tests {
     #[test]
     fn steps_total_accumulates_across_slices() {
         let mut rt = Runtime::new();
-        rt.eval("let x = 0; while (x < 100) { x = x + 1; }").unwrap();
+        rt.eval("let mut x = 0; while x < 100 { x = x + 1; }").unwrap();
         assert!(rt.steps_total > 100);
     }
 
@@ -1513,8 +1620,8 @@ mod fuel_scheduler_tests {
     fn steps_total_is_deterministic() {
         let mut a = Runtime::new();
         let mut b = Runtime::new();
-        a.eval("let x = 0; while (x < 100) { x = x + 1; }").unwrap();
-        b.eval("let x = 0; while (x < 100) { x = x + 1; }").unwrap();
+        a.eval("let mut x = 0; while x < 100 { x = x + 1; }").unwrap();
+        b.eval("let mut x = 0; while x < 100 { x = x + 1; }").unwrap();
         assert_eq!(a.steps_total, b.steps_total);
     }
 
@@ -1524,8 +1631,9 @@ mod fuel_scheduler_tests {
         // GC only ran inside handle_effect, so collections stayed at 0.
         let mut rt = Runtime::new();
         rt.eval(
-            "let i = 0;\n\
-             while (i < 20000) { let o = { a: 1 }; i = i + 1; }",
+            "struct Junk { value: i64 }\n\
+             let mut i = 0;\n\
+             while i < 20000 { let o = Junk { value: 1 }; i = i + 1; }",
         )
         .unwrap();
         assert!(
@@ -1538,7 +1646,6 @@ mod fuel_scheduler_tests {
 #[cfg(test)]
 mod fuel_fork_tests {
     use super::*;
-    use crate::value::JSValue;
 
     #[test]
     fn carved_child_that_spins_fails_with_out_of_fuel_at_join() {
@@ -1546,15 +1653,14 @@ mod fuel_fork_tests {
         rt.set_fuel(Some(1_000_000)).unwrap();
         let v = rt
             .eval(
-                "let f = perform Fork!(() => { while (true) { let x = 1; } }, { fuel: 2000 });\n\
-                 let r = perform Join!(f);\n\
-                 r.err;",
+                "let f = perform ForkWith!(|| { while true { let x = 1; } }, ForkOptions { fuel: Option::Some(2000) });\n\
+                 perform Join!(f)",
             )
             .unwrap();
-        let JSValue::String(s) = v else {
-            panic!("expected err string, got {v:?}");
-        };
-        assert!(rt.interpreter.strings.get(s).unwrap().contains("out_of_fuel"));
+        assert_eq!(
+            rt.interpreter.to_string(v),
+            "Result::Err(Fault::OutOfFuel)"
+        );
     }
 
     #[test]
@@ -1572,9 +1678,10 @@ mod fuel_fork_tests {
         // (proving the eventual refund is a distinct, later event).
         let outcome = rt
             .eval_hosted(
-                "let f = perform Fork!(() => 42, { fuel: 50000 });\n\
+                "host effect Probe() -> ();\n\
+                 let f = perform ForkWith!(|| 42, ForkOptions { fuel: Option::Some(50000) });\n\
                  perform Probe!();\n\
-                 perform Join!(f);",
+                 perform Join!(f)",
             )
             .unwrap();
         let RunOutcome::Pending(calls) = outcome else {
@@ -1601,15 +1708,15 @@ mod fuel_fork_tests {
     }
 
     #[test]
-    fn fork_without_options_shares_the_parent_meter() {
+    fn a_plain_fork_shares_the_parent_meter() {
         let mut rt = Runtime::new();
         rt.set_fuel(Some(5_000)).unwrap();
         // Shared meter: the forked spinner drains the ROOT budget, so the
         // whole run pauses rather than the child failing alone.
         let outcome = rt
             .eval_hosted(
-                "let f = perform Fork!(() => { while (true) { let x = 1; } });\n\
-                 perform Join!(f);",
+                "let f = perform Fork!(|| { while true { let x = 1; } });\n\
+                 perform Join!(f)",
             )
             .unwrap();
         assert!(matches!(
@@ -1623,57 +1730,43 @@ mod fuel_fork_tests {
         let mut rt = Runtime::new();
         rt.set_fuel(Some(100)).unwrap();
         let err = rt
-            .eval("let f = perform Fork!(() => 1, { fuel: 5000 }); 1;")
+            .eval("let f = perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(5000) }); 1")
             .unwrap_err();
         assert!(err.to_string().contains("insufficient fuel"), "{err}");
     }
 
     #[test]
-    fn fork_with_non_integer_fuel_is_a_type_error() {
-        let mut rt = Runtime::new();
-        let err = rt
-            .eval("perform Fork!(() => 1, { fuel: \"lots\" });")
-            .unwrap_err();
-        assert!(err.to_string().contains("fuel"), "{err}");
-    }
-
-    #[test]
     fn carved_child_forking_beyond_its_fuel_is_contained_at_join() {
-        use crate::host::{to_host_value, HostValue};
         let mut rt = Runtime::new();
         rt.set_fuel(Some(1_000_000)).unwrap();
         // The child holds a 2,000-step carve. Inside it, a fork asking for
         // 100,000 exceeds the child's own meter, so the carve fails inside
         // an effect handler. That failure must be CONTAINED (not kill the
-        // run): the root joins the child, sees {err} with "insufficient
+        // run): the root joins the child, sees `Err` with "insufficient
         // fuel", then runs past the join to return a value that proves it
         // survived. Before the fix, this handle_effect error propagated out
         // of the scheduler and killed the whole run.
         let v = rt
             .eval(
-                "let child = perform Fork!(() => {\n\
-                     perform Fork!(() => 1, { fuel: 100000 });\n\
+                "let child = perform ForkWith!(|| {\n\
+                     perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(100000) });\n\
                      1;\n\
-                 }, { fuel: 2000 });\n\
+                 }, ForkOptions { fuel: Option::Some(2000) });\n\
                  let r = perform Join!(child);\n\
                  let survived = 40 + 2;\n\
-                 let out = { reason: r.err, survived: survived };\n\
-                 out;",
+                 (r, survived)",
             )
             .unwrap();
-        let HostValue::Object(fields) = to_host_value(&rt.interpreter, v).unwrap() else {
-            panic!("expected object result");
-        };
-        let reason = fields.iter().find(|(k, _)| k == "reason").map(|(_, x)| x);
-        let survived = fields.iter().find(|(k, _)| k == "survived").map(|(_, x)| x);
+        let shown = rt.interpreter.to_string(v);
         assert!(
-            matches!(reason, Some(HostValue::Str(s)) if s.contains("insufficient fuel")),
-            "join did not surface the child's insufficient-fuel failure: {reason:?}"
+            shown.starts_with(
+                "(Result::Err(Fault::Internal(\"ForkWith: insufficient fuel (requested 100000,"
+            ),
+            "join did not surface the child's insufficient-fuel failure: {shown}"
         );
-        assert_eq!(
-            survived,
-            Some(&HostValue::Int(42)),
-            "root did not run past the join"
+        assert!(
+            shown.ends_with("42)"),
+            "root did not run past the join: {shown}"
         );
     }
 
@@ -1684,17 +1777,16 @@ mod fuel_fork_tests {
         // Zero-budget carve corner: the carve succeeds (0 <= remaining) and
         // the child gets a meter with remaining 0, so at its very first
         // selection the scheduler fails it with out_of_fuel. The parent's
-        // join sees {err}; the run is unaffected.
+        // join sees the fault; the run is unaffected.
         let v = rt
             .eval(
-                "let f = perform Fork!(() => 1, { fuel: 0 });\n\
-                 let r = perform Join!(f);\n\
-                 r.err;",
+                "let f = perform ForkWith!(|| 1, ForkOptions { fuel: Option::Some(0) });\n\
+                 perform Join!(f)",
             )
             .unwrap();
-        let JSValue::String(s) = v else {
-            panic!("expected err string, got {v:?}");
-        };
-        assert!(rt.interpreter.strings.get(s).unwrap().contains("out_of_fuel"));
+        assert_eq!(
+            rt.interpreter.to_string(v),
+            "Result::Err(Fault::OutOfFuel)"
+        );
     }
 }

@@ -47,13 +47,16 @@ impl GC {
         interpreter.total_allocations() - self.alloc_snapshot > self.threshold
     }
 
+    /// Frees everything that the machine and its fibers cannot reach. `held` has
+    /// the values that only the caller still refers to.
     pub fn collect(
         &mut self,
         interpreter: &mut CEKH,
         fibers: &[Fiber],
         effects: &HashMap<StrId, EffectKind>,
+        held: &[JSValue],
     ) {
-        self.mark(interpreter, fibers, effects);
+        self.mark(interpreter, fibers, effects, held);
         self.sweep(interpreter);
         self.alloc_snapshot = interpreter.total_allocations();
         self.stats.collections += 1;
@@ -68,15 +71,22 @@ impl GC {
         interpreter: &mut CEKH,
         fibers: &[Fiber],
         effects: &HashMap<StrId, EffectKind>,
+        held: &[JSValue],
     ) {
         self.live_cost = 0;
         self.work_list.clear();
         interpreter.strings.clear_marks();
 
+        self.work_list
+            .extend(held.iter().copied().map(WorkItem::Value));
+
         // Grant names must survive collection even when no fiber currently
         // references them (e.g. a grant with no pending perform).
         for key in effects.keys() {
             self.work_list.push(WorkItem::Value(JSValue::String(*key)));
+        }
+        for name in interpreter.session.names() {
+            self.work_list.push(WorkItem::Value(JSValue::String(name)));
         }
         let control = interpreter.control.clone();
         let env = interpreter.env;
@@ -90,16 +100,19 @@ impl GC {
                     self.work_list.push(WorkItem::Value(*arg));
                 }
             }
-            Control::Expr(_) | Control::Stmt(_) => {}
+            Control::Expr(_) => {}
         }
 
         self.work_list.push(WorkItem::Env(env));
         self.work_list.push(WorkItem::Cont(cont));
 
-        // Top-level bindings and builtins live in the global env. Root it
-        // directly: a restored or idle machine's env need not chain to it.
+        // Root the top level and the halt frame directly: the env and the stack
+        // of a restored or idle machine need not chain to them, and the next
+        // program starts from both.
         self.work_list
-            .push(WorkItem::Env(interpreter.envs.global()));
+            .push(WorkItem::Env(interpreter.envs.top_level()));
+        self.work_list
+            .push(WorkItem::Cont(interpreter.conts.halt()));
 
         for fiber in fibers {
             match &fiber.control {
@@ -111,7 +124,7 @@ impl GC {
                         self.work_list.push(WorkItem::Value(*arg));
                     }
                 }
-                Control::Expr(_) | Control::Stmt(_) => {}
+                Control::Expr(_) => {}
             }
 
             self.work_list.push(WorkItem::Env(fiber.env));
@@ -164,7 +177,12 @@ impl GC {
             JSValue::String(str_id) => {
                 self.mark_string(str_id, interpreter);
             }
-            JSValue::Object(obj_id) | JSValue::Array(obj_id) | JSValue::Function(obj_id) => {
+            JSValue::Array(obj_id)
+            | JSValue::Tuple(obj_id)
+            | JSValue::Struct(obj_id)
+            | JSValue::Enum(obj_id)
+            | JSValue::Map(obj_id)
+            | JSValue::Function(obj_id) => {
                 self.trace_object(obj_id, interpreter);
             }
             JSValue::Handler(handler_id) => {
@@ -178,7 +196,8 @@ impl GC {
             JSValue::Unit
             | JSValue::Bool(_)
             | JSValue::Int(_)
-            | JSValue::Float(_) => {}
+            | JSValue::Float(_)
+            | JSValue::Native(_) => {}
         }
     }
 
@@ -214,7 +233,7 @@ impl GC {
             return;
         };
 
-        use crate::cont::Kont;
+        use crate::cont::{Callee, Kont};
         match kont {
             Kont::Halt => {}
 
@@ -285,18 +304,23 @@ impl GC {
             }
 
             Kont::IfK { env, k, .. }
-            | Kont::CondK { env, k, .. }
             | Kont::WhileK { env, k, .. }
             | Kont::WhileBodyK { env, k, .. }
-            | Kont::ForTestK { env, k, .. }
-            | Kont::ForTestResultK { env, k, .. }
-            | Kont::ForBodyK { env, k, .. }
-            | Kont::ForUpdateK { env, k, .. } => {
+            | Kont::ForInK { env, k, .. }
+            | Kont::RangeStartK { env, k, .. }
+            | Kont::RangeEndK { env, k, .. }
+            | Kont::RangeBodyK { env, k, .. } => {
                 self.work_list.push(WorkItem::Env(env));
                 self.work_list.push(WorkItem::Cont(k));
             }
 
-            Kont::CalleeK { env, k, .. } => {
+            Kont::ForInBodyK { array, env, k, .. } => {
+                self.work_list.push(WorkItem::Value(JSValue::Array(array)));
+                self.work_list.push(WorkItem::Env(env));
+                self.work_list.push(WorkItem::Cont(k));
+            }
+
+            Kont::CalleeK { env, k, .. } | Kont::ReceiverK { env, k, .. } => {
                 self.work_list.push(WorkItem::Env(env));
                 self.work_list.push(WorkItem::Cont(k));
             }
@@ -308,7 +332,13 @@ impl GC {
                 k,
                 ..
             } => {
-                self.work_list.push(WorkItem::Value(callee));
+                match callee {
+                    Callee::Value(value)
+                    | Callee::Method {
+                        receiver: value, ..
+                    } => self.work_list.push(WorkItem::Value(value)),
+                    Callee::Variant(_) | Callee::NewMap => {}
+                }
                 self.live_cost += crate::heap::PER_ENTRY * done.len() as u64;
                 for v in done {
                     self.work_list.push(WorkItem::Value(v));
@@ -326,7 +356,7 @@ impl GC {
                 self.work_list.push(WorkItem::Cont(k));
             }
 
-            Kont::ArrayK { done, env, k, .. } => {
+            Kont::SequenceK { done, env, k, .. } | Kont::StructK { done, env, k, .. } => {
                 self.live_cost += crate::heap::PER_ENTRY * done.len() as u64;
                 for v in done {
                     self.work_list.push(WorkItem::Value(v));
@@ -335,27 +365,8 @@ impl GC {
                 self.work_list.push(WorkItem::Cont(k));
             }
 
-            Kont::ObjectK { done, env, k, .. } => {
-                self.live_cost += crate::heap::PER_ENTRY * done.len() as u64;
-                for (key, v) in done {
-                    self.work_list.push(WorkItem::Value(JSValue::String(key)));
-                    self.work_list.push(WorkItem::Value(v));
-                }
+            Kont::LetK { env, k, .. } => {
                 self.work_list.push(WorkItem::Env(env));
-                self.work_list.push(WorkItem::Cont(k));
-            }
-
-            Kont::LetK { env, k, .. } | Kont::ConstK { env, k, .. } => {
-                self.work_list.push(WorkItem::Env(env));
-                self.work_list.push(WorkItem::Cont(k));
-            }
-
-            Kont::SeqK { env, k, .. } => {
-                self.work_list.push(WorkItem::Env(env));
-                self.work_list.push(WorkItem::Cont(k));
-            }
-
-            Kont::ExprStmtK { k } => {
                 self.work_list.push(WorkItem::Cont(k));
             }
 
@@ -365,6 +376,19 @@ impl GC {
             }
 
             Kont::MatchK { env, k, .. } => {
+                self.work_list.push(WorkItem::Env(env));
+                self.work_list.push(WorkItem::Cont(k));
+            }
+
+            Kont::GuardK {
+                scrutinee,
+                match_env,
+                env,
+                k,
+                ..
+            } => {
+                self.work_list.push(WorkItem::Value(scrutinee));
+                self.work_list.push(WorkItem::Env(match_env));
                 self.work_list.push(WorkItem::Env(env));
                 self.work_list.push(WorkItem::Cont(k));
             }
@@ -400,52 +424,32 @@ impl GC {
             return;
         };
 
-        // Collect values to trace (to avoid borrow issues)
-        let prop_values: Vec<JSValue> = obj.properties.values().map(|p| p.value).collect();
-        let prop_keys: Vec<StrId> = obj.properties.keys().copied().collect();
-        let prototype = obj.prototype;
-
-        self.live_cost +=
-            crate::heap::OBJECT_BASE + crate::heap::PER_ENTRY * obj.properties.len() as u64;
-
         use crate::object::ObjectKind;
+        self.live_cost += crate::heap::OBJECT_BASE;
         self.live_cost += match &obj.kind {
             ObjectKind::Array(arr) => crate::heap::PER_ENTRY * arr.elements.len() as u64,
-            ObjectKind::BoundFunction(b) => crate::heap::PER_ENTRY * b.bound_args.len() as u64,
-            _ => 0,
+            ObjectKind::Tuple(elements) => crate::heap::PER_ENTRY * elements.len() as u64,
+            ObjectKind::Struct(data) => crate::heap::PER_ENTRY * data.fields.len() as u64,
+            ObjectKind::Enum(data) => crate::heap::PER_ENTRY * data.payload.len() as u64,
+            ObjectKind::Map(data) => 2 * crate::heap::PER_ENTRY * data.len() as u64,
+            ObjectKind::Function(_) => 0,
         };
-        let kind_data: Vec<WorkItem> = match &obj.kind {
-            ObjectKind::Ordinary => vec![],
+        // Collected first, because `obj` borrows the interpreter.
+        let inner: Vec<WorkItem> = match &obj.kind {
             ObjectKind::Array(arr) => arr.elements.iter().map(|v| WorkItem::Value(*v)).collect(),
+            ObjectKind::Tuple(elements) => elements.iter().map(|v| WorkItem::Value(*v)).collect(),
+            ObjectKind::Struct(data) => data.fields.iter().map(|v| WorkItem::Value(*v)).collect(),
+            ObjectKind::Enum(data) => data.payload.iter().map(|v| WorkItem::Value(*v)).collect(),
+            ObjectKind::Map(data) => data
+                .iter()
+                .flat_map(|(key, value)| [key.value(), value])
+                .map(WorkItem::Value)
+                .collect(),
             ObjectKind::Function(func) => {
                 vec![WorkItem::Env(func.env)]
             }
-            ObjectKind::BoundFunction(bound) => {
-                let mut items = vec![
-                    WorkItem::Value(JSValue::Function(bound.target)),
-                    WorkItem::Value(bound.this_arg),
-                ];
-                for arg in &bound.bound_args {
-                    items.push(WorkItem::Value(*arg));
-                }
-                items
-            }
-            ObjectKind::NativeFunction(_) => vec![],
         };
-
-        // Now push to worklist (no more borrow on interpreter)
-        for v in prop_values {
-            self.work_list.push(WorkItem::Value(v));
-        }
-        for k in prop_keys {
-            self.work_list.push(WorkItem::Value(JSValue::String(k)));
-        }
-        if let Some(proto) = prototype {
-            self.work_list.push(WorkItem::Value(JSValue::Object(proto)));
-        }
-        for item in kind_data {
-            self.work_list.push(item);
-        }
+        self.work_list.extend(inner);
     }
 
     fn trace_handler(&mut self, handler_id: HandlerId, interpreter: &mut CEKH) {
@@ -479,5 +483,27 @@ impl GC {
 impl Default for GC {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::runtime::Runtime;
+
+    #[test]
+    fn a_collection_keeps_the_halt_frame_that_no_stack_needs() {
+        let mut runtime = Runtime::new();
+        runtime.eval("perform Fork!(|| 1); 2").unwrap();
+        let bytes = crate::snapshot::write_runtime(&runtime, &runtime.ready_queue);
+        let restored = Runtime::from_snapshot(&bytes).unwrap();
+        let conts = &restored.interpreter.conts;
+        assert!(
+            !conts
+                .arena()
+                .free_list()
+                .contains(&(conts.halt().index() as u32)),
+            "a frame of the next program would take its place, and then the search \
+             for a handler never ends"
+        );
     }
 }

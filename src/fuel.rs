@@ -74,7 +74,7 @@ impl Meters {
         if let Some(rem) = &mut self.slots[from.0 as usize].remaining {
             if *rem < amount {
                 return Err(JSError::Message(format!(
-                    "Fork: insufficient fuel (requested {amount}, remaining {rem})"
+                    "ForkWith: insufficient fuel (requested {amount}, remaining {rem})"
                 )));
             }
             *rem -= amount;

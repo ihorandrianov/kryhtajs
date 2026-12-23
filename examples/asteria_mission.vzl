@@ -1,0 +1,142 @@
+// Asteria Mission Control
+//
+// A cinematic, self-contained tour of Vuzol:
+//   - algebraic effects model each probe's sensor hardware
+//   - fibers survey three routes concurrently
+//   - a crashed probe is contained and handled as data
+//   - pattern matching selects a flight plan
+//   - the entire mission checkpoints immediately before launch
+//
+// Run the original timeline:
+//   cargo run --bin vuzol examples/asteria_mission.vzl
+//
+// Resume the alternate timeline from the launch checkpoint:
+//   cargo run --bin vuzol -- --resume asteria-mission.snap
+
+perform Print!("╔══════════════════════════════════════════════╗");
+perform Print!("║       ASTERIA // DEEP-SPACE CONTROL         ║");
+perform Print!("╚══════════════════════════════════════════════╝");
+perform Print!("");
+
+effect Telemetry(probe: str, message: str);
+effect ReadField(distance: i64, radiation: i64) -> i64;
+effect Calibrate(raw: i64, offset: i64) -> i64;
+
+struct Mission {
+    name: str,
+    mut phase: str,
+    mut route: str,
+    mut confidence: i64,
+}
+
+struct Survey {
+    probe: str,
+    score: i64,
+    status: str,
+}
+
+let mission = Mission {
+    name: "ASTERIA-7",
+    phase: "SURVEY",
+    route: "UNDECIDED",
+    confidence: 0,
+};
+
+// The probe algorithm knows only that it can perform sensor effects.
+// Its hardware is supplied by the handler below it.
+fn surveyProbe(name: str, distance: i64, radiation: i64, calibration: i64) -> Survey / {Print} {
+    handle {
+        perform Telemetry!(name, "link established");
+        let raw = perform ReadField!(distance, radiation);
+        let score = perform Calibrate!(raw, calibration);
+        perform Telemetry!(name, "survey complete");
+        Survey { probe: name, score, status: "NOMINAL" }
+    } with {
+        ReadField!(d, r, resume) -> resume(120 - d * 2 - r * 3),
+        Calibrate!(raw, offset, resume) -> resume(raw + offset),
+        Telemetry!(probe, message, resume) -> {
+            perform Print!("  [probe", probe, "]", message);
+            resume(())
+        }
+    }
+}
+
+perform Print!("Deploying autonomous survey wing...");
+
+let auroraFiber = perform Fork!(|| surveyProbe("AURORA", 18, 4, 9));
+
+let borealisFiber = perform Fork!(|| surveyProbe("BOREALIS", 23, 2, 14));
+
+// This probe has a real fault: its sensor bus holds no survey. The child
+// fiber dies, while mission control continues safely.
+let chimeraFiber = perform Fork!(|| {
+    perform Print!("  [probe CHIMERA ] link established");
+    let sensorBus: Vec<Survey> = [];
+    sensorBus[0]
+});
+
+let auroraFate = perform Join!(auroraFiber);
+let borealisFate = perform Join!(borealisFiber);
+let chimeraFate = perform Join!(chimeraFiber);
+
+fn surveyOrLost(probe: str, fate: Result<Survey, Fault>) -> Survey {
+    match fate {
+        Result::Ok(survey) => survey,
+        Result::Err(_) => Survey { probe, score: 0, status: "LOST" },
+    }
+}
+
+let aurora = surveyOrLost("AURORA", auroraFate);
+let borealis = surveyOrLost("BOREALIS", borealisFate);
+let chimeraStatus = match chimeraFate {
+    Result::Ok(_) => "NOMINAL",
+    Result::Err(_) => "CONTAINED FAILURE",
+};
+
+perform Print!("");
+perform Print!("Survey report");
+perform Print!("  AURORA   score:", aurora.score, "status:", aurora.status);
+perform Print!("  BOREALIS score:", borealis.score, "status:", borealis.status);
+perform Print!("  CHIMERA  status:", chimeraStatus);
+
+if aurora.score >= borealis.score {
+    mission.route = "AURORA CORRIDOR";
+    mission.confidence = aurora.score;
+} else {
+    mission.route = "BOREALIS PASSAGE";
+    mission.confidence = borealis.score;
+}
+
+mission.phase = "COMMIT READY";
+perform Print!("");
+perform Print!("Flight plan:", mission.route);
+perform Print!("Confidence:", mission.confidence);
+
+// The snapshot contains the mission, the chosen route, all fibers,
+// the AST, environments, continuations, and this exact instruction pointer.
+let timeline = perform Snapshot!("asteria-mission.snap");
+
+perform Print!("");
+match timeline {
+    SnapshotState::Restored => {
+        perform Print!("Checkpoint timeline: restored");
+        perform Print!("Recovery control has assumed command.");
+    }
+    SnapshotState::Saved => {
+        perform Print!("Checkpoint timeline: saved");
+        perform Print!("Primary control has committed the checkpoint.");
+    }
+}
+
+mission.phase = "LAUNCH";
+let mut countdown = 3;
+while countdown > 0 {
+    perform Print!("T minus", countdown);
+    countdown = countdown - 1;
+}
+
+mission.phase = "IN FLIGHT";
+perform Print!("IGNITION //", mission.name, "is in flight via", mission.route);
+perform Print!("Mission state:", mission.phase);
+
+"launch-complete"

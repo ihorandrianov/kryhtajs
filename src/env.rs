@@ -1,8 +1,12 @@
 //! Environment - variable bindings for the CEKH machine
 //!
-//! Environments form an immutable chain of binding frames.
+//! Environments form a chain of binding frames.
 //! Each frame maps variable names (StrId) to values (JSValue).
 //! Closures capture environments by storing EnvId.
+//!
+//! A frame never gains a name once a program can see it. So whoever holds an
+//! environment, such as a closure or a continuation that runs twice, keeps the
+//! bindings that were in scope there.
 
 use std::collections::HashMap;
 
@@ -88,6 +92,13 @@ impl Bindings {
         }
     }
 
+    fn len(&self) -> usize {
+        match self {
+            Bindings::Small { len, .. } => *len as usize,
+            Bindings::Large(map) => map.len(),
+        }
+    }
+
     fn to_hashmap(&self) -> HashMap<StrId, JSValue> {
         match self {
             Bindings::Small { entries, len } => {
@@ -145,6 +156,27 @@ impl<'a> Iterator for BindingsIter<'a> {
     }
 }
 
+/// How many frames of the top level come before a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TopLevelDepth(pub(crate) u32);
+
+impl TopLevelDepth {
+    /// The frame that is there before any program runs.
+    pub(crate) const ROOT: Self = Self(0);
+
+    /// A lookup walks at most this many frames of the top level.
+    const LANDMARK_EVERY: u32 = 16;
+
+    /// The frame inside of this one.
+    pub(crate) fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+
+    fn is_landmark(self) -> bool {
+        self.0 % Self::LANDMARK_EVERY == Self::LANDMARK_EVERY - 1
+    }
+}
+
 /// A single environment frame
 #[derive(Clone, Debug, PartialEq)]
 pub struct Env {
@@ -152,6 +184,40 @@ pub struct Env {
     bindings: Bindings,
     /// Parent environment (lexical scope chain)
     parent: Option<EnvId>,
+    /// Set on some frames of the top level. Lookups go on from here in
+    /// `TopLevel::holders` instead of walking.
+    landmark: Option<TopLevelDepth>,
+}
+
+/// The scope that programs share. It grows by a frame per top-level `let` for
+/// as long as the session lives, which makes walking it too slow.
+///
+/// Nothing runs a top-level statement twice, so the frames form a single line,
+/// and the index below can tell which of them a given frame sees.
+#[derive(Clone, Debug)]
+struct TopLevel {
+    /// The frame that the rest of the program and the next one run in.
+    env: EnvId,
+    depth: TopLevelDepth,
+    /// The frames that bind a name, outermost first. Derived from the frames.
+    holders: HashMap<StrId, Vec<(TopLevelDepth, EnvId)>>,
+}
+
+impl TopLevel {
+    fn new(root: EnvId) -> Self {
+        Self {
+            env: root,
+            depth: TopLevelDepth::ROOT,
+            holders: HashMap::new(),
+        }
+    }
+
+    /// The frame that a lookup of `name` from the frame at `depth` ends in.
+    fn holder(&self, name: StrId, depth: TopLevelDepth) -> Option<EnvId> {
+        let frames = self.holders.get(&name)?;
+        let (_, env) = frames.iter().rev().find(|(at, _)| *at <= depth)?;
+        Some(*env)
+    }
 }
 
 impl Env {
@@ -160,6 +226,7 @@ impl Env {
         Self {
             bindings: Bindings::new(),
             parent: None,
+            landmark: None,
         }
     }
 
@@ -168,6 +235,7 @@ impl Env {
         Self {
             bindings: Bindings::new(),
             parent: Some(parent),
+            landmark: None,
         }
     }
 
@@ -181,11 +249,13 @@ impl Env {
             Self {
                 bindings: small_bindings,
                 parent,
+                landmark: None,
             }
         } else {
             Self {
                 bindings: Bindings::Large(bindings),
                 parent,
+                landmark: None,
             }
         }
     }
@@ -204,12 +274,14 @@ impl Env {
             Self {
                 bindings: small_bindings,
                 parent,
+                landmark: None,
             }
         } else {
             let map: HashMap<_, _> = pairs.collect();
             Self {
                 bindings: Bindings::Large(map),
                 parent,
+                landmark: None,
             }
         }
     }
@@ -249,45 +321,102 @@ impl Env {
 /// Environment arena with lookup operations
 pub struct EnvArena {
     arena: Arena<Env>,
-    /// Global environment ID (always 0)
-    global: EnvId,
+    top_level: TopLevel,
+    /// Cumulative count of the bindings made, which the arena's own counter
+    /// does not see.
+    bindings: u64,
 }
 
 impl EnvArena {
     pub fn new() -> Self {
         let mut arena = Arena::new();
-        let global = arena.alloc(Env::empty());
-        Self { arena, global }
+        let root = arena.alloc(Env::empty());
+        Self {
+            arena,
+            top_level: TopLevel::new(root),
+            bindings: 0,
+        }
     }
 
     pub fn arena(&self) -> &Arena<Env> {
         &self.arena
     }
 
-    /// Rebuild from a deserialized arena; slot 0 is the global env.
-    pub fn from_arena(arena: Arena<Env>) -> Self {
-        debug_assert!(
-            !arena.slots().is_empty(),
-            "EnvArena::from_arena: missing global env at slot 0"
-        );
-        Self {
-            arena,
-            global: ArenaId::new(0),
+    /// Rebuild from a deserialized arena. `None` if the frames from
+    /// `top_level` outwards do not end in one without a parent.
+    pub fn from_arena(arena: Arena<Env>, top_level: EnvId) -> Option<Self> {
+        let mut line = Vec::new();
+        let mut current = top_level;
+        while let Some(parent) = arena.get(current)?.parent() {
+            line.push(current);
+            if line.len() >= arena.len() {
+                return None;
+            }
+            current = parent;
         }
+        let mut envs = Self {
+            arena,
+            top_level: TopLevel::new(current),
+            bindings: 0,
+        };
+        for env in line.into_iter().rev() {
+            envs.grow_top_level(env);
+        }
+        Some(envs)
     }
 
-    /// Get the global environment
-    pub fn global(&self) -> EnvId {
-        self.global
+    pub fn top_level(&self) -> EnvId {
+        self.top_level.env
+    }
+
+    pub(crate) fn top_level_depth(&self) -> TopLevelDepth {
+        self.top_level.depth
+    }
+
+    /// Whether the frame of the top level at `depth` binds `name`.
+    pub(crate) fn top_level_binds(&self, name: StrId, depth: TopLevelDepth) -> bool {
+        let frames = self.top_level.holders.get(&name);
+        frames.is_some_and(|frames| frames.iter().any(|(at, _)| *at == depth))
+    }
+
+    /// Makes `env`, a new frame inside the top level, the scope that the rest
+    /// of the program and the next one run in.
+    pub fn grow_top_level(&mut self, env: EnvId) {
+        let top_level = &mut self.top_level;
+        let Some(frame) = self.arena.get_mut(env) else {
+            debug_assert!(false, "{env:?} is not in the arena");
+            return;
+        };
+        debug_assert_eq!(frame.parent, Some(top_level.env), "the top level is a line");
+        let depth = top_level.depth.next();
+        frame.landmark = depth.is_landmark().then_some(depth);
+        for (name, _) in frame.iter_bindings() {
+            top_level
+                .holders
+                .entry(name)
+                .or_default()
+                .push((depth, env));
+        }
+        top_level.env = env;
+        top_level.depth = depth;
+    }
+
+    pub fn bindings(&self) -> u64 {
+        self.bindings
     }
 
     pub fn allocations(&self) -> u64 {
         self.arena.allocations()
     }
 
-    /// Allocate a new empty environment with parent
+    fn alloc(&mut self, env: Env) -> EnvId {
+        self.bindings += env.bindings.len() as u64;
+        self.arena.alloc(env)
+    }
+
+    /// Allocate a new empty environment with parent, to be filled by `define`
     pub fn extend(&mut self, parent: EnvId) -> EnvId {
-        self.arena.alloc(Env::with_parent(parent))
+        self.alloc(Env::with_parent(parent))
     }
 
     pub fn is_marked(&self, id: ArenaId<Env>) -> bool {
@@ -302,40 +431,49 @@ impl EnvArena {
         self.arena.sweep()
     }
 
-    /// Allocate a new environment with bindings
+    /// An environment with bindings. With none it is `parent` itself.
     pub fn extend_with(&mut self, parent: EnvId, bindings: HashMap<StrId, JSValue>) -> EnvId {
-        self.arena.alloc(Env::with_bindings(bindings, Some(parent)))
+        if bindings.is_empty() {
+            return parent;
+        }
+        self.alloc(Env::with_bindings(bindings, Some(parent)))
     }
 
-    /// Allocate a new environment with bindings from name-value pairs
+    /// An environment with bindings from name-value pairs. With none it is
+    /// `parent` itself.
     pub fn extend_with_pairs(
         &mut self,
         parent: EnvId,
         pairs: impl ExactSizeIterator<Item = (StrId, JSValue)>,
     ) -> EnvId {
-        self.arena.alloc(Env::with_pairs(pairs, Some(parent)))
+        if pairs.len() == 0 {
+            return parent;
+        }
+        self.alloc(Env::with_pairs(pairs, Some(parent)))
     }
 
     /// Create a child environment with a single binding
     pub fn bind(&mut self, parent: EnvId, name: StrId, value: JSValue) -> EnvId {
-        self.arena
-            .alloc(Env::with_pairs([(name, value)].into_iter(), Some(parent)))
+        self.alloc(Env::with_pairs([(name, value)].into_iter(), Some(parent)))
     }
 
     /// Look up a variable, walking the environment chain
     pub fn lookup(&self, env_id: EnvId, name: StrId) -> Option<JSValue> {
-        let mut current = Some(env_id);
-        while let Some(id) = current {
-            if let Some(env) = self.arena.get(id) {
-                if let Some(value) = env.get_local(name) {
-                    return Some(value);
-                }
-                current = env.parent();
-            } else {
-                break;
+        let mut env = self.arena.get(env_id)?;
+        loop {
+            if let Some(value) = env.get_local(name) {
+                return Some(value);
             }
+            env = self.arena.get(self.next_to_search(env, name)?)?;
         }
-        None
+    }
+
+    /// Where a search for `name` goes on when `env` does not bind it.
+    fn next_to_search(&self, env: &Env, name: StrId) -> Option<EnvId> {
+        match env.landmark {
+            Some(depth) => self.top_level.holder(name, depth),
+            None => env.parent(),
+        }
     }
 
     /// Set a variable, searching the chain for existing binding
@@ -343,26 +481,25 @@ impl EnvArena {
     pub fn assign(&mut self, env_id: EnvId, name: StrId, value: JSValue) -> bool {
         let mut current = Some(env_id);
         while let Some(id) = current {
-            if let Some(env) = self.arena.get(id) {
-                if env.has_local(name) {
-                    // Found binding, update it
-                    if let Some(env_mut) = self.arena.get_mut(id) {
-                        env_mut.set_local(name, value);
-                    }
-                    return true;
-                }
-                current = env.parent();
-            } else {
+            let Some(env) = self.arena.get(id) else {
                 break;
+            };
+            if env.has_local(name) {
+                if let Some(env) = self.arena.get_mut(id) {
+                    env.set_local(name, value);
+                }
+                return true;
             }
+            current = self.next_to_search(env, name);
         }
         false
     }
 
-    /// Define a new variable in the given environment frame
+    /// Define a new variable in a frame that no program has seen yet
     pub fn define(&mut self, env_id: EnvId, name: StrId, value: JSValue) {
         if let Some(env) = self.arena.get_mut(env_id) {
             env.set_local(name, value);
+            self.bindings += 1;
         }
     }
 
@@ -394,10 +531,10 @@ mod tests {
         let name_y = StrId(2);
 
         // Global: x = 1
-        envs.define(envs.global(), name_x, JSValue::Int(1));
+        envs.define(envs.top_level(), name_x, JSValue::Int(1));
 
         // Child: y = 2
-        let child = envs.extend(envs.global());
+        let child = envs.extend(envs.top_level());
         envs.define(child, name_y, JSValue::Int(2));
 
         // Can see both x and y from child
@@ -405,8 +542,8 @@ mod tests {
         assert_eq!(envs.lookup(child, name_y), Some(JSValue::Int(2)));
 
         // Global can only see x
-        assert_eq!(envs.lookup(envs.global(), name_x), Some(JSValue::Int(1)));
-        assert_eq!(envs.lookup(envs.global(), name_y), None);
+        assert_eq!(envs.lookup(envs.top_level(), name_x), Some(JSValue::Int(1)));
+        assert_eq!(envs.lookup(envs.top_level(), name_y), None);
     }
 
     #[test]
@@ -415,14 +552,17 @@ mod tests {
         let name_x = StrId(1);
 
         // Global: x = 1
-        envs.define(envs.global(), name_x, JSValue::Int(1));
+        envs.define(envs.top_level(), name_x, JSValue::Int(1));
 
         // Child env
-        let child = envs.extend(envs.global());
+        let child = envs.extend(envs.top_level());
 
         // Assignment from child modifies parent's binding
         assert!(envs.assign(child, name_x, JSValue::Int(42)));
-        assert_eq!(envs.lookup(envs.global(), name_x), Some(JSValue::Int(42)));
+        assert_eq!(
+            envs.lookup(envs.top_level(), name_x),
+            Some(JSValue::Int(42))
+        );
     }
 
     #[test]
@@ -431,15 +571,28 @@ mod tests {
         let name_x = StrId(1);
 
         // Global: x = 1
-        envs.define(envs.global(), name_x, JSValue::Int(1));
+        envs.define(envs.top_level(), name_x, JSValue::Int(1));
 
         // Child: x = 2 (shadowing)
-        let child = envs.extend(envs.global());
+        let child = envs.extend(envs.top_level());
         envs.define(child, name_x, JSValue::Int(2));
 
         // Child sees shadowed value
         assert_eq!(envs.lookup(child, name_x), Some(JSValue::Int(2)));
         // Global still has original
-        assert_eq!(envs.lookup(envs.global(), name_x), Some(JSValue::Int(1)));
+        assert_eq!(envs.lookup(envs.top_level(), name_x), Some(JSValue::Int(1)));
+    }
+
+    #[test]
+    fn a_top_level_that_loops_or_dangles_is_not_restored() {
+        let mut arena = Arena::new();
+        let first = arena.alloc(Env::with_parent(EnvId::new(1)));
+        let second = arena.alloc(Env::with_parent(first));
+        assert_eq!(second, EnvId::new(1));
+        assert!(EnvArena::from_arena(arena, first).is_none());
+
+        let mut arena = Arena::new();
+        let only = arena.alloc(Env::with_parent(EnvId::new(9)));
+        assert!(EnvArena::from_arena(arena, only).is_none());
     }
 }

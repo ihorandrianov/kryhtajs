@@ -1,0 +1,13 @@
+effect Exit(code: i64) -> !;
+
+handle {
+    perform Print!("before");
+    perform Exit!(42);
+    perform Print!("after - should not print");
+    0
+} with {
+    Exit!(code) -> {
+        perform Print!("exiting with code", code);
+        code
+    }
+}

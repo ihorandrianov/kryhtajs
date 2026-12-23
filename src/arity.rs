@@ -5,10 +5,8 @@ use std::fmt;
 use crate::error::{JSError, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Arity {
+pub enum Arity {
     Exactly(usize),
-    /// Inclusive bounds, `min < max`.
-    Between(usize, usize),
     Variadic,
 }
 
@@ -18,10 +16,6 @@ impl Arity {
     pub(crate) fn check(self, got: usize, callee: impl FnOnce() -> String) -> Result<()> {
         let fits = match self {
             Arity::Exactly(n) => got == n,
-            Arity::Between(min, max) => {
-                debug_assert!(min < max, "Arity::Between({min}, {max}) is not a range");
-                (min..=max).contains(&got)
-            }
             Arity::Variadic => true,
         };
         if fits {
@@ -39,7 +33,6 @@ impl fmt::Display for Arity {
         match *self {
             Arity::Exactly(1) => write!(f, "1 argument"),
             Arity::Exactly(n) => write!(f, "{n} arguments"),
-            Arity::Between(min, max) => write!(f, "{min} to {max} arguments"),
             Arity::Variadic => write!(f, "any number of arguments"),
         }
     }

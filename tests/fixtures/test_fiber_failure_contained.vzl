@@ -1,0 +1,15 @@
+// A crashed child fiber must not take down the whole runtime.
+perform Fork!(|| {
+    1 / 0;
+});
+
+let f = perform Fork!(|| {
+    5
+});
+
+// Blocking here lets the crasher run (and fail) before we resume.
+let r = perform Join!(f);
+match r {
+    Result::Ok(value) => value == 5,
+    Result::Err(_) => false
+}

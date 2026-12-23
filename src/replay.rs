@@ -2,8 +2,7 @@
 //! in application order, so a run can be re-executed from source + log alone.
 
 use crate::error::{JSError, Result};
-use crate::host::{HostValue, RunOutcome};
-use crate::parser::Parser;
+use crate::host::{HostPayload, HostValue, RunOutcome};
 use crate::runtime::{FiberId, FiberStatus};
 use crate::snapshot::{read_host_value, write_host_value, ByteReader, ByteWriter};
 use crate::storage::StorageRef;
@@ -11,7 +10,7 @@ use crate::storage::StorageRef;
 // Legacy wire identifier retained so logs created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub(crate) const LOG_MAGIC: &[u8; 4] = b"KRLG";
-pub(crate) const LOG_VERSION: u8 = 7;
+pub(crate) const LOG_VERSION: u8 = 13;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LogHeader {
@@ -265,16 +264,49 @@ pub(crate) fn host_value_bit_eq(a: &HostValue, b: &HostValue) -> bool {
         (HostValue::Int(x), HostValue::Int(y)) => x == y,
         (HostValue::Float(x), HostValue::Float(y)) => x.to_bits() == y.to_bits(),
         (HostValue::Str(x), HostValue::Str(y)) => x == y,
-        (HostValue::Array(xs), HostValue::Array(ys)) => {
+        (HostValue::Array(xs), HostValue::Array(ys))
+        | (HostValue::Tuple(xs), HostValue::Tuple(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| host_value_bit_eq(x, y))
         }
-        (HostValue::Object(xs), HostValue::Object(ys)) => {
-            xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|((kx, x), (ky, y))| kx == ky && host_value_bit_eq(x, y))
+        (
+            HostValue::Struct { name, fields },
+            HostValue::Struct {
+                name: other,
+                fields: others,
+            },
+        ) => name == other && entries_bit_eq(fields, others),
+        (
+            HostValue::Enum {
+                name,
+                variant,
+                payload,
+            },
+            HostValue::Enum {
+                name: other,
+                variant: other_variant,
+                payload: other_payload,
+            },
+        ) => name == other && variant == other_variant && payload_bit_eq(payload, other_payload),
+        (HostValue::Map(xs), HostValue::Map(ys)) => entries_bit_eq(xs, ys),
+        _ => false,
+    }
+}
+
+fn entries_bit_eq<K: PartialEq>(xs: &[(K, HostValue)], ys: &[(K, HostValue)]) -> bool {
+    xs.len() == ys.len()
+        && xs
+            .iter()
+            .zip(ys)
+            .all(|((kx, x), (ky, y))| kx == ky && host_value_bit_eq(x, y))
+}
+
+fn payload_bit_eq(a: &HostPayload, b: &HostPayload) -> bool {
+    match (a, b) {
+        (HostPayload::Unit, HostPayload::Unit) => true,
+        (HostPayload::Tuple(xs), HostPayload::Tuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| host_value_bit_eq(x, y))
         }
+        (HostPayload::Struct(xs), HostPayload::Struct(ys)) => entries_bit_eq(xs, ys),
         _ => false,
     }
 }
@@ -348,7 +380,7 @@ pub(crate) enum LogMode {
     Replaying,
 }
 
-use crate::runtime::Runtime;
+use crate::runtime::{HostEffects, Runtime};
 
 impl Runtime {
     /// Arm recording. The run itself must start via `eval_hosted` — the
@@ -407,19 +439,9 @@ impl Runtime {
         rt.set_memory_limit(header.memory)?;
         rt.log = LogMode::Replaying;
 
-        // Mirror eval_hosted's parse-then-run, minus its mode guards.
-        let parser = Parser::with_state(
-            &header.source,
-            rt.interpreter.strings.clone(),
-            rt.ast.clone(),
-        )?;
-        let (arena, strings) = parser.parse_program()?;
-        rt.interpreter.strings = strings;
-        rt.ast = arena;
-        let ast = std::mem::take(&mut rt.ast);
-        let initial = rt.run_hosted_fresh(&ast);
-        rt.ast = ast;
-        let mut outcome = initial?;
+        // Like eval_hosted, minus its mode guards.
+        let program = rt.accept(&header.source, HostEffects::Granted)?;
+        let mut outcome = rt.start(program)?;
 
         let mut unflushed_answers = false;
         let mut unflushed_resume = false;
@@ -442,7 +464,10 @@ impl Runtime {
                         .map_err(|e| {
                             JSError::Message(format!("replay diverged at event {i}: {e}"))
                         })?;
-                    rt.apply_host_answer(FiberId(*call_id), answer);
+                    let fiber = FiberId(*call_id);
+                    let (effect, _) = rt.pending_call(fiber).expect("verified above");
+                    crate::host::check_answer(&rt.interpreter, effect, answer)?;
+                    rt.apply_host_answer(fiber, answer)?;
                     unflushed_answers = true;
                 }
                 LogEvent::Continue => {
@@ -548,7 +573,7 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::HostValue;
+    use crate::host::{HostKey, HostValue};
 
     fn sample_answer() -> LogEvent {
         LogEvent::HostAnswer {
@@ -558,13 +583,13 @@ mod tests {
                 HostValue::Str("q".to_string()),
                 HostValue::Array(vec![HostValue::Float(f64::NAN)]),
             ],
-            answer: HostValue::Object(vec![("ok".to_string(), HostValue::Int(1))]),
+            answer: HostValue::Map(vec![(HostKey::Str("ok".to_string()), HostValue::Int(1))]),
         }
     }
 
     fn sample_log(events: &[LogEvent]) -> Vec<u8> {
         let header = LogHeader {
-            source: "perform Ask!(\"q\")".to_string(),
+            source: "host effect Ask(question: str) -> str; perform Ask!(\"q\")".to_string(),
             grants: vec!["Ask".to_string()],
             fuel: None,
             quantum: crate::fuel::DEFAULT_QUANTUM,
@@ -588,7 +613,7 @@ mod tests {
         ];
         let bytes = sample_log(&events);
         let parsed = parse_log(&bytes).unwrap();
-        assert_eq!(parsed.header.source, "perform Ask!(\"q\")");
+        assert_eq!(parsed.header.source, "host effect Ask(question: str) -> str; perform Ask!(\"q\")");
         assert_eq!(parsed.header.grants, vec!["Ask".to_string()]);
         assert_eq!(parsed.events.len(), 3);
         assert!(matches!(parsed.events[1], (_, LogEvent::Continue)));
@@ -662,14 +687,32 @@ mod tests {
         assert!(host_value_bit_eq(&Float(f64::NAN), &Float(f64::NAN)));
         assert!(!host_value_bit_eq(&Float(0.0), &Float(-0.0)));
         assert!(!host_value_bit_eq(&Int(1), &Float(1.0)));
-        assert!(host_value_bit_eq(
-            &Object(vec![("a".to_string(), Unit)]),
-            &Object(vec![("a".to_string(), Unit)])
-        ));
-        assert!(!host_value_bit_eq(
-            &Object(vec![("a".to_string(), Unit)]),
-            &Object(vec![("b".to_string(), Unit)])
-        ));
+        let named = |name: &str| vec![("f".to_string(), Str(name.to_string()))];
+        let structure = |field| Struct {
+            name: "S".to_string(),
+            fields: named(field),
+        };
+        let variant = |payload| Enum {
+            name: "E".to_string(),
+            variant: "V".to_string(),
+            payload,
+        };
+        let values = [
+            structure("a"),
+            structure("b"),
+            variant(HostPayload::Unit),
+            variant(HostPayload::Tuple(vec![Int(1)])),
+            variant(HostPayload::Tuple(vec![Float(1.0)])),
+            variant(HostPayload::Struct(named("a"))),
+            Map(vec![(HostKey::Int(1), Unit)]),
+            Map(vec![(HostKey::Int(2), Unit)]),
+            Map(vec![(HostKey::Int(1), Bool(true))]),
+        ];
+        for (i, a) in values.iter().enumerate() {
+            for (j, b) in values.iter().enumerate() {
+                assert_eq!(host_value_bit_eq(a, b), i == j, "{a:?} and {b:?}");
+            }
+        }
     }
 
     use crate::runtime::Runtime;
@@ -687,11 +730,13 @@ mod tests {
         // and must replay bit-faithfully, landing on the same final value
         // and the same execution index as its live run.
         use crate::host::{HostValue, RunOutcome, to_host_value};
-        let source = "let a = perform Fork!(() => perform Ask!(\"first\"));\n\
-                      let b = perform Fork!(() => perform Ask!(\"second\"));\n\
-                      let ra = perform Join!(a);\n\
-                      let rb = perform Join!(b);\n\
-                      [ra.ok, rb.ok]";
+        let source = "host effect Ask(question: str) -> i64;\n\
+                      let a = perform Fork!(|| perform Ask!(\"first\"));\n\
+                      let b = perform Fork!(|| perform Ask!(\"second\"));\n\
+                      match (perform Join!(a), perform Join!(b)) {\n\
+                          (Result::Ok(x), Result::Ok(y)) => [x, y],\n\
+                          _ => [],\n\
+                      }";
         let expected = HostValue::Array(vec![HostValue::Int(1), HostValue::Int(2)]);
 
         for (label, reversed) in [("in_order", false), ("reversed", true)] {
@@ -744,14 +789,16 @@ mod tests {
         // both host answer orderings, proving StrId reuse is
         // schedule-independent, not just GC-free-path independent.
         use crate::host::{HostValue, RunOutcome, to_host_value};
-        let source = "let digits = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\"];\n\
-                      function decimal(n) { return n < 10 ? digits[n] : decimal(Math.floor(n / 10)) + digits[n % 10]; }\n\
-                      let w = 0; while (w < 5000) { let s = \"x\" + decimal(w); w = w + 1; }\n\
-                      let a = perform Fork!(() => perform Ask!(\"first\"));\n\
-                      let b = perform Fork!(() => perform Ask!(\"second\"));\n\
-                      let ra = perform Join!(a);\n\
-                      let rb = perform Join!(b);\n\
-                      [ra.ok, rb.ok]";
+        let source = "host effect Ask(question: str) -> i64;\n\
+                      let digits = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\"];\n\
+                      fn decimal(n: i64) -> str { if n < 10 { digits[n] } else { decimal(n / 10) + digits[n % 10] } }\n\
+                      let mut w = 0; while w < 5000 { let s = \"x\" + decimal(w); w = w + 1; }\n\
+                      let a = perform Fork!(|| perform Ask!(\"first\"));\n\
+                      let b = perform Fork!(|| perform Ask!(\"second\"));\n\
+                      match (perform Join!(a), perform Join!(b)) {\n\
+                          (Result::Ok(x), Result::Ok(y)) => [x, y],\n\
+                          _ => [],\n\
+                      }";
         let expected = HostValue::Array(vec![HostValue::Int(1), HostValue::Int(2)]);
 
         for (label, reversed) in [("in_order", false), ("reversed", true)] {
@@ -808,7 +855,7 @@ mod tests {
     fn record_to_rejects_a_snapshot_restored_runtime() {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
-        rt.eval_hosted("perform Ask!(1)").unwrap();
+        rt.eval_hosted("host effect Ask(n: i64) -> i64; perform Ask!(1)").unwrap();
         let ready = rt.ready_queue.clone();
         let bytes = crate::snapshot::write_runtime(&rt, &ready);
         let mut rt2 = Runtime::from_snapshot(&bytes).unwrap();
@@ -823,9 +870,9 @@ mod tests {
         rt.grant("Zeta").unwrap();
         rt.grant("Ask").unwrap();
         rt.record_to(&path).unwrap();
-        rt.eval_hosted("perform Ask!(\"q\")").unwrap();
+        rt.eval_hosted("host effect Ask(question: str) -> str; perform Ask!(\"q\")").unwrap();
         let parsed = parse_log(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(parsed.header.source, "perform Ask!(\"q\")");
+        assert_eq!(parsed.header.source, "host effect Ask(question: str) -> str; perform Ask!(\"q\")");
         // sorted for byte-stable headers regardless of grant order
         assert_eq!(parsed.header.grants, vec!["Ask".to_string(), "Zeta".to_string()]);
     }
@@ -836,7 +883,7 @@ mod tests {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
         rt.record_to(&path).unwrap();
-        rt.eval_hosted("perform Ask!(1)").unwrap();
+        rt.eval_hosted("host effect Ask(n: i64) -> i64; perform Ask!(1)").unwrap();
         let err = rt.grant("Late").unwrap_err();
         assert!(err.to_string().contains("frozen"), "{err}");
     }
@@ -860,11 +907,13 @@ mod tests {
         rt.record_to(&path).unwrap();
         let RunOutcome::Pending(calls) = rt
             .eval_hosted(
-                "let a = perform Fork!(() => perform Ask!(\"first\"));\n\
-                 let b = perform Fork!(() => perform Ask!(\"second\"));\n\
-                 let ra = perform Join!(a);\n\
-                 let rb = perform Join!(b);\n\
-                 [ra.ok, rb.ok]",
+                "host effect Ask(question: str) -> i64;\n\
+                 let a = perform Fork!(|| perform Ask!(\"first\"));\n\
+                 let b = perform Fork!(|| perform Ask!(\"second\"));\n\
+                 match (perform Join!(a), perform Join!(b)) {\n\
+                     (Result::Ok(x), Result::Ok(y)) => [x, y],\n\
+                     _ => [],\n\
+                 }",
             )
             .unwrap()
         else {
@@ -923,7 +972,7 @@ mod tests {
         let path = temp_path("fnresult.klog");
         let mut rt = Runtime::new();
         rt.record_to(&path).unwrap();
-        rt.eval_hosted("(x) => x").unwrap();
+        rt.eval_hosted("|x| x").unwrap();
         let parsed = parse_log(&std::fs::read(&path).unwrap()).unwrap();
         assert!(matches!(
             parsed.events.as_slice(),
@@ -942,11 +991,13 @@ mod tests {
     #[test]
     fn flagship_record_crash_recover_then_full_replay() {
         let path = temp_path("flagship.klog");
-        let script = "let a = perform Fork!(() => perform Ask!(\"one\"));\n\
-                      let b = perform Fork!(() => perform Ask!(\"two\"));\n\
-                      let ra = perform Join!(a);\n\
-                      let rb = perform Join!(b);\n\
-                      [ra.ok, rb.ok]";
+        let script = "host effect Ask(question: str) -> i64;\n\
+                      let a = perform Fork!(|| perform Ask!(\"one\"));\n\
+                      let b = perform Fork!(|| perform Ask!(\"two\"));\n\
+                      match (perform Join!(a), perform Join!(b)) {\n\
+                          (Result::Ok(x), Result::Ok(y)) => [x, y],\n\
+                          _ => [],\n\
+                      }";
 
         // original run: answer only "one", then the process "dies"
         let mut rt = Runtime::new();
@@ -1015,7 +1066,7 @@ mod tests {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
         rt.record_to(&path).unwrap();
-        let RunOutcome::Pending(calls) = rt.eval_hosted("perform Ask!(\"q\")").unwrap() else {
+        let RunOutcome::Pending(calls) = rt.eval_hosted("host effect Ask(question: str) -> i64; perform Ask!(\"q\")").unwrap() else {
             panic!()
         };
         // answer but never call run_hosted_continue — died mid-batch
@@ -1040,7 +1091,7 @@ mod tests {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
         rt.record_to(&temp_path("stamp_probe.klog")).unwrap();
-        rt.eval_hosted("perform Ask!(\"q\")").unwrap();
+        rt.eval_hosted("host effect Ask(question: str) -> str; perform Ask!(\"q\")").unwrap();
         rt.steps_total
     }
 
@@ -1049,7 +1100,7 @@ mod tests {
     fn forged_log(path: &str, event: LogEvent) -> String {
         let p = temp_path(path);
         let header = LogHeader {
-            source: "perform Ask!(\"q\")".to_string(),
+            source: "host effect Ask(question: str) -> str; perform Ask!(\"q\")".to_string(),
             grants: vec!["Ask".to_string()],
             fuel: None,
             quantum: crate::fuel::DEFAULT_QUANTUM,
@@ -1154,7 +1205,8 @@ mod tests {
         // so tampering it alone must not be caught at its own event — only
         // once it flows into a later verified arg (here, the pass-back).
         let path = temp_path("tamper_answer.klog");
-        let script = "let x = perform Ask!(\"gimme\");\n\
+        let script = "host effect Ask(n: i64) -> i64;\n\
+                      let x = perform Ask!(0);\n\
                       let y = perform Ask!(x);\n\
                       y";
         let mut rt = Runtime::new();
@@ -1216,7 +1268,7 @@ mod tests {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
         rt.record_to(&path).unwrap();
-        let RunOutcome::Pending(calls) = rt.eval_hosted("perform Ask!(\"q\")").unwrap() else {
+        let RunOutcome::Pending(calls) = rt.eval_hosted("host effect Ask(question: str) -> i64; perform Ask!(\"q\")").unwrap() else {
             panic!()
         };
         rt.resume_with(calls[0].id, HV::Int(5)).unwrap();
@@ -1238,7 +1290,8 @@ mod tests {
     #[test]
     fn nan_crossing_the_boundary_replays_without_false_divergence() {
         let path = temp_path("nan.klog");
-        let script = "let x = perform Ask!(\"gimme\");\n\
+        let script = "host effect Ask(value: f64) -> f64;\n\
+                      let x = perform Ask!(0.5);\n\
                       let y = perform Ask!(x);\n\
                       y";
         let mut rt = Runtime::new();
@@ -1253,7 +1306,7 @@ mod tests {
         let RunOutcome::Pending(calls2) = rt.run_hosted_continue().unwrap() else {
             panic!()
         };
-        rt.resume_with(calls2[0].id, HV::Int(1)).unwrap();
+        rt.resume_with(calls2[0].id, HV::Float(1.0)).unwrap();
         rt.run_hosted_continue().unwrap();
         drop(rt);
 
@@ -1282,16 +1335,16 @@ mod tests {
             !snap.exists(),
             "replay is read-only reconstruction: no snapshot files"
         );
-        let RunOutcome::Done(crate::value::JSValue::String(id)) = outcome else {
-            panic!("expected the Snapshot! outcome string");
+        let RunOutcome::Done(state) = outcome else {
+            panic!("expected the state that Snapshot! answered");
         };
-        assert_eq!(rt2.interpreter.strings.get(id), Some("saved"));
+        assert_eq!(rt2.interpreter.to_string(state), "SnapshotState::Saved");
     }
 
     #[test]
     fn header_roundtrips_fuel_config() {
         let h = LogHeader {
-            source: "1;".to_string(),
+            source: "1".to_string(),
             grants: vec![],
             fuel: Some(9000),
             quantum: 512,
@@ -1305,7 +1358,7 @@ mod tests {
     #[test]
     fn events_carry_execution_index_stamps() {
         let mut bytes = encode_header(&LogHeader {
-            source: "1;".to_string(),
+            source: "1".to_string(),
             grants: vec![],
             fuel: None,
             quantum: crate::fuel::DEFAULT_QUANTUM,
@@ -1321,7 +1374,7 @@ mod tests {
     #[test]
     fn recorded_out_of_fuel_run_replays_through_its_refuel() {
         let log = temp_path("refuel.klog");
-        let source = "let x = 0; while (x < 200) { x = x + 1; } x;";
+        let source = "let mut x = 0; while x < 200 { x = x + 1; } x";
         let (spent_first, final_steps);
         {
             let mut rt = Runtime::new();
@@ -1348,7 +1401,7 @@ mod tests {
     fn refuel_without_continue_recovers_via_auto_continue() {
         use crate::host::to_host_value;
         let log = temp_path("refuel_crash.klog");
-        let source = "let x = 0; while (x < 200) { x = x + 1; } x;";
+        let source = "let mut x = 0; while x < 200 { x = x + 1; } x";
         {
             let mut rt = Runtime::new();
             rt.set_fuel(Some(100)).unwrap();
@@ -1392,7 +1445,7 @@ mod tests {
         let mut rt = Runtime::new();
         rt.set_fuel(Some(100)).unwrap();
         rt.record_to(&log).unwrap();
-        rt.eval_hosted("while (true) { let x = 1; }").unwrap();
+        rt.eval_hosted("while true { let x = 1; }").unwrap();
         assert!(rt.set_fuel(None).is_err());
         assert!(rt.set_quantum(5).is_err());
     }
@@ -1406,9 +1459,9 @@ mod tests {
             rt.record_to(&path).unwrap();
             let outcome = rt
                 .eval_hosted(
-                    "let a = []; let i = 0;\n\
-                     while (i < 100000) { a[i] = i; i = i + 1; }\n\
-                     i;",
+                    "let a = []; let mut i = 0;\n\
+                     while i < 100000 { a.push(i); i = i + 1; }\n\
+                     i",
                 )
                 .unwrap();
             assert!(matches!(outcome, RunOutcome::OutOfMemory { .. }));
@@ -1431,7 +1484,7 @@ mod tests {
         let path = temp_path("memfrozen.klog");
         let mut rt = Runtime::new();
         rt.record_to(&path).unwrap();
-        let _ = rt.eval_hosted("1;").unwrap();
+        let _ = rt.eval_hosted("1").unwrap();
         let err = rt.set_memory_limit(Some(1)).unwrap_err();
         assert!(err.to_string().contains("frozen"), "{err}");
     }
@@ -1439,7 +1492,7 @@ mod tests {
     #[test]
     fn identical_runs_produce_bit_identical_logs() {
         let (a, b) = (temp_path("det_a.klog"), temp_path("det_b.klog"));
-        let source = "let x = 0; while (x < 500) { x = x + 1; } x;";
+        let source = "let mut x = 0; while x < 500 { x = x + 1; } x";
         for path in [&a, &b] {
             let mut rt = Runtime::new();
             rt.set_fuel(Some(1_000_000)).unwrap();

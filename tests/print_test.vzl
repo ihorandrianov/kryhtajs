@@ -1,0 +1,18 @@
+perform Print!("hello", "world");
+perform Print!(1, 2, 3);
+perform Print!("result:", 1 + 2 * 3);
+
+let x = 42;
+perform Print!("x is", x);
+
+// Only the runtime handles Print!, so an effect of its own stands in front.
+effect Log(msg: str);
+
+handle {
+    perform Log!("this goes through the handler")
+} with {
+    Log!(msg, resume) -> {
+        perform Print!("[CUSTOM]", msg);
+        resume(())
+    }
+}

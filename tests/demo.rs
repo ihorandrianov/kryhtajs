@@ -4,7 +4,7 @@ use vuzol::{JSValue, RunOutcome, Runtime};
 fn asteria_mission_runs_and_resumes() {
     let snapshot =
         std::env::temp_dir().join(format!("vuzol_asteria_demo_{}.snap", std::process::id()));
-    let source = include_str!("../examples/asteria_mission.js")
+    let source = include_str!("../examples/asteria_mission.vzl")
         .replace("asteria-mission.snap", snapshot.to_str().unwrap());
 
     let mut original = Runtime::new();
@@ -27,4 +27,25 @@ fn asteria_mission_runs_and_resumes() {
     );
 
     std::fs::remove_file(snapshot).ok();
+}
+
+#[test]
+fn every_program_in_the_repository_passes_the_checker() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut checked = 0;
+    for folder in ["examples", "tests", "tests/fixtures"] {
+        for entry in std::fs::read_dir(root.join(folder)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "vzl") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let warnings = Runtime::new()
+                .check(&source)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            assert!(warnings.is_empty(), "{}: {warnings:?}", path.display());
+            checked += 1;
+        }
+    }
+    assert!(checked > 20, "only {checked} programs found");
 }

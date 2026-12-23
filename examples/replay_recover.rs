@@ -16,12 +16,16 @@ fn main() -> Result<()> {
     rt.grant("AskHuman")?;
     rt.record_to(log)?;
     let outcome = rt.eval_hosted(
-        "let a = perform Fork!(() => perform AskHuman!(\"deploy?\"));\n\
-         let b = perform Fork!(() => perform AskHuman!(\"notify?\"));\n\
-         let ra = perform Join!(a);\n\
-         let rb = perform Join!(b);\n\
-         perform Print!(ra.ok, rb.ok);\n\
-         [ra.ok, rb.ok]",
+        "host effect AskHuman(question: str) -> str;\n\
+         let a = perform Fork!(|| perform AskHuman!(\"deploy?\"));\n\
+         let b = perform Fork!(|| perform AskHuman!(\"notify?\"));\n\
+         match (perform Join!(a), perform Join!(b)) {\n\
+             (Result::Ok(deploy), Result::Ok(notify)) => {\n\
+                 perform Print!(deploy, notify);\n\
+                 [deploy, notify]\n\
+             }\n\
+             _ => [],\n\
+         }",
     )?;
     let RunOutcome::Pending(calls) = outcome else {
         panic!("expected pending host calls");

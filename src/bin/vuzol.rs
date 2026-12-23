@@ -2,6 +2,7 @@
 //!
 //! Uses Runtime with CEKH machine for direct AST interpretation.
 
+use vuzol::typecheck::diagnostics::render_all;
 use vuzol::{JSError, JSValue, Result, RunOutcome, Runtime};
 
 use std::io::{self, BufRead, Write};
@@ -65,6 +66,27 @@ fn main() -> Result<()> {
         }
     }
 
+    if let Some(pos) = args.iter().position(|a| a == "--check") {
+        args.remove(pos);
+        if args.iter().any(|a| a == "--check") {
+            eprintln!("Error: --check given more than once");
+            std::process::exit(1);
+        }
+        for (flag, given) in [("--fuel", fuel.is_some()), ("--memory", memory.is_some())] {
+            if given {
+                eprintln!("Error: {flag} cannot be combined with --check; nothing runs");
+                std::process::exit(1);
+            }
+        }
+        return match args.as_slice() {
+            [path] => check(path),
+            _ => {
+                eprintln!("Error: Usage: vuzol --check <file.vzl>");
+                std::process::exit(1);
+            }
+        };
+    }
+
     match args.first().map(String::as_str) {
         Some("--resume") => match args.get(1) {
             Some(path) => {
@@ -90,7 +112,7 @@ fn main() -> Result<()> {
         Some("--record") => match (args.get(1), args.get(2)) {
             (Some(log), Some(script)) => record(log, script, fuel, memory),
             _ => {
-                eprintln!("Error: Usage: vuzol --record <file.vlog> <script.js>");
+                eprintln!("Error: Usage: vuzol --record <file.vlog> <script.vzl>");
                 std::process::exit(1);
             }
         },
@@ -118,7 +140,7 @@ fn main() -> Result<()> {
         Some(path) => {
             let source = std::fs::read_to_string(path)
                 .map_err(|_| JSError::InternalError("Failed to read file"))?;
-            run(&source, fuel, memory)
+            run(path, &source, fuel, memory)
         }
         None => {
             if fuel.is_some() {
@@ -130,6 +152,40 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
             repl()
+        }
+    }
+}
+
+/// `path` is where the program came from.
+fn print_error(path: &str, error: &JSError) {
+    match error {
+        JSError::Rejected(rejection) => eprint!("{}", rejection.render(path)),
+        _ => eprintln!("Error: {error}"),
+    }
+}
+
+/// Prints the warnings before `source` runs. Its errors come from the run.
+fn print_warnings(runtime: &Runtime, path: &str, source: &str) {
+    if let Ok(warnings) = runtime.check(source) {
+        eprint!("{}", render_all(&warnings, path, source));
+    }
+}
+
+fn check(path: &str) -> Result<()> {
+    let checked = std::fs::read_to_string(path)
+        .map_err(|e| JSError::Message(format!("cannot read {path}: {e}")))
+        .and_then(|source| {
+            let warnings = Runtime::new().check(&source)?;
+            Ok(render_all(&warnings, path, &source))
+        });
+    match checked {
+        Ok(warnings) => {
+            eprint!("{warnings}");
+            Ok(())
+        }
+        Err(e) => {
+            print_error(path, &e);
+            std::process::exit(1);
         }
     }
 }
@@ -178,12 +234,13 @@ fn record(log_path: &str, script_path: &str, fuel: Option<u64>, memory: Option<u
             std::process::exit(1);
         }
     }
+    print_warnings(&runtime, script_path, &source);
     if let Err(e) = runtime
         .record_to(log_path)
         .and_then(|_| runtime.eval_hosted(&source))
         .map(|outcome| report_outcome(outcome, &runtime))
     {
-        eprintln!("Error: {}", e);
+        print_error(script_path, &e);
         std::process::exit(1);
     }
     Ok(())
@@ -196,7 +253,7 @@ fn replay_log(path: &str) -> Result<()> {
             Ok(())
         }
         Err(e) => {
-            eprintln!("Error: {}", e);
+            print_error(path, &e);
             std::process::exit(1);
         }
     }
@@ -206,7 +263,7 @@ fn report_outcome(outcome: RunOutcome, runtime: &Runtime) {
     match outcome {
         RunOutcome::Done(result) => {
             if !matches!(result, JSValue::Unit) {
-                print_value(&result, runtime);
+                println!("{}", runtime.interpreter.to_source(result));
             }
         }
         RunOutcome::Pending(calls) => {
@@ -250,10 +307,11 @@ fn repl() -> Result<()> {
                     continue;
                 }
 
-                match eval_line(&mut runtime, line) {
+                print_warnings(&runtime, "<repl>", line);
+                match runtime.eval(line) {
                     Ok(JSValue::Unit) => {}
-                    Ok(result) => print_value(&result, &runtime),
-                    Err(e) => eprintln!("Error: {}", e),
+                    Ok(result) => println!("{}", runtime.interpreter.to_source(result)),
+                    Err(e) => print_error("<repl>", &e),
                 }
             }
             Err(e) => {
@@ -267,11 +325,7 @@ fn repl() -> Result<()> {
     Ok(())
 }
 
-fn eval_line(runtime: &mut Runtime, source: &str) -> Result<JSValue> {
-    runtime.eval(source)
-}
-
-fn run(source: &str, fuel: Option<u64>, memory: Option<u64>) -> Result<()> {
+fn run(path: &str, source: &str, fuel: Option<u64>, memory: Option<u64>) -> Result<()> {
     let mut runtime = Runtime::new();
     if let Some(n) = fuel {
         if let Err(e) = runtime.set_fuel(Some(n)) {
@@ -285,63 +339,15 @@ fn run(source: &str, fuel: Option<u64>, memory: Option<u64>) -> Result<()> {
             std::process::exit(1);
         }
     }
+    print_warnings(&runtime, path, source);
     match runtime.eval_hosted(source) {
         Ok(outcome) => report_outcome(outcome, &runtime),
         Err(e) => {
-            eprintln!("Error: {}", e);
+            print_error(path, &e);
             std::process::exit(1);
         }
     }
     Ok(())
-}
-
-fn print_value(val: &JSValue, runtime: &Runtime) {
-    match val {
-        JSValue::Unit => println!("()"),
-        JSValue::Bool(b) => println!("{}", b),
-        JSValue::Int(n) => println!("{}", n),
-        JSValue::Float(f) => {
-            if f.is_nan() {
-                println!("NaN");
-            } else if f.is_infinite() {
-                if *f > 0.0 {
-                    println!("Infinity");
-                } else {
-                    println!("-Infinity");
-                }
-            } else if f.fract() == 0.0 {
-                println!("{}", *f as i64);
-            } else {
-                println!("{}", f);
-            }
-        }
-        JSValue::String(str_id) => {
-            if let Some(s) = runtime.interpreter.strings.get(*str_id) {
-                println!("'{}'", s);
-            } else {
-                println!("<invalid string>");
-            }
-        }
-        JSValue::Object(_) => println!("[object Object]"),
-        JSValue::Array(id) => {
-            if let Some(obj) = runtime.interpreter.objects.get(id.into_arena_id()) {
-                if let Some(arr) = obj.as_array() {
-                    let parts: Vec<String> = arr
-                        .elements
-                        .iter()
-                        .map(|v| format_value(v, runtime))
-                        .collect();
-                    println!("[{}]", parts.join(", "));
-                } else {
-                    println!("[object Array]");
-                }
-            } else {
-                println!("[object Array]");
-            }
-        }
-        JSValue::Function(_) | JSValue::Continuation(..) => println!("[Function]"),
-        JSValue::Handler(_) => println!("[Handler]"),
-    }
 }
 
 #[cfg(test)]
@@ -364,37 +370,5 @@ mod cli_tests {
         assert_eq!(parse_size("12Q"), None);
         assert_eq!(parse_size("-5"), None);
         assert_eq!(parse_size("1.5M"), None);
-    }
-}
-
-fn format_value(val: &JSValue, runtime: &Runtime) -> String {
-    match val {
-        JSValue::Unit => "()".to_string(),
-        JSValue::Bool(b) => b.to_string(),
-        JSValue::Int(n) => n.to_string(),
-        JSValue::Float(f) => {
-            if f.is_nan() {
-                "NaN".to_string()
-            } else if f.is_infinite() {
-                if *f > 0.0 {
-                    "Infinity".to_string()
-                } else {
-                    "-Infinity".to_string()
-                }
-            } else {
-                f.to_string()
-            }
-        }
-        JSValue::String(str_id) => {
-            if let Some(s) = runtime.interpreter.strings.get(*str_id) {
-                format!("'{}'", s)
-            } else {
-                "<invalid>".to_string()
-            }
-        }
-        JSValue::Object(_) => "[object Object]".to_string(),
-        JSValue::Array(_) => "[Array]".to_string(),
-        JSValue::Function(_) | JSValue::Continuation(..) => "[Function]".to_string(),
-        JSValue::Handler(_) => "[Handler]".to_string(),
     }
 }

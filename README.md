@@ -3,11 +3,16 @@
 *вузол (vuzol)* is Ukrainian for "knot" or "node".
 
 Vuzol is an effects-first language and durable workflow runtime, written in
-Rust. Its syntax looks like JavaScript, but it is not ECMAScript-compatible.
-Programs do I/O by performing effects, run concurrent work in deterministic
-fibers, and can save their whole execution state and resume it later. The
-[language reference](docs/language-reference.md) lists the supported syntax,
-the semantics, and where Vuzol differs from JavaScript.
+Rust. Programs do I/O by performing effects, run concurrent work in
+deterministic fibers, and can save their whole execution state and resume it
+later. Blocks, functions, closures, and `match` are written as in Rust. The
+[language reference](docs/language-reference.md) describes the syntax and the
+semantics.
+
+Vuzol checks the types and the effects of a program before the first step. A
+program that adds a string to a number, misses a case in a `match`, or performs
+an effect that nothing handles does not start. The effects of a function are part
+of its type, so `fn report(n: i64) / {Print}` can print and do nothing else.
 
 ## CEKH machine
 
@@ -25,75 +30,104 @@ later. Algebraic effects are built on that.
 
 ```bash
 cargo build --bin vuzol
-cargo run --bin vuzol          # REPL
-cargo run --bin vuzol file.js  # Run file
+cargo run --bin vuzol           # REPL
+cargo run --bin vuzol file.vzl  # Run file
+cargo run --bin vuzol -- --check file.vzl  # Check types and effects, run nothing
 ```
 
 The Asteria mission demo uses most of the language and checkpoints itself
 partway through:
 
 ```bash
-cargo run --bin vuzol examples/asteria_mission.js
+cargo run --bin vuzol examples/asteria_mission.vzl
 cargo run --bin vuzol -- --resume asteria-mission.snap
 ```
 
 ## Example
 
-```javascript
+```vuzol
 // Pattern matching
-function fib(n) {
-    return match (n) {
+fn fib(n: i64) -> i64 {
+    match n {
         0 => 0,
         1 => 1,
-        x => fib(x - 1) + fib(x - 2)
+        x => fib(x - 1) + fib(x - 2),
     }
 }
 
 // Algebraic effects
+effect Get() -> i64;
+effect Put(value: i64) -> i64;
+
 handle {
     let x = perform Get!();
     perform Put!(x + 1);
     perform Get!()
 } with {
     Get!(resume) -> resume(42),
-    Put!(value, resume) -> resume(value * 2)
+    Put!(value, resume) -> resume(value * 2),
 }
 ```
 
 ## Errors
 
-Vuzol has no `try`, `catch`, or `throw`. A failure is a value, an effect,
+A mistake in names, types, or effects is reported before the program runs, with
+the place and often a way to fix it:
+
+```vuzol,refused
+let items = 3;
+"items: " + items
+```
+
+```text
+error[E0308]: mismatched types
+ --> <program>:2:13
+  |
+2 | "items: " + items
+  | ---------   ^^^^^ expected `str`, found `i64`
+  | |
+  | expected because of this value
+```
+
+On the command line, `vuzol file.vzl` prints this to stderr and exits with 1.
+`vuzol --check file.vzl` checks a file and runs nothing. From Rust, `rt.eval` and
+`rt.eval_hosted` return `JSError::Rejected`, which has the list of diagnostics as
+data and prints as above. `rt.check` returns the warnings of a program without
+running it.
+
+Vuzol has no exceptions. A failure of a program that runs is a value, an effect,
 or a fault:
 
-- **Expected failures** are values. Return `{err: reason}` and destructure it
-  with `match`. Object patterns are structural. The pattern `{ok}` matches
-  only an object that has an `ok` key, so `{ok}` and `{err}` arms tell
-  success from failure.
+- **Expected failures** are values. Return `Result::Err(reason)` or an enum of
+  your own and take it apart with `match`. A value that may be absent is an
+  `Option`.
 - **Recoverable failures** are effects. Call `perform Fail!(reason)` and let a
   handler decide. The handler can call `resume(fallback)` to continue from
   the `perform`. If it returns without resuming, the handled block stops and
-  the clause's value becomes the block's result. A handler that never resumes
-  behaves like `catch`, but a handler can also resume.
-- **Faults**, such as calling a non-function, passing the wrong number of
-  arguments, reading an unknown name, testing a condition that is not a
-  boolean, adding a string to a number, or performing an unknown effect, kill
-  the fiber. A fault in the root fiber ends the program. A fault in a child
-  fiber comes back as `{err}` to the fiber that joins it.
+  the clause's value becomes the block's result. An effect that returns `!`
+  cannot be resumed, so its clause gets no `resume`.
+- **Faults** end the fiber. They come from a value or a limit, such as an index out
+  of range, a division by zero, or no more fuel. A fault in the root fiber ends
+  the program. A fault in a child fiber comes back as `Result::Err(fault)` to the
+  fiber that joins it.
 
-```javascript
-// Recoverable: handler aborts (never resumes)
+```vuzol
+// Recoverable: the handler's value replaces the block's
+effect Fail(reason: str) -> !;
+
 let r = handle {
     perform Fail!("boom");
     "unreachable"
 } with {
-    Fail!(msg, resume) -> msg
+    Fail!(msg) -> msg,
 };  // r == "boom"
 
 // Fibers: Join returns the fiber's result or its error as a value
-let f = perform Fork!(function() { return 42 });
-match (perform Join!(f)) {
-    {ok} => ok,      // fiber returned: ok == 42
-    {err} => 0       // fiber crashed: err is the reason
+let f = perform Fork!(|| 42);
+match perform Join!(f) {
+    Result::Ok(value) => value,          // fiber returned: value == 42
+    Result::Err(Fault::OutOfFuel) => 0,  // fiber crashed: the fault says why
+    Result::Err(_) => 1,
 }
 ```
 
@@ -103,27 +137,29 @@ A running program, including every suspended fiber, can save itself to a
 self-contained snapshot file. A later process can resume from that file, even
 after the first process has exited:
 
-```javascript
-match (perform Snapshot!("job.snap")) {
-    "saved"    => perform Print!("checkpoint written"),
-    "restored" => perform Print!("welcome back")
+```vuzol,no_run
+match perform Snapshot!("job.snap") {
+    SnapshotState::Saved => perform Print!("checkpoint written"),
+    SnapshotState::Restored => perform Print!("welcome back"),
 }
 ```
 
 ```bash
-vuzol job.js              # runs, writes job.snap at the Snapshot! call
-vuzol --resume job.snap   # resumes inside that call, which returns "restored"
+vuzol job.vzl             # runs, writes job.snap at the Snapshot! call
+vuzol --resume job.snap   # resumes inside that call, which returns SnapshotState::Restored
 ```
 
-The snapshot holds the whole machine state: fibers, heap, continuations, and
-the AST. Resuming does not need the original source file.
+The snapshot holds the whole machine state: fibers, heap, continuations, the
+AST, and the types of everything that later programs can use. Resuming does not
+need the original source file. A snapshot or a replay log from a version of Vuzol
+with another format is refused.
 
 ## Host effects
 
 The Rust program that embeds Vuzol is the host. A script asks the host for
 work the language cannot do, such as a network call, a file read, or a
-person's approval. It does this by performing an effect that the host granted
-with `rt.grant`. When no `handle` block in the script catches that effect,
+person's approval. It does this by performing a `host effect` that the host
+granted with `rt.grant`. When no `handle` block in the script catches that effect,
 the fiber suspends and the host answers it from Rust:
 
 ```rust
@@ -134,7 +170,8 @@ fn main() -> Result<()> {
     rt.grant("AskHuman")?;
 
     let mut outcome = rt.eval_hosted(
-        "let answer = perform AskHuman!(\"Approve the deploy?\");\n\
+        "host effect AskHuman(question: str) -> str;\n\
+         let answer = perform AskHuman!(\"Approve the deploy?\");\n\
          perform Print!(answer);\n\
          answer",
     )?;
@@ -151,8 +188,12 @@ fn main() -> Result<()> {
 }
 ```
 
-- Performing an effect that is neither granted nor handled faults the fiber
-  at the `perform`. A script can reach only the host effects the host granted.
+- A script that needs a host effect which is not granted does not start. That
+  includes the effects of its fibers. The error points at the `perform` or at the
+  `Fork!`. `rt.eval` runs only scripts that need no host effect at all.
+- The runtime checks an answer against the result type that the script declares,
+  down to every field. `rt.resume_with` returns an error for a wrong answer. The
+  script and the replay log never see it, and the call stays pending.
 - Other fibers keep running while one waits on a host call. When the ready
   queue is empty, the runtime returns every pending call together in
   `RunOutcome::Pending`. The host can answer any subset of them, in any
@@ -161,10 +202,12 @@ fn main() -> Result<()> {
   them back. A process can suspend on a tool call and exit. A later process
   restores the snapshot and gets the same pending call.
 - Effect arguments and host answers are `HostValue`s, and `HostValue::Unit`
-  is the unit value `()`. Vuzol has no null. When your data holds a JSON
-  `null`, choose what the script sees: `HostValue::Unit` when the null only
-  means "nothing", or an object without that key, which the script can test
-  with a pattern such as `{value}`.
+  is the unit value `()`. `HostValue::Int` is an `i64` and `HostValue::Float`
+  is an `f64`, and one does not stand in for the other. Vuzol has no null. When
+  your data holds a JSON `null`, send what the declared type has for it, such as
+  `Option::None` as a `HostValue::Enum`.
+- Structs and enums cross as `HostValue::Struct` and `HostValue::Enum`, with the
+  names of their type, variant, and fields as text.
 
 `cargo run --example host_effect` runs this loop end to end.
 
@@ -230,11 +273,11 @@ Replay does not write snapshot files, so `Snapshot!` does nothing during
 replay. `Print!` still prints, because the printed output is part of the
 audit trail.
 
-Replay feeds recorded answers to the script without checking them. An edited
-answer is caught later, when it changes a checked argument or the final
-result. Replay does not catch it at the event where it was recorded.
+Replay checks the type of each recorded answer, and an answer of another type ends
+it with an error. An edited answer of the right type is caught later, when it
+changes a checked argument or the final result.
 
-From the command line, record with `vuzol --record run.vlog script.js` and
+From the command line, record with `vuzol --record run.vlog script.vzl` and
 replay with `vuzol --replay run.vlog`.
 
 ## Fuel
@@ -245,7 +288,7 @@ looping forever. Use a budget for scripts you do not trust or that may never
 finish.
 
 ```bash
-vuzol --fuel 100000 script.js   # exits 1: "out of fuel after N steps"
+vuzol --fuel 100000 script.vzl   # exits 1: "out of fuel after N steps"
 ```
 
 `rt.set_fuel(Some(n))` works only on a fresh runtime, because the budget is
@@ -254,16 +297,17 @@ part of the run's identity. It applies to plain runs and recorded runs.
 header.
 
 A fork can move part of the parent's fuel into its own budget with
-`perform Fork!(f, { fuel: n })`. When that child runs out, the parent's
-budget is unaffected, and joining the child returns `{err: "out_of_fuel"}`.
+`perform ForkWith!(f, ForkOptions { fuel: Option::Some(n) })`. When that child
+runs out, the parent's budget is unaffected, and joining the child returns
+`Result::Err(Fault::OutOfFuel)`.
 
 When the root budget runs out, the host gets
 `RunOutcome::OutOfFuel { spent }`. It can call `rt.add_fuel(amount)` and
 then continue the run. Recorded logs store the fuel settings, so replay uses
 the same budget without a flag.
 
-On the command line, use `vuzol --fuel N script.js` or
-`vuzol --fuel N --record run.vlog script.js`. Flags can appear in any order.
+On the command line, use `vuzol --fuel N script.vzl` or
+`vuzol --fuel N --record run.vlog script.vzl`. Flags can appear in any order.
 
 The scheduler preempts a fiber after a quantum of 10,000 steps, whether or
 not a budget is set. That way one looping fiber cannot starve the other fibers
@@ -282,7 +326,7 @@ bytes are the runtime's estimate of heap cost, not the process RSS. A script
 that leaks or allocates too much pauses instead of growing without limit.
 
 ```bash
-vuzol --memory 64M script.js   # exits 1: "out of memory: N live logical bytes exceeds limit 67108864"
+vuzol --memory 64M script.vzl   # exits 1: "out of memory: N live logical bytes exceeds limit 67108864"
 ```
 
 `rt.set_memory_limit(Some(n))` follows the same rules as fuel. It works only
@@ -300,8 +344,8 @@ be higher than the current one.
 The limit is soft. The runtime checks it between steps, so one step can exceed
 the limit by at most the memory that step allocates.
 
-On the command line, use `vuzol --memory N script.js` or
-`vuzol --memory N --record run.vlog script.js`. Flags can appear in any
+On the command line, use `vuzol --memory N script.vzl` or
+`vuzol --memory N --record run.vlog script.vzl`. Flags can appear in any
 order. `N` takes an optional `K`, `M`, or `G` suffix, as in `64M`.
 
 ## License

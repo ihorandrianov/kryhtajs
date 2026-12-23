@@ -91,6 +91,11 @@ impl StringPool {
         id
     }
 
+    /// The id of a text that is in the pool.
+    pub fn find(&self, text: &str) -> Option<StrId> {
+        self.intern_map.get(text).copied()
+    }
+
     pub fn get(&self, id: StrId) -> Option<&str> {
         if self.free.get(id.index()).copied().unwrap_or(false) {
             return None;
