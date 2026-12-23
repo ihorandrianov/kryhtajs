@@ -5,7 +5,7 @@ use std::fmt;
 use crate::error::{JSError, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Arity {
+pub enum Arity {
     Exactly(usize),
     Variadic,
 }

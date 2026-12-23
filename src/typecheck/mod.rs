@@ -113,7 +113,7 @@ impl Session {
     pub fn new(strings: &mut StringPool) -> Self {
         let mut session = Self {
             declarations: Declarations::default(),
-            types: TypeTable::without_prelude(),
+            types: TypeTable::without_prelude(strings),
             effects: HashMap::new(),
             globals: HashMap::new(),
             unnamed: strings.intern("_"),

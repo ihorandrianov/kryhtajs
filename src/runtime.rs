@@ -34,7 +34,7 @@ pub enum FiberStatus {
     Failed(JSError),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinEffect {
     Print,
     Fork,
@@ -45,6 +45,26 @@ pub enum BuiltinEffect {
 }
 
 impl BuiltinEffect {
+    pub const ALL: [BuiltinEffect; 6] = [
+        BuiltinEffect::Print,
+        BuiltinEffect::Fork,
+        BuiltinEffect::ForkWith,
+        BuiltinEffect::Join,
+        BuiltinEffect::Gc,
+        BuiltinEffect::Snapshot,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BuiltinEffect::Print => "Print",
+            BuiltinEffect::Fork => "Fork",
+            BuiltinEffect::ForkWith => "ForkWith",
+            BuiltinEffect::Join => "Join",
+            BuiltinEffect::Gc => "Gc",
+            BuiltinEffect::Snapshot => "Snapshot",
+        }
+    }
+
     pub(crate) fn arity(self) -> Arity {
         match self {
             BuiltinEffect::Print => Arity::Variadic,
@@ -125,18 +145,10 @@ pub struct Runtime {
 impl Runtime {
     /// The builtin effect names every runtime understands out of the box.
     pub(crate) fn builtin_effects(strings: &mut StringPool) -> HashMap<StrId, EffectKind> {
-        use BuiltinEffect::*;
-        [
-            ("Print", Print),
-            ("Fork", Fork),
-            ("ForkWith", ForkWith),
-            ("Join", Join),
-            ("Gc", Gc),
-            ("Snapshot", Snapshot),
-        ]
-        .into_iter()
-        .map(|(name, b)| (strings.intern(name), EffectKind::Builtin(b)))
-        .collect()
+        BuiltinEffect::ALL
+            .into_iter()
+            .map(|effect| (strings.intern(effect.name()), EffectKind::Builtin(effect)))
+            .collect()
     }
 
     pub fn new() -> Self {
@@ -383,11 +395,11 @@ impl Runtime {
         let first_error = declared
             .errors
             .iter()
-            .min_by_key(|error| error.name.span.start);
+            .min_by_key(|error| error.span().start);
         if let Some(error) = first_error {
             return Err(JSError::syntax(
                 error.message(&program.strings),
-                LineCol::of(source, error.name.span.start),
+                LineCol::of(source, error.span().start),
             ));
         }
         self.interpreter.strings = program.strings;
@@ -885,9 +897,6 @@ impl Runtime {
 
         match self.effects.get(&effect).copied() {
             Some(EffectKind::Builtin(b)) => {
-                b.arity().check(args.len(), || {
-                    format!("`{}!`", self.interpreter.strings.get(effect).unwrap_or("?"))
-                })?;
                 match b {
                     BuiltinEffect::Print => self.handle_print(args),
                     BuiltinEffect::Fork => {

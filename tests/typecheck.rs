@@ -1568,11 +1568,11 @@ mod declarations {
         }
         rejects(
             "enum _ { A }",
-            &["E0410 ‹_› `_` cannot name a type, a variant or a field"],
+            &["E0410 ‹_› `_` cannot name a type, an effect, a variant or a field"],
         );
         rejects(
             "enum E { _ }",
-            &["E0410 ‹_› `_` cannot name a type, a variant or a field"],
+            &["E0410 ‹_› `_` cannot name a type, an effect, a variant or a field"],
         );
     }
 

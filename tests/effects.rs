@@ -17,7 +17,6 @@ fn fails(source: &str) -> String {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_clause_of_an_effect_without_an_answer_takes_no_resume() {
     for (source, value) in [
         (
@@ -40,7 +39,7 @@ fn a_clause_of_an_effect_without_an_answer_takes_no_resume() {
         (
             "effect Fail(message: str) -> !;
              let recover = handler { Fail!(message) -> message.len(), return(x) -> x + 1 };
-             handle { 1 } with recover * 10 + handle { perform Fail!(\"no\") } with recover",
+             (handle { 1 } with recover) * 10 + handle { perform Fail!(\"no\") } with recover",
             22,
         ),
     ] {
@@ -58,7 +57,6 @@ fn a_later_program_performs_and_handles_an_effect_of_an_earlier_one() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn performing_an_effect_that_nothing_declares_is_a_fault() {
     let unknown = "unknown effect `Nope`";
     assert_eq!(fails("perform Nope!()"), unknown);
@@ -74,7 +72,6 @@ fn performing_an_effect_that_nothing_declares_is_a_fault() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_perform_gives_the_arguments_that_the_effect_declares() {
     for (source, message) in [
         (
@@ -107,28 +104,27 @@ fn a_perform_gives_the_arguments_that_the_effect_declares() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_program_with_a_wrong_effect_declaration_does_not_load() {
     for (source, message) in [
         (
             "effect A(); effect A();",
-            "Syntax error at 1:20: the effect `A` is already declared",
+            "SyntaxError: the effect `A` is already declared at 1:20",
         ),
         (
             "effect A(); host effect A();",
-            "Syntax error at 1:25: the effect `A` is already declared",
+            "SyntaxError: the effect `A` is already declared at 1:25",
         ),
         (
             "effect Print();",
-            "Syntax error at 1:8: `Print` is a built-in effect",
+            "SyntaxError: `Print` is a built-in effect at 1:8",
         ),
         (
             "host effect Fork();",
-            "Syntax error at 1:13: `Fork` is a built-in effect",
+            "SyntaxError: `Fork` is a built-in effect at 1:13",
         ),
         (
             "host effect Quit() -> !;",
-            "Syntax error at 1:23: the host always answers, so `Quit` cannot return `!`",
+            "SyntaxError: the host always answers, so `Quit` cannot return `!` at 1:23",
         ),
     ] {
         assert_eq!(fails(source), message, "{source}");
@@ -136,7 +132,6 @@ fn a_program_with_a_wrong_effect_declaration_does_not_load() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn an_effect_name_is_taken_for_the_life_of_a_runtime() {
     let mut rt = Runtime::new();
     rt.eval("effect A() -> i64;").unwrap();
@@ -169,7 +164,6 @@ fn types_and_effects_have_names_of_their_own() {
 }
 
 #[test]
-#[ignore = "the next commit"]
 fn a_restored_run_knows_which_effects_have_no_answer() {
     let mut rt = Runtime::new();
     rt.grant("Ask").unwrap();

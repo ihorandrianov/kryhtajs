@@ -613,9 +613,12 @@ The syntax is `perform EffectName!(arguments...)`. The `!` makes effects
 visually distinct from ordinary function calls.
 
 `effect` declares the parameters and the result of an effect, and
-`host effect` declares one that the host answers. Declarations stand at the top
-level of a program. They have no effect at run time, and an effect without a
-declaration still works.
+`host effect` declares one that the host answers. Without a result the effect
+returns `()`. Declarations stand at the top level of a program, and all of it
+sees them. An effect is declared once in the life of a runtime, across
+evaluations, and the names of the [runtime effects](#runtime-effects) are
+taken. A type and an effect can have the same name. Performing an effect that
+nothing declares faults the fiber with `unknown effect`.
 
 A handler clause names the effect arguments followed by its continuation
 parameter, conventionally `resume`. The clause declares one parameter for each
@@ -628,10 +631,29 @@ Not calling `resume` aborts the handled block and makes the clause body's value
 the result of the entire `handle` expression. Calling it more than once runs
 the rest of the block once for each call.
 
+An effect that returns `!` never gets an answer, so its clause has no
+continuation parameter:
+
+```vuzol
+effect Fail(reason: str) -> !;
+
+fn half(n: i64) -> i64 / {Fail} {
+    if n % 2 == 0 { n / 2 } else { perform Fail!("odd") }
+}
+
+let result = handle { half(3) } with { Fail!(reason) -> reason.len() };
+
+result == 3
+```
+
+The host always answers, so a `host effect` cannot return `!`.
+
 A comma ends a clause, unless its body ends in a brace. A handler has at most
 one `return` clause, which transforms normal completion:
 
 ```vuzol
+effect Read() -> i64;
+
 let doubled = handle {
     perform Read!()
 } with {
@@ -645,6 +667,8 @@ doubled
 Handlers can also be first-class values that capture lexical state:
 
 ```vuzol
+effect Read() -> i64;
+
 fn constant_reader(value: i64) -> Handler<i64, i64, {Read}, {}> {
     handler {
         Read!(resume) -> resume(value),
@@ -787,11 +811,14 @@ recovery, fuel, memory, and storage APIs.
 
 ## Host effects
 
-An embedder may grant effect names such as `Fetch`, `AskHuman`, or `CallModel`.
+A program declares what it asks its host for with `host effect`, and an embedder
+grants the names, such as `Fetch`, `AskHuman`, or `CallModel`.
 When an unhandled granted effect reaches the runtime, its fiber blocks and the
 host receives a pending call. Other ready fibers continue.
 
 ```vuzol,no_run
+host effect AskHuman(question: str) -> str;
+
 let approval = perform AskHuman!("Deploy release 42?");
 match approval {
     "approved" => perform Print!("deploying"),

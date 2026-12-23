@@ -28,7 +28,7 @@ use crate::object::{
 use crate::runtime::Outcome;
 use crate::string_pool::{StrId, StringPool};
 use crate::type_table::{
-    FieldMismatch, PayloadShape, RecordId, TypeTable, VariantId, field_slots, prelude,
+    Answer, FieldMismatch, PayloadShape, RecordId, TypeTable, VariantId, field_slots, prelude,
 };
 use crate::types::TypeDefId;
 use crate::value::{JSValue, ObjId, float_text};
@@ -2151,6 +2151,12 @@ impl CEKH {
     }
 
     fn do_perform(&mut self, effect: StrId, args: Vec<JSValue>, ast: &AstArena) -> Result<()> {
+        let Some(declared) = self.types.find_effect(effect).copied() else {
+            return Err(self.name_fault("unknown effect", effect));
+        };
+        let performed = || format!("`{}!`", self.name_text(effect));
+        declared.arity.check(args.len(), performed)?;
+
         let mut k = self.cont;
         loop {
             if let Some(kont) = self.conts.get(k).cloned() {
@@ -2173,13 +2179,18 @@ impl CEKH {
                             continue;
                         };
                         let params = ast.get_param_list(clause.params_start, clause.params_count);
-                        let handler_name =
-                            || format!("`{}!` handler", self.strings.get(effect).unwrap_or("?"));
-                        let Some((&resume_param, arg_params)) = params.split_last() else {
-                            return Err(JSError::Message(format!(
-                                "{} has no resume parameter",
-                                handler_name()
-                            )));
+                        let handler_name = || format!("{} handler", performed());
+                        let (resume_param, arg_params) = match declared.answer {
+                            Answer::Never => (None, params),
+                            Answer::Value => {
+                                let Some((resume, args)) = params.split_last() else {
+                                    return Err(JSError::Message(format!(
+                                        "{} has no resume parameter",
+                                        handler_name()
+                                    )));
+                                };
+                                (Some(*resume), args)
+                            }
                         };
                         Arity::Exactly(arg_params.len()).check(args.len(), handler_name)?;
 
@@ -2188,7 +2199,7 @@ impl CEKH {
                             .iter()
                             .copied()
                             .zip(args)
-                            .chain([(resume_param, resume)])
+                            .chain(resume_param.map(|name| (name, resume)))
                             .collect();
                         let clause_env = self.envs.extend_with(env, bindings);
                         self.env = clause_env;

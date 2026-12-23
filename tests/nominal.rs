@@ -87,7 +87,7 @@ fn a_wrong_declaration_is_refused_where_it_stands() {
         ),
         (
             "struct _ {}",
-            "SyntaxError: `_` cannot name a type, a variant or a field at 1:8",
+            "SyntaxError: `_` cannot name a type, an effect, a variant or a field at 1:8",
         ),
         (
             "struct A { x: i64, x: str }",

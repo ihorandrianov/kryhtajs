@@ -215,13 +215,19 @@ impl<'p> Checker<'p> {
         let message = error.message(self.strings);
         let mut diagnostic = Diagnostic::new(
             match error.problem {
-                Problem::BuiltInName | Problem::Underscore => Code::ReservedName,
-                Problem::DuplicateType | Problem::DuplicateVariant => Code::Redeclaration,
+                Problem::BuiltInName | Problem::Underscore | Problem::BuiltInEffect => {
+                    Code::ReservedName
+                }
+                Problem::DuplicateType | Problem::DuplicateVariant | Problem::DuplicateEffect => {
+                    Code::Redeclaration
+                }
                 Problem::DuplicateField => Code::DuplicateField,
-                Problem::MutablePayload => Code::WrongDeclaration,
+                Problem::MutablePayload | Problem::HostNeverAnswers { .. } => {
+                    Code::WrongDeclaration
+                }
             },
             message.clone(),
-            error.name.span,
+            error.span(),
             message,
         );
         if let Some(first) = error.first {
@@ -236,6 +242,13 @@ impl<'p> Checker<'p> {
                 diagnostic =
                     diagnostic.with_help("put a struct with a `mut` field in the variant instead");
             }
+            Problem::BuiltInEffect | Problem::DuplicateEffect => {
+                diagnostic = diagnostic.with_help("pick another name");
+            }
+            Problem::HostNeverAnswers { .. } => {
+                diagnostic = diagnostic
+                    .with_help("leave out `host` for an effect that the program itself handles");
+            }
             Problem::DuplicateField | Problem::DuplicateVariant => {}
         }
         if error.problem == Problem::DuplicateType && error.first.is_none() {
@@ -245,6 +258,9 @@ impl<'p> Checker<'p> {
             } else {
                 format!("an earlier program already declares `{text}`")
             };
+        }
+        if error.problem == Problem::DuplicateEffect && error.first.is_none() {
+            diagnostic.primary.text = format!("an earlier program already declares `{text}`");
         }
         self.report(diagnostic);
     }

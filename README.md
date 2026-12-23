@@ -56,6 +56,9 @@ fn fib(n: i64) -> i64 {
 }
 
 // Algebraic effects
+effect Get() -> i64;
+effect Put(value: i64) -> i64;
+
 handle {
     let x = perform Get!();
     perform Put!(x + 1);
@@ -76,7 +79,8 @@ Vuzol has no exceptions. A failure is a value, an effect, or a fault:
 - **Recoverable failures** are effects. Call `perform Fail!(reason)` and let a
   handler decide. The handler can call `resume(fallback)` to continue from
   the `perform`. If it returns without resuming, the handled block stops and
-  the clause's value becomes the block's result.
+  the clause's value becomes the block's result. An effect that returns `!`
+  cannot be resumed, so its clause gets no `resume`.
 - **Faults**, such as calling a non-function, passing the wrong number of
   arguments, reading an unknown name, testing a condition that is not a
   boolean, adding a string to a number, or performing an unknown effect, kill
@@ -84,12 +88,14 @@ Vuzol has no exceptions. A failure is a value, an effect, or a fault:
   fiber comes back as `Result::Err(fault)` to the fiber that joins it.
 
 ```vuzol
-// Recoverable: handler aborts (never resumes)
+// Recoverable: the handler's value replaces the block's
+effect Fail(reason: str) -> !;
+
 let r = handle {
     perform Fail!("boom");
     "unreachable"
 } with {
-    Fail!(msg, resume) -> msg,
+    Fail!(msg) -> msg,
 };  // r == "boom"
 
 // Fibers: Join returns the fiber's result or its error as a value
@@ -126,8 +132,8 @@ the AST. Resuming does not need the original source file.
 
 The Rust program that embeds Vuzol is the host. A script asks the host for
 work the language cannot do, such as a network call, a file read, or a
-person's approval. It does this by performing an effect that the host granted
-with `rt.grant`. When no `handle` block in the script catches that effect,
+person's approval. It does this by performing a `host effect` that the host
+granted with `rt.grant`. When no `handle` block in the script catches that effect,
 the fiber suspends and the host answers it from Rust:
 
 ```rust
@@ -138,7 +144,8 @@ fn main() -> Result<()> {
     rt.grant("AskHuman")?;
 
     let mut outcome = rt.eval_hosted(
-        "let answer = perform AskHuman!(\"Approve the deploy?\");\n\
+        "host effect AskHuman(question: str) -> str;\n\
+         let answer = perform AskHuman!(\"Approve the deploy?\");\n\
          perform Print!(answer);\n\
          answer",
     )?;

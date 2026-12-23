@@ -1,16 +1,18 @@
-//! The structs and enums of a program as the machine sees them: names and
-//! shapes, no types.
+//! The structs, enums and effects of a program as the machine sees them: names
+//! and shapes, no types.
 //!
 //! The runtime and the checker both build this table from the declarations of
 //! a parse, so a `TypeDefId` means the same type to both.
 
 use std::collections::HashMap;
 
+use crate::arity::Arity;
 use crate::error::FaultKind;
 use crate::parser::{ParsedProgram, Parser};
+use crate::runtime::BuiltinEffect;
 use crate::span::Span;
 use crate::string_pool::{StrId, StringPool};
-use crate::surface::{Declaration, FieldDecl, Name, Payload, Surface};
+use crate::surface::{Declaration, EffectDecl, FieldDecl, Name, Payload, Surface, TypeKind};
 use crate::types::{TypeDefId, VariantIndex};
 
 /// The types that every program has. `prelude` names their places.
@@ -161,6 +163,21 @@ impl PayloadShape {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclaredEffect {
+    pub name: StrId,
+    pub arity: Arity,
+    pub answer: Answer,
+}
+
+/// What a `perform` of an effect gets back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Value,
+    /// Nothing: the effect returns `!`. A clause for it has no `resume`.
+    Never,
+}
+
 /// Why a declaration, or a part of it, was left out of the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
@@ -172,6 +189,12 @@ pub enum Problem {
     DuplicateField,
     DuplicateVariant,
     MutablePayload,
+    BuiltInEffect,
+    DuplicateEffect,
+    /// A `host effect` with the result `!`, which stands at `result`.
+    HostNeverAnswers {
+        result: Span,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,16 +206,31 @@ pub struct DeclarationError {
 }
 
 impl DeclarationError {
+    /// The place that is wrong.
+    pub fn span(&self) -> Span {
+        match self.problem {
+            Problem::HostNeverAnswers { result } => result,
+            _ => self.name.span,
+        }
+    }
+
     pub fn message(&self, strings: &StringPool) -> String {
         let name = strings.get(self.name.id).unwrap_or("?");
         match self.problem {
             Problem::BuiltInName => format!("`{name}` is a built-in name"),
-            Problem::Underscore => "`_` cannot name a type, a variant or a field".to_string(),
+            Problem::Underscore => {
+                "`_` cannot name a type, an effect, a variant or a field".to_string()
+            }
             Problem::DuplicateType => format!("the type `{name}` is already declared"),
             Problem::DuplicateField => format!("the field `{name}` is already declared"),
             Problem::DuplicateVariant => format!("the variant `{name}` is already declared"),
             Problem::MutablePayload => {
                 format!("the field `{name}` of an enum variant cannot be `mut`")
+            }
+            Problem::BuiltInEffect => format!("`{name}` is a built-in effect"),
+            Problem::DuplicateEffect => format!("the effect `{name}` is already declared"),
+            Problem::HostNeverAnswers { .. } => {
+                format!("the host always answers, so `{name}` cannot return `!`")
             }
         }
     }
@@ -202,6 +240,7 @@ impl DeclarationError {
 pub struct Declared<'a> {
     /// The types that are in the table now, in source order.
     pub types: Vec<(TypeDefId, &'a Declaration)>,
+    pub effects: Vec<&'a EffectDecl>,
     pub errors: Vec<DeclarationError>,
 }
 
@@ -209,6 +248,10 @@ pub struct Declared<'a> {
 pub struct TypeTable {
     types: Vec<DeclaredType>,
     by_name: HashMap<StrId, TypeDefId>,
+    /// The built-in effects and then those that programs declared.
+    effects: Vec<DeclaredEffect>,
+    /// The place of each effect in `effects`.
+    effects_by_name: HashMap<StrId, usize>,
 }
 
 pub(crate) fn is_built_in(name: &str) -> bool {
@@ -225,8 +268,8 @@ pub(crate) fn parse_prelude(strings: StringPool) -> ParsedProgram {
 
 impl TypeTable {
     pub fn with_prelude(strings: &mut StringPool) -> Self {
+        let mut table = Self::without_prelude(strings);
         let program = parse_prelude(std::mem::replace(strings, StringPool::new()));
-        let mut table = Self::without_prelude();
         let declared = table.declare(&program.strings, &program.surface);
         debug_assert!(declared.errors.is_empty(), "{:?}", declared.errors);
         debug_assert_eq!(table.types.len(), prelude::COUNT);
@@ -234,21 +277,32 @@ impl TypeTable {
         table
     }
 
-    /// For a caller that declares the prelude from its own parse of it.
-    pub(crate) fn without_prelude() -> Self {
+    /// For a caller that declares the prelude from its own parse of it. The
+    /// built-in effects are there already.
+    pub(crate) fn without_prelude(strings: &mut StringPool) -> Self {
+        let effects = BuiltinEffect::ALL.map(|effect| DeclaredEffect {
+            name: strings.intern(effect.name()),
+            arity: effect.arity(),
+            answer: Answer::Value,
+        });
+        let places = effects.iter().enumerate();
         Self {
             types: Vec::new(),
             by_name: HashMap::new(),
+            effects_by_name: places.map(|(place, effect)| (effect.name, place)).collect(),
+            effects: effects.into(),
         }
     }
 
-    /// Adds the structs and enums of one parse. A declaration with an error
+    /// Adds the structs, enums and effects of one parse. A declaration with an error
     /// goes in without its wrong parts, so that a checker can go on. A runtime
     /// must drop the table when there is any error.
     pub fn declare<'a>(&mut self, strings: &StringPool, surface: &'a Surface) -> Declared<'a> {
         let mut types = Vec::new();
+        let mut effects = Vec::new();
         let mut errors = Vec::new();
         let mut spans: HashMap<StrId, Span> = HashMap::new();
+        let mut effect_spans: HashMap<StrId, Span> = HashMap::new();
         for (_, declaration) in surface.declarations() {
             let (name, shape) = match declaration {
                 Declaration::Struct(decl) => {
@@ -279,7 +333,21 @@ impl TypeTable {
                     }
                     (decl.name, Shape::Enum(variants))
                 }
-                Declaration::Effect(_) => continue,
+                Declaration::Effect(decl) => {
+                    let name = decl.name;
+                    match self.declare_effect(strings, decl) {
+                        Ok(()) => {
+                            effect_spans.insert(name.id, name.span);
+                            effects.push(decl);
+                        }
+                        Err(problem) => errors.push(DeclarationError {
+                            problem,
+                            name,
+                            first: effect_spans.get(&name.id).copied(),
+                        }),
+                    }
+                    continue;
+                }
             };
             match self.insert(
                 strings,
@@ -299,7 +367,60 @@ impl TypeTable {
                 }),
             }
         }
-        Declared { types, errors }
+        Declared {
+            types,
+            effects,
+            errors,
+        }
+    }
+
+    fn declare_effect(&mut self, strings: &StringPool, decl: &EffectDecl) -> Result<(), Problem> {
+        let answer = match &decl.ret {
+            Some(ty) if ty.kind == TypeKind::Never => {
+                if decl.is_host {
+                    return Err(Problem::HostNeverAnswers { result: ty.span });
+                }
+                Answer::Never
+            }
+            _ => Answer::Value,
+        };
+        self.insert_effect(
+            strings,
+            DeclaredEffect {
+                name: decl.name.id,
+                arity: Arity::Exactly(decl.params.len()),
+                answer,
+            },
+        )
+    }
+
+    /// Adds an effect under a name that is still free.
+    pub(crate) fn insert_effect(
+        &mut self,
+        strings: &StringPool,
+        effect: DeclaredEffect,
+    ) -> Result<(), Problem> {
+        if strings.get(effect.name) == Some("_") {
+            return Err(Problem::Underscore);
+        }
+        match self.effects_by_name.get(&effect.name) {
+            Some(place) if *place < BuiltinEffect::ALL.len() => Err(Problem::BuiltInEffect),
+            Some(_) => Err(Problem::DuplicateEffect),
+            None => {
+                self.effects_by_name.insert(effect.name, self.effects.len());
+                self.effects.push(effect);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn find_effect(&self, name: StrId) -> Option<&DeclaredEffect> {
+        self.effects.get(*self.effects_by_name.get(&name)?)
+    }
+
+    /// The effects that programs declared, without the built-in ones.
+    pub fn user_effects(&self) -> &[DeclaredEffect] {
+        &self.effects[BuiltinEffect::ALL.len()..]
     }
 
     /// Adds a type under a name that is still free. Names inside `shape` are
@@ -392,7 +513,8 @@ impl TypeTable {
 
     /// Every name the table holds. Nothing else keeps them alive.
     pub(crate) fn names(&self) -> impl Iterator<Item = StrId> + '_ {
-        self.types.iter().flat_map(|declared| {
+        let effects = self.effects.iter().map(|effect| effect.name);
+        effects.chain(self.types.iter().flat_map(|declared| {
             let mut names = vec![declared.name];
             match &declared.shape {
                 Shape::Struct(fields) => names.extend(fields.iter().map(|field| field.name)),
@@ -406,7 +528,7 @@ impl TypeTable {
                 }
             }
             names
-        })
+        }))
     }
 }
 

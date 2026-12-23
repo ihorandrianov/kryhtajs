@@ -9,6 +9,7 @@ use crate::ast::{
     AstArena, BinaryOp, Block, EffectClause, Expr, ExprId, MatchArm, Pattern, PatternField, PatternId,
     PropEntry, Stmt, StmtId, UnaryOp,
 };
+use crate::arity::Arity;
 use crate::builtins::Method;
 use crate::cekh::{CEKH, Control};
 use crate::cont::{Callee, ContArena, Kont, SequenceKind};
@@ -26,7 +27,8 @@ use crate::object::{
 use crate::runtime::{BuiltinEffect, EffectKind, Fiber, FiberId, FiberStatus, Runtime};
 use crate::string_pool::{StrId, StringPool};
 use crate::type_table::{
-    DeclaredType, FieldShape, PayloadShape, RecordId, Shape, TypeTable, VariantId, VariantShape,
+    Answer, DeclaredEffect, DeclaredType, FieldShape, PayloadShape, RecordId, Shape, TypeTable,
+    VariantId, VariantShape,
 };
 use crate::types::{TypeDefId, VariantIndex};
 use crate::value::{JSValue, ObjId};
@@ -886,6 +888,19 @@ fn read_strings(r: &mut ByteReader) -> Result<StringPool> {
 /// that programs declared are written.
 fn write_types(w: &mut ByteWriter, types: &TypeTable) {
     write_type_list(w, types.user_types());
+    write_effect_list(w, types.user_effects());
+}
+
+fn write_effect_list(w: &mut ByteWriter, effects: &[DeclaredEffect]) {
+    w.u32(effects.len() as u32);
+    for effect in effects {
+        let Arity::Exactly(params) = effect.arity else {
+            unreachable!("only a built-in effect takes any number of arguments");
+        };
+        w.u32(effect.name.0);
+        w.u32(params as u32);
+        w.bool_(effect.answer == Answer::Value);
+    }
 }
 
 fn write_type_list(w: &mut ByteWriter, types: &[DeclaredType]) {
@@ -933,7 +948,7 @@ fn write_payload_shape(w: &mut ByteWriter, payload: &PayloadShape) {
 fn read_types(r: &mut ByteReader, strings: &mut StringPool) -> Result<TypeTable> {
     let mut types = TypeTable::with_prelude(strings);
     for _ in 0..r.u32()? {
-        let name = read_type_name(r, strings)?;
+        let name = read_declared_name(r, strings)?;
         let shape = match r.u8()? {
             0 => Shape::Struct(read_shape_list(r, strings, |r| r.bool_(), |name, mutable| {
                 FieldShape { name, mutable }
@@ -955,6 +970,23 @@ fn read_types(r: &mut ByteReader, strings: &mut StringPool) -> Result<TypeTable>
             .map_err(|problem| {
                 JSError::Message(format!("snapshot: bad declared type name: {problem:?}"))
             })?;
+    }
+    for _ in 0..r.u32()? {
+        let name = read_declared_name(r, strings)?;
+        let arity = Arity::Exactly(r.u32()? as usize);
+        let answer = if r.bool_()? {
+            Answer::Value
+        } else {
+            Answer::Never
+        };
+        let effect = DeclaredEffect {
+            name,
+            arity,
+            answer,
+        };
+        types.insert_effect(strings, effect).map_err(|problem| {
+            JSError::Message(format!("snapshot: bad declared effect name: {problem:?}"))
+        })?;
     }
     Ok(types)
 }
@@ -991,7 +1023,7 @@ fn read_shape_list<T, U>(
     let mut seen = HashSet::with_capacity(n.min(1 << 16));
     let mut entries = Vec::with_capacity(n.min(1 << 16));
     for _ in 0..n {
-        let name = read_type_name(r, strings)?;
+        let name = read_declared_name(r, strings)?;
         if !seen.insert(name) {
             return Err(JSError::Message(
                 "snapshot: a declared type repeats a name".to_string(),
@@ -1002,11 +1034,11 @@ fn read_shape_list<T, U>(
     Ok(entries)
 }
 
-fn read_type_name(r: &mut ByteReader, strings: &StringPool) -> Result<StrId> {
+fn read_declared_name(r: &mut ByteReader, strings: &StringPool) -> Result<StrId> {
     let name = StrId(r.u32()?);
     if strings.get(name).is_none() {
         return Err(JSError::Message(
-            "snapshot: a declared type names a missing string".to_string(),
+            "snapshot: a declaration names a missing string".to_string(),
         ));
     }
     Ok(name)
@@ -2316,7 +2348,7 @@ fn read_ast(r: &mut ByteReader) -> Result<AstArena> {
 // Legacy wire identifier retained so snapshots created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub const MAGIC: &[u8; 4] = b"KRHT";
-pub const VERSION: u8 = 15;
+pub const VERSION: u8 = 16;
 
 fn write_arena<T>(w: &mut ByteWriter, arena: &Arena<T>, write_elem: fn(&mut ByteWriter, &T)) {
     let slots = arena.slots();
@@ -3667,6 +3699,28 @@ mod tests {
         ] {
             let mut w = ByteWriter::new();
             write_type_list(&mut w, &types);
+            let bytes = w.finish();
+            let error = read_types(&mut ByteReader::new(&bytes), &mut strings).unwrap_err();
+            assert!(error.to_string().contains(expected), "{expected}: {error}");
+        }
+
+        let print = strings.intern("Print");
+        for (names, expected) in [
+            (vec![missing], "names a missing string"),
+            (vec![a, a], "DuplicateEffect"),
+            (vec![print], "BuiltInEffect"),
+        ] {
+            let effects: Vec<_> = names
+                .into_iter()
+                .map(|name| DeclaredEffect {
+                    name,
+                    arity: Arity::Exactly(1),
+                    answer: Answer::Value,
+                })
+                .collect();
+            let mut w = ByteWriter::new();
+            write_type_list(&mut w, &[]);
+            write_effect_list(&mut w, &effects);
             let bytes = w.finish();
             let error = read_types(&mut ByteReader::new(&bytes), &mut strings).unwrap_err();
             assert!(error.to_string().contains(expected), "{expected}: {error}");
