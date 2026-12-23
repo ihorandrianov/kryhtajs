@@ -9,10 +9,10 @@ later. Blocks, functions, closures, and `match` are written as in Rust. The
 [language reference](docs/language-reference.md) describes the syntax and the
 semantics.
 
-`vuzol --check file.vzl` checks types and effects without running the program.
-It prints each mistake with its source line and exits with 1, or exits with 0
-if there is none. It does not cover fibers yet, and a normal run does not use
-it.
+Vuzol checks the types and the effects of a program before the first step. A
+program that adds a string to a number, misses a case in a `match`, or performs
+an effect that nothing handles does not start. The effects of a function are part
+of its type, so `fn report(n: i64) / {Print}` can print and do nothing else.
 
 ## CEKH machine
 
@@ -71,7 +71,32 @@ handle {
 
 ## Errors
 
-Vuzol has no exceptions. A failure is a value, an effect, or a fault:
+A mistake in names, types, or effects is reported before the program runs, with
+the place and often a way to fix it:
+
+```vuzol,refused
+let items = 3;
+"items: " + items
+```
+
+```text
+error[E0308]: mismatched types
+ --> <program>:2:13
+  |
+2 | "items: " + items
+  | ---------   ^^^^^ expected `str`, found `i64`
+  | |
+  | expected because of this value
+```
+
+On the command line, `vuzol file.vzl` prints this to stderr and exits with 1.
+`vuzol --check file.vzl` checks a file and runs nothing. From Rust, `rt.eval` and
+`rt.eval_hosted` return `JSError::Rejected`, which has the list of diagnostics as
+data and prints as above. `rt.check` returns the warnings of a program without
+running it.
+
+Vuzol has no exceptions. A failure of a program that runs is a value, an effect,
+or a fault:
 
 - **Expected failures** are values. Return `Result::Err(reason)` or an enum of
   your own and take it apart with `match`. A value that may be absent is an
@@ -81,11 +106,10 @@ Vuzol has no exceptions. A failure is a value, an effect, or a fault:
   the `perform`. If it returns without resuming, the handled block stops and
   the clause's value becomes the block's result. An effect that returns `!`
   cannot be resumed, so its clause gets no `resume`.
-- **Faults**, such as calling a non-function, passing the wrong number of
-  arguments, reading an unknown name, testing a condition that is not a
-  boolean, adding a string to a number, or performing an unknown effect, kill
-  the fiber. A fault in the root fiber ends the program. A fault in a child
-  fiber comes back as `Result::Err(fault)` to the fiber that joins it.
+- **Faults** end the fiber. They come from a value or a limit, such as an index out
+  of range, a division by zero, or no more fuel. A fault in the root fiber ends
+  the program. A fault in a child fiber comes back as `Result::Err(fault)` to the
+  fiber that joins it.
 
 ```vuzol
 // Recoverable: the handler's value replaces the block's
@@ -113,7 +137,7 @@ A running program, including every suspended fiber, can save itself to a
 self-contained snapshot file. A later process can resume from that file, even
 after the first process has exited:
 
-```vuzol
+```vuzol,no_run
 match perform Snapshot!("job.snap") {
     SnapshotState::Saved => perform Print!("checkpoint written"),
     SnapshotState::Restored => perform Print!("welcome back"),
@@ -125,8 +149,10 @@ vuzol job.vzl             # runs, writes job.snap at the Snapshot! call
 vuzol --resume job.snap   # resumes inside that call, which returns SnapshotState::Restored
 ```
 
-The snapshot holds the whole machine state: fibers, heap, continuations, and
-the AST. Resuming does not need the original source file.
+The snapshot holds the whole machine state: fibers, heap, continuations, the
+AST, and the types of everything that later programs can use. Resuming does not
+need the original source file. A snapshot or a replay log from a version of Vuzol
+with another format is refused.
 
 ## Host effects
 
@@ -162,8 +188,12 @@ fn main() -> Result<()> {
 }
 ```
 
-- Performing an effect that is neither granted nor handled faults the fiber
-  at the `perform`. A script can reach only the host effects the host granted.
+- A script that needs a host effect which is not granted does not start. That
+  includes the effects of its fibers. The error points at the `perform` or at the
+  `Fork!`. `rt.eval` runs only scripts that need no host effect at all.
+- The runtime checks an answer against the result type that the script declares,
+  down to every field. `rt.resume_with` returns an error for a wrong answer. The
+  script and the replay log never see it, and the call stays pending.
 - Other fibers keep running while one waits on a host call. When the ready
   queue is empty, the runtime returns every pending call together in
   `RunOutcome::Pending`. The host can answer any subset of them, in any
@@ -173,14 +203,11 @@ fn main() -> Result<()> {
   restores the snapshot and gets the same pending call.
 - Effect arguments and host answers are `HostValue`s, and `HostValue::Unit`
   is the unit value `()`. `HostValue::Int` is an `i64` and `HostValue::Float`
-  is an `f64`, and the script sees the kind you send. Vuzol has no null. When
-  your data holds a JSON `null`, choose what the script sees:
-  `HostValue::Unit` when the null only means "nothing", or `Option::None` as a
-  `HostValue::Enum` when the value is absent.
+  is an `f64`, and one does not stand in for the other. Vuzol has no null. When
+  your data holds a JSON `null`, send what the declared type has for it, such as
+  `Option::None` as a `HostValue::Enum`.
 - Structs and enums cross as `HostValue::Struct` and `HostValue::Enum`, with the
-  names of their type, variant, and fields as text. `rt.resume_with` returns an
-  error when an answer names something that the script does not declare, and the
-  call stays pending.
+  names of their type, variant, and fields as text.
 
 `cargo run --example host_effect` runs this loop end to end.
 
@@ -246,9 +273,9 @@ Replay does not write snapshot files, so `Snapshot!` does nothing during
 replay. `Print!` still prints, because the printed output is part of the
 audit trail.
 
-Replay feeds recorded answers to the script without checking them. An edited
-answer is caught later, when it changes a checked argument or the final
-result. Replay does not catch it at the event where it was recorded.
+Replay checks the type of each recorded answer, and an answer of another type ends
+it with an error. An edited answer of the right type is caught later, when it
+changes a checked argument or the final result.
 
 From the command line, record with `vuzol --record run.vlog script.vzl` and
 replay with `vuzol --replay run.vlog`.

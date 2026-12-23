@@ -16,10 +16,8 @@ the embedding host.
 A source file ends in `.vzl` by convention. The CLI runs a file with any
 name.
 
-`vuzol --check file.vzl` checks types, `mut`, and effects without running the
-program. It prints each mistake to stderr and exits with 1, or exits with 0 if
-there is none. A normal run does not check first and finds a mistake only when
-it gets there. See [Types](#types).
+Vuzol checks the types and the effects of a program before it runs. A program
+with a mistake does not start. See [Checking](#checking).
 
 ## First program
 
@@ -38,6 +36,52 @@ factorial(6)
 
 A program is a block without its braces, so its value is the value of its last
 expression. The CLI prints that value unless it is `()`, the unit value.
+
+## Checking
+
+Every program is checked before its first step. The check covers names, types,
+`mut`, effects, and whether each `match` covers every value. In this program the
+mistake is in the last line, and the `Print!` before it does not run either:
+
+```vuzol,refused
+let scores = [81, 82];
+perform Print!("first:", scores[0]);
+"total: " + scores[1]
+```
+
+```text
+error[E0308]: mismatched types
+ --> <program>:3:13
+  |
+3 | "total: " + scores[1]
+  | ---------   ^^^^^^^^^ expected `str`, found `i64`
+  | |
+  | expected because of this value
+```
+
+An error has a code, the place of the mistake, and often other places and a
+`help` line. All mistakes are reported together, and the first 50 are printed. A
+syntax error is reported alone, because nothing after it can be read.
+
+A warning does not stop a program. The only one is `W0001`, for an arm of a
+`match` that no value reaches. The CLI prints warnings to stderr.
+
+A program that passes the check never faults for a value of the wrong type, an
+unknown name, or an effect that nothing handles. It can still fault for what a
+value is, such as an index out of range. See [Failure model](#failure-model).
+
+`vuzol --check file.vzl` checks a file and runs nothing. It exits with 1 if there
+is a mistake and with 0 if there is none. It does not report the host effects
+that a program needs, because they depend on the host.
+
+### Limits
+
+The check refuses a program that is too large to check:
+
+- Source nests at most 100 levels deep. This is a syntax error.
+- A type has at most 1000 parts and nests at most 100 levels deep. `==` takes a
+  type with at most 10,000 different parts. A `match` must not take too many steps
+  to check. These have the code `E0275`.
 
 ## Source text
 
@@ -92,23 +136,91 @@ The value kinds are:
 - enums
 - functions
 - handlers
-- continuations, which effect clauses receive
+- fibers, which `Fork!` returns
 
-No value is truthy or falsy. A condition must be `true` or `false`, and any
-other value faults the fiber. For example, `if 1 {}` faults with
-`condition must be a boolean, got i64`. Operators never convert a value to
-another kind.
+A handler clause also gets a `resume`, which is a function.
 
-`i64` and `f64` are separate kinds, and a number never changes kind by
-itself. `1 + 1.0` faults with `cannot add i64 and f64`, and `1 == 1.0` faults
-with `cannot compare i64 with f64`. A cast converts explicitly, as in
-`1 as f64 + 1.0`. An array index, a range bound, fuel, and a `Join!`
-fiber id must be an `i64`, so `scores[2.0]` faults.
+No value is truthy or falsy. A condition is a `bool`, so `if 1 {}` is an error.
+Operators never convert a value to another type.
+
+`i64` and `f64` are separate types, and a number never changes its type by
+itself. `1 + 1.0` and `1 == 1.0` are errors. A cast converts explicitly, as in
+`1 as f64 + 1.0`. An array index, a range bound, and an amount of fuel are
+`i64`, so `scores[2.0]` is an error.
 
 `()` is the only unit value. A block without a last expression, `return`
 without a value, a loop, `Print!`, and `Gc!` produce it. Nothing produces `()`
 to stand for a missing value. Reading an index out of range faults, and
 `Option::None` stands for a value that may be absent.
+
+## Types
+
+A type is one of:
+
+- `i64`, `f64`, `bool`, `str`, or a type parameter
+- `()`, the unit type, and `!`, the type of an expression that never has a
+  value, such as `return`
+- a tuple type such as `(i64, str)` or `(i64,)`
+- `Vec<T>`, an array, and `Map<K, V>`, a map
+- a struct or an enum, such as `Route` or `Option<Route>`
+- a function type such as `fn(i64, str) -> bool / {Print}`
+- `Handler<In, Out, {Handled}, Residual>`, the type of a handler that takes
+  the value `In` of a block, makes an `Out` of it, handles the effects
+  `{Handled}`, and leaves the effects `Residual`
+- `Fiber<T>`, a fiber whose function returns a `T`
+
+What follows the `/` is an [effect row](#effect-rows).
+
+### Where to write a type
+
+A `fn` states the type of each parameter and of its result, and an `effect`, a
+`struct`, and an `enum` state theirs. A `fn` without a result type returns `()`.
+
+A `let` and a closure can leave types out. The check finds them from how the
+values are used. These places need a type because nothing else decides it:
+
+- An empty `[]` or `Map::new()` that nothing fills, as in
+  `let names: Vec<str> = [];`.
+- A parameter of a closure that the closure adds, compares, or takes apart, when
+  only a later call shows its type. `let add = |a, b| a + b;` is an error, and
+  `let add = |a: i64, b: i64| a + b;` is not.
+- A function value inside of a call of a generic function or of a `Fork!`, when
+  its type must list more effects than the function performs. The type that a
+  `let` states does not reach the inside of such a call.
+
+Here the closure says what it returns, because `|| 1` alone is a `fn() -> i64`:
+
+```vuzol
+let step: Fiber<fn() -> i64 / {Print}> =
+    perform Fork!(|| -> (fn() -> i64 / {Print}) { || 1 });
+
+match perform Join!(step) {
+    Result::Ok(run) => run(),
+    Result::Err(_) => 0,
+}
+```
+
+### Type parameters
+
+A function can have type parameters and effect parameters:
+
+```vuzol
+fn twice<T, effect E>(value: T, f: fn(T) -> T / E) -> T / E {
+    f(f(value))
+}
+
+let limit: i64 = 40;
+twice(limit, |n| n + 1)
+```
+
+A `struct` and an `enum` can have type parameters, and no effect parameters. The
+body of a generic function knows nothing about a `T`, so it cannot add, compare,
+or use one as the key of a `Map`.
+
+A `let` can be generic too. After `let none = Option::None;` the name can be used
+as an `Option<i64>` and as an `Option<str>`. The same holds for a closure such as
+`|x| x`. A struct with a `mut` field, an array, and a map have one type
+everywhere, because one use can write what another reads.
 
 ## Blocks and statements
 
@@ -156,10 +268,10 @@ total + named
 
 - `let` creates a binding and requires an initializer, so `let x;` is a
   syntax error. It binds one name.
-- `let mut` marks a binding that the program assigns to. Only `vuzol --check`
-  reports an assignment to a binding without `mut`. A run accepts it. Do not
-  rely on that.
-- The type after the name is optional.
+- `let mut` marks a binding that the program can assign to. Assigning to any
+  other binding or to a parameter is an error.
+- The type after the name is optional. See
+  [Where to write a type](#where-to-write-a-type).
 - A second `let` of a name shadows the first one for the statements after it.
   Closures made before it keep the binding they saw.
 - Function declarations that follow each other form a run and see each other,
@@ -170,11 +282,24 @@ total + named
   environment.
 - Resuming a handler twice runs the rest of its body twice. Each run has its
   own variables, except for those bound before the `perform`, which both share.
-- Assignment updates the nearest enclosing binding. Assigning to a name with
-  no binding faults the fiber with `cannot assign to undeclared name`.
-- Reading a name with no binding faults the fiber with `unknown name`.
-- Later evaluations in the same runtime, such as REPL lines, run in the scope
-  that the top level of the earlier ones left. They can shadow its names too.
+- Assignment updates the nearest enclosing binding, and the new value has the
+  type of the old one.
+- Reading or assigning to a name with no binding is an error.
+
+### Programs in one runtime
+
+A runtime can run several programs one after the other, such as the lines of the
+REPL. Each one is checked against what the earlier ones left:
+
+- It sees their types, effects, and top-level bindings, and it can shadow the
+  bindings.
+- The name of a type or of an effect is declared once in the life of a runtime.
+- A program that is refused changes nothing.
+- When a program faults partway, its declarations and the bindings that it made
+  before the fault stay. A binding that it did not reach does not exist, so an
+  older one with that name is visible again. The same holds when the host starts
+  another program instead of continuing one that waits or is out of fuel.
+- A snapshot carries all of this, so it holds after a restore too.
 
 ## Tuples
 
@@ -193,7 +318,8 @@ match divide(17, 5) {
 
 A tuple cannot change. A pattern reads its elements; `pair.0` is a syntax
 error. `==` compares two tuples element by element, with the rules that `==`
-has for each element, and tuples of different lengths fault.
+has for each element. Tuples of different lengths have different types, so
+comparing them is an error.
 
 ## Arrays
 
@@ -205,8 +331,9 @@ scores.push(90);
 scores[1] + scores.len()
 ```
 
-An array index must be an `i64` from `0` to the length minus one, for a read
-and for a write. Anything else faults, as in
+All elements have one type, and `Vec<T>` is the type of the array. An index is an
+`i64`. It must be from `0` to the length minus one, for a read and for a write.
+Any other index faults, as in
 `index 5 is out of range for an array of length 3`.
 
 Arrays and strings have methods:
@@ -215,12 +342,12 @@ Arrays and strings have methods:
 - `xs.len()` counts the elements of an array.
 - `s.len()` counts the characters of a string.
 
-A call to any other method faults, as in
-`` array has no method `pop` ``. A method is not a field, so `xs.len`
-without the parentheses faults.
+There are no other methods. A method is not a field, so `xs.len` without the
+parentheses is an error.
 
 Two names can refer to one array, and a change through one of them shows
-through the other. `==` does not compare arrays.
+through the other. A change of an element does not need a `let mut`. `==` does
+not compare arrays.
 
 ## Structs
 
@@ -254,9 +381,15 @@ A type can use itself and other types of the program, before or after their
 declaration. It can have type parameters, as in `struct Pair<A, B>`. All
 declarations stand at the top level of a program.
 
-A name is declared once in the life of a runtime, across evaluations. `i64`,
-`f64`, `bool`, `str`, `Vec`, `Map`, `Fiber`, `Handler`, `Math`, and the
-types that every program has cannot be declared again.
+- A type that contains itself, directly or through other types, does so with
+  its own type parameters in order. `enum Nest<T> { Deep(Nest<Vec<T>>) }` is an
+  error.
+- A function in a field states its whole row, as in `run: fn() / {Print}`.
+- `==` compares two structs of one type field by field, if it can compare every
+  field.
+
+`i64`, `f64`, `bool`, `str`, `Vec`, `Map`, `Fiber`, `Handler`, `Math`, and
+the types that every program has cannot be declared again.
 
 ## Enums
 
@@ -283,11 +416,12 @@ area(Shape::Circle(2)) + area(Shape::Rect { width: 5, height: 6 })
 
 A variant is always written with its enum, as in `Shape::Dot`. What it holds
 cannot be assigned. A variant is not a function value. To pass one, write a
-closure, as in `|radius| Shape::Circle(radius)`.
+closure, as in `|radius| Shape::Circle(radius)`. `==` compares two values of one
+enum if it can compare what every variant holds.
 
 Every program has these types:
 
-```vuzol,no_run
+```vuzol,ignore
 enum Option<T> { Some(T), None }
 enum Result<T, E> { Ok(T), Err(E) }
 enum SnapshotState { Saved, Restored }
@@ -323,13 +457,14 @@ let bolts = match stock.get("bolts") {
 bolts + stock.len()
 ```
 
-A key is a `bool`, an `i64`, or a `str`. Any other key faults. The methods are:
+All keys have one type, and so do all values. A key is a `bool`, an `i64`, or a
+`str`. The methods are:
 
 - `m.insert(key, value)` puts `value` under `key`. It returns `Option::Some`
   of the value that the key had before, or `Option::None`.
 - `m.get(key)` returns `Option::Some` of the value, or `Option::None`.
 - `m.remove(key)` takes the key out and returns what `get` would have.
-- `m.contains_key(key)` returns a boolean.
+- `m.contains_key(key)` returns a `bool`.
 - `m.len()` counts the keys.
 - `m.keys()` returns the keys in a new array.
 
@@ -363,11 +498,11 @@ declares its return type. A function returns the value of its body, so
 `fn f() { 5; }` returns `()`. `return value` leaves the function early, and
 `return` alone returns `()`.
 
-A function can declare any number of parameters, and a call must pass exactly
-that many arguments. Too few or too many arguments fault the fiber, and the
-message names the function and both counts. For example, `make_counter()`
-faults with `` `make_counter` takes 1 argument, got 0 ``. A closure appears as
-`function` in the message.
+A call passes one argument for each parameter, of the type of that parameter.
+
+A `fn` that performs effects lists them after its result, as in
+`fn report(n: i64) / {Print}`. A closure cannot state a row. The check finds it.
+See [Effect rows](#effect-rows).
 
 Parameter names must be distinct, so `fn f(a, a) {}` is a syntax error. The
 one exception is `_`, which marks a parameter the body ignores and may repeat,
@@ -410,19 +545,17 @@ for item in [10, 20] {
 sign(-4) == "negative" && countdown == 0 && sum == 37
 ```
 
-- `if` is an expression with the value of the block it runs. Without `else`,
-  a false condition gives `()`.
+- `if` is an expression with the value of the block it runs, and both blocks
+  have one type. Without `else`, the block and the `if` have the value `()`.
 - `while` runs its block as long as its condition is `true`.
 - `for x in xs` walks an array. It visits the elements that the array had when
   the loop started.
 - `for i in a..b` counts from `a` up to `b`, without `b` itself. Both bounds
-  are evaluated once and must be `i64`. When `a` is not less than `b`, the
+  are `i64` and are evaluated once. When `a` is not less than `b`, the
   body does not run. A range is not a value, so it appears only here.
 - Each turn of a `for` binds a new variable, so a closure that captures it
   keeps the value of its own turn.
-- A loop has the value `()`.
-
-Every condition must be a boolean.
+- The body and the loop have the value `()`.
 
 In the head of an `if`, `while`, `match`, or `for`, a name followed by a brace
 is not a struct literal, so `if ready { .. }` reads `ready` as the condition.
@@ -444,7 +577,9 @@ first_even([3, 5, 8, 10])
 ```
 
 `break` and `continue` act on the innermost loop of the function they are
-written in. Outside of a loop they are syntax errors.
+written in. Outside of a loop they are syntax errors, and `return` outside of a
+function is an error. None of the three can leave a `handle` or a `handler`,
+because a `resume` can run when the function or the loop around it has ended.
 
 ## Operators
 
@@ -467,20 +602,16 @@ The binary operators group to the left. A cast binds looser than a sign, so
 `-1 as f64` is `-1.0`. The left side of an assignment is a variable, a
 field, or an index. An assignment has the value `()`.
 
-Operators never convert their operands. An operand of the wrong kind faults
-the fiber, and the message names the operator or the kinds involved:
+Operators never convert their operands, and both operands of a binary operator
+have one type:
 
-- `!` takes a boolean. `&&` and `||` take booleans and return a boolean. They
-  short-circuit, so `false && x` and `true || x` do not evaluate `x`. When
-  the right operand is evaluated, it must be a boolean too.
-- `+` adds two `i64`, adds two `f64`, or joins two strings. Any other pair
-  faults, so `"total: " + 3` faults with `cannot add string and i64`. To print
-  text next to a number, pass both to `Print!`, as in
+- `!` takes a `bool`. `&&` and `||` take two and return one. They
+  short-circuit, so `false && x` and `true || x` do not evaluate `x`.
+- `+` adds two `i64`, adds two `f64`, or joins two `str`. `"total: " + 3` is an
+  error. To print text next to a number, pass both to `Print!`, as in
   `perform Print!("total:", 3)`.
-- `-`, `*`, `/`, and `%` take two `i64` or two `f64` and return the same kind.
-  For example, `2.0 * 3` faults with
-  `` `*` takes two i64 or two f64, got f64 and i64 ``. Unary `-` takes either
-  kind.
+- `-`, `*`, `/`, and `%` take two `i64` or two `f64` and return the same type.
+  Unary `-` takes either type.
 - `x as i64` and `x as f64` convert a number. A cast to `i64` drops the
   fraction. It faults when the value is NaN, infinite, or outside the `i64`
   range, as in `NaN does not fit i64`. A cast to `f64` rounds to the nearest
@@ -488,14 +619,11 @@ the fiber, and the message names the operator or the kinds involved:
   `-1`, and `a * b as f64` casts only `b`.
 - `<`, `<=`, `>`, and `>=` take two `i64`, two `f64`, or two strings. Strings
   compare by Unicode code point, so `"10" < "9"` is `true`.
-- `==` and `!=` take two values of the same kind. Numbers compare by value,
-  strings by content, tuples element by element, and structs and enums of one
-  type field by field. Values of different kinds
-  fault instead of comparing unequal: `1 == "1"` faults with
-  `cannot compare i64 with string`. `() == ()` is `true`, and `() == 0`
-  faults with `cannot compare unit with i64`. Arrays, maps, functions,
-  handlers, and continuations have no `==`, so `[1] == [1]` faults with
-  `cannot compare array with array`.
+- `==` and `!=` take two values of one type. Numbers compare by value, strings by
+  content, tuples element by element, and structs and enums field by field.
+  `() == ()` is `true`. Arrays, maps, functions, handlers, fibers, and values of
+  a type parameter have no `==`, and neither has a type that contains one of
+  them.
 
 ```vuzol
 let total = 2 + 3;
@@ -558,20 +686,24 @@ Patterns may be:
 - a variant pattern such as `Shape::Dot`, `Shape::Circle(radius)`, or
   `Shape::Rect { width, .. }`
 
-A literal pattern matches a value of the same kind that `==` finds equal. A
-value of another kind does not fault. It fails to match, and the next arm is
-tried, so `match 1 { 1.0 => "float", 1 => "integer" }` is `"integer"`.
+Every pattern has the type of the value, and so `match 1 { 1.0 => .. }` is an
+error. A literal matches a value that `==` finds equal. A struct pattern names
+every field, or it ends in `..`, which leaves the others out. A field alone binds
+its own name, and `field: pattern` matches the value of the field. An array
+pattern matches an array of exactly its length.
 
-A struct pattern names every field, or it ends in `..`, which leaves the others
-out. A field alone binds its own name, and `field: pattern` matches the value
-of the field. Array and tuple patterns must have exactly the same length as the
-value. Arms are tried in order.
-Failure to match any arm faults the current fiber and names the value's kind,
-as in `no match arm matched i64`.
+An identifier cannot be the name of a variant, because `None` alone would match
+every value. Write `Option::None`.
+
+Arms are tried in order, and all of them have one type. Together they must cover
+every value. A `match` that misses one is an error that names it. An array can
+have any length, so a `match` with array patterns also needs an arm such as
+`_ => ..`. `match x {}` is complete when the type of `x` is an enum without
+variants.
 
 A guard is a condition after the pattern. It sees the names that the pattern
-binds. When it is false, matching goes on with the next arm. A guard may
-perform effects:
+binds. When it is false, matching goes on with the next arm. An arm with a guard
+does not count as covering its pattern. A guard may perform effects:
 
 ```vuzol
 fn label(reading: i64) -> str {
@@ -615,21 +747,19 @@ visually distinct from ordinary function calls.
 `effect` declares the parameters and the result of an effect, and
 `host effect` declares one that the host answers. Without a result the effect
 returns `()`. Declarations stand at the top level of a program, and all of it
-sees them. An effect is declared once in the life of a runtime, across
-evaluations, and the names of the [runtime effects](#runtime-effects) are
-taken. A type and an effect can have the same name. Performing an effect that
-nothing declares faults the fiber with `unknown effect`.
+sees them. The names of the [runtime effects](#runtime-effects) are taken. A
+type and an effect can have the same name.
 
-A handler clause names the effect arguments followed by its continuation
-parameter, conventionally `resume`. The clause declares one parameter for each
-`perform` argument, plus the continuation. A different count faults at the
-`perform`, and the message names the effect and both counts. Calling
-`resume(value)` continues the handled computation as if the `perform`
-expression had produced `value`. The continuation takes exactly one argument,
-so `resume()` faults. To resume without a meaningful value, pass `()`.
-Not calling `resume` aborts the handled block and makes the clause body's value
-the result of the entire `handle` expression. Calling it more than once runs
-the rest of the block once for each call.
+A handler clause declares one parameter for each argument of the effect,
+followed by its continuation, conventionally `resume`. Calling `resume(value)`
+continues the handled computation as if the `perform` expression had produced
+`value`, so `value` has the result type of the effect. To resume an effect that
+returns `()`, pass `()`. Not calling `resume` aborts the handled block and makes
+the clause body's value the result of the entire `handle` expression. Calling it
+more than once runs the rest of the block once for each call.
+
+The clauses of a `handle` have one type, which is the type of the `handle`.
+Without a `return` clause the block has that type too.
 
 An effect that returns `!` never gets an answer, so its clause has no
 continuation parameter:
@@ -679,31 +809,91 @@ let reader = constant_reader(42);
 handle { perform Read!() } with reader
 ```
 
-Effect lookup starts with the nearest enclosing language handler. If none
-handles the name, the request reaches the runtime. Runtime built-ins and
-host-granted effects are described below; any other unhandled effect faults
-the fiber.
+The nearest `handle` around a `perform` that has a clause for the effect handles
+it. If there is none, the request reaches the runtime, which handles the
+[runtime effects](#runtime-effects) and passes a `host effect` to the host.
 
-Handlers are dynamically scoped within one fiber. `Fork!` starts a child with
-the function's captured lexical environment but does not copy the parent's
-dynamic handler continuation. Install the handler inside the child or pass a
-first-class handler value to it.
+### Effect rows
+
+An effect row lists the effects that a function can perform. It follows the `/`
+after a result type:
+
+- `{Print, Read}` lists effects. The order does not matter.
+- `{Print, ..E}` adds the effects of an effect parameter `E`.
+- `E` alone is short for `{..E}`.
+- No row means that the function performs nothing.
+
+In `fn() -> fn() -> i64 / E` the row belongs to the inner function type.
+Parentheses move it, as in `fn() -> (fn() -> i64) / E`.
+
+The check holds a program to these rules:
+
+- A `fn` performs only what its row lists. That includes what the functions that
+  it calls perform, and leaves out what a `handle` in it handles.
+- The program handles every effect that it declares with `effect`. It can leave
+  the runtime effects to the runtime and a `host effect` to the host.
+- A `handle` performs what its clauses perform, and what its block performs
+  besides the effects of the clauses. So does `resume`, which runs the rest of
+  the block. A program can store a `resume` and call it anywhere that allows
+  those effects.
+- `handle { .. } with h` takes a block that performs only the effects
+  `{Handled}` and `Residual` of `h`, even where more effects are allowed.
+
+This function does not say that it writes to the log:
+
+```vuzol,refused
+effect Log(line: str);
+
+fn half(n: i64) -> i64 {
+    perform Log!("half");
+    n / 2
+}
+
+handle { half(4) } with { Log!(line, resume) -> resume(()) }
+```
+
+```text
+error[E0401]: missing effect `Log`
+ --> <program>:4:5
+  |
+3 | fn half(n: i64) -> i64 {
+  |    ---- declared here
+4 |     perform Log!("half");
+  |     ^^^^^^^^^^^^^^^^^^^^ `half` does not declare `Log`
+  |
+  = help: change the signature to `fn half(n: i64) -> i64 / {Log}`
+```
+
+This handler passes a state along. Each clause evaluates to a function of the
+state:
+
+```vuzol
+effect Next() -> i64;
+
+fn count<T, effect E>(body: fn() -> T / {Next, ..E}) -> T / E {
+    let counter = handler {
+        Next!(resume) -> |n| resume(n)(n + 1),
+        return(value) -> |n| value,
+    };
+    (handle { body() } with counter)(0)
+}
+
+count(|| [perform Next!(), perform Next!(), perform Next!()])
+```
 
 ## Failure model
 
-A failure is a value, an effect, or a fault. There are no exceptions:
+A program with a mistake in its types or effects does not run. A program that
+runs can fail in three ways, and none of them is an exception:
 
-- Expected failures are ordinary values, typically a `Result`, inspected with
-  `match`.
-- Recoverable failures are effects. A handler may resume with a fallback or
+- An expected failure is a value, typically a `Result`, that the program takes
+  apart with `match`.
+- A recoverable failure is an effect. A handler can resume with a fallback, or
   abort the handled block by returning without calling `resume`.
-- Faults include calling a non-function, failing to match, applying an
-  operator to a value of the wrong kind, testing a condition that is not a
-  boolean, and performing an unhandled effect. A fault kills the current
-  fiber.
+- A fault ends the fiber. It comes from a value or from a limit, not from a type.
 
-A root-fiber fault ends the run. A child-fiber fault is contained and appears
-as `Result::Err(fault)` when joined. The variant of `Fault` says what went
+A fault in the root fiber ends the run. A fault in a child fiber comes back as
+`Result::Err(fault)` when it is joined. The variant of `Fault` says what went
 wrong:
 
 | Variant | The fiber |
@@ -714,8 +904,8 @@ wrong:
 | `Fault::DivisionByZero` | divided an `i64` by zero |
 | `Fault::Overflow` | computed an `i64` that is out of range |
 | `Fault::InvalidCast` | cast an `f64` that does not fit `i64` |
-| `Fault::NoMatch` | found no arm for a value |
-| `Fault::HostError(text)` | asked the host for something that failed |
+| `Fault::NoMatch` | found no arm for a value, because a guard changed the value |
+| `Fault::HostError(text)` | could not store a snapshot |
 | `Fault::Internal(text)` | failed in another way, which `text` describes |
 
 ## Fibers
@@ -735,9 +925,38 @@ match (a, b) {
 }
 ```
 
-`Fork!` returns an `i64` fiber id immediately. `Join!` waits if necessary,
-then answers `Result::Ok(value)` or `Result::Err(fault)` and reaps that fiber.
-Fibers may share mutable values through captured lexical environments.
+`Fork!` takes a function without parameters and returns immediately. If the
+function returns a `T`, the result is a `Fiber<T>`. A program can store a fiber
+in a struct or an array, and give it to a function. `Join!` takes a `Fiber<T>`,
+waits if necessary, and returns a `Result<T, Fault>`. Fibers may share mutable
+values through captured lexical environments.
+
+A fiber gives its result once. A second `Join!` of it returns
+`Result::Err(Fault::Internal(text))`, and so does the `Join!` of a fiber that
+waits for the one that joins it, or of a fiber from an earlier program.
+
+A fiber starts outside of every `handle`, wherever the `Fork!` is. Its function
+can perform the runtime effects and host effects. It must handle the effects that
+the program declares with `effect` itself:
+
+```vuzol
+effect Read() -> i64;
+
+let child = perform Fork!(|| handle {
+    perform Read!() + 1
+} with {
+    Read!(resume) -> resume(41),
+});
+
+perform Join!(child)
+```
+
+- A function that forks has `Fork` or `ForkWith` in its row. The effects of the
+  child are not in that row, because the child performs them.
+- A host effect that only a fiber performs needs a grant too.
+- The row of the forked function must be known. A `fn` that forks a parameter
+  with the row `{..E}` is an error, because `E` could be an effect that nothing
+  handles. Write the effects out, as in `fn() -> T / {Print}`.
 
 The scheduler preempts a fiber after a deterministic quantum, currently
 10,000 interpreter steps by default. This prevents an effect-free loop from
@@ -764,15 +983,14 @@ child shares the fuel of its parent, as it does with `Fork!`.
 
 ## Runtime effects
 
-The standard runtime handles these effects when no language handler intercepts
-them:
+The runtime handles these effects:
 
 | Effect | Result | Meaning |
 |---|---|---|
 | `Print!(...values)` | `()` | Convert and print values separated by spaces. |
-| `Fork!(function)` | `i64` | Start a child fiber. |
-| `ForkWith!(function, options)` | `i64` | Start a child fiber with `ForkOptions`. `fuel` creates a fuel carve. |
-| `Join!(fiberId)` | `Result` | Wait for and reap a child, returning its value or its `Fault`. |
+| `Fork!(function)` | `Fiber<T>` | Start a child fiber. |
+| `ForkWith!(function, options)` | `Fiber<T>` | Start a child fiber with `ForkOptions`. `fuel` creates a fuel carve. |
+| `Join!(fiber)` | `Result<T, Fault>` | Wait for a child and take its value or its `Fault`. |
 | `Gc!()` | `()` | Request a full garbage collection. |
 | `Snapshot!(key)` | `SnapshotState` | Store the whole runtime and return `SnapshotState::Saved`; restoration sees `SnapshotState::Restored`. |
 
@@ -780,19 +998,18 @@ A printed `f64` always has a point or an exponent, so `2.0` prints as `2.0` and
 `10000000000000000.0` as `1e16`. The special values print as `NaN`, `Infinity`, and
 `-Infinity`. The CLI prints a program result with the same rules.
 
-Each runtime effect takes the arguments that its row shows. A different count
-faults the fiber at the `perform`. The function passed to `Fork!` or
-`ForkWith!` must declare no parameters.
+`Print!` takes any number of values of any type. The key of `Snapshot!` is a
+`str`.
 
-A language handler with the same effect name takes precedence over the
-runtime implementation. `vuzol --check` takes such a handler only for `Gc!`
-and `Snapshot!`.
+A `handle` can have a clause for `Gc!` and for `Snapshot!`, and then the runtime
+does not see them. A clause for one of the others is an error.
 
 ## Durable execution
 
 `Snapshot!` captures the entire running machine: AST, lexical environments,
 objects, continuations, handlers, fibers, scheduler queues, resource meters,
-and pending host calls.
+pending host calls, and the types of the session. A restored runtime checks the
+next program and the next host answer against the same types.
 
 ```vuzol,no_run
 match perform Snapshot!("runs/job-42/checkpoint") {
@@ -803,7 +1020,9 @@ match perform Snapshot!("runs/job-42/checkpoint") {
 
 The configured `DurableStorage` interprets the argument as an opaque key. The
 default filesystem backend treats it as a path. A restored run is
-self-contained and does not need its original source file.
+self-contained and does not need its original source file. A runtime reads only
+the snapshots and logs of its own format version, and refuses any other with an
+error that names both versions.
 
 Deterministic replay logs are configured by the host rather than guest syntax.
 They embed source, capabilities, runtime configuration, host answers, resume
@@ -827,21 +1046,42 @@ match approval {
 }
 ```
 
-Values crossing the host boundary may contain `()`, booleans, numbers,
-strings, tuples, arrays, maps, structs, and enums. A tuple crosses as
-`HostValue::Tuple`, in both directions. Structs and enums cross with the names
-of their type, variant, and fields as text. An answer that names a type, a
-variant, or a field that the program does not declare is an error for the host,
-and the call stays pending. An `i64` crosses as `HostValue::Int` and an `f64`
-as `HostValue::Float`, in both directions and without conversion. JSON does
-not separate the two, so a host that decodes JSON decides which one the
-program sees. `()` crosses as `HostValue::Unit`. Vuzol has no
-null, so a host whose data holds a JSON `null` decides what the program sees:
-`HostValue::Unit` when the null only means "nothing", or `Option::None` when
-the value is absent. Functions, handlers, continuations, values that contain
-themselves, and values nested deeper than 256 cannot cross. Ungranted
-effects fault at the `perform` site, making grants an explicit capability
-boundary.
+A program does not start if it needs a host effect that is not granted. The error
+`E0413` points at the `perform` or at the `Fork!` that needs it. This holds
+for a `perform` that would never run too. A program that handles the effect itself
+needs no grant.
+
+The parameters and the result of a `host effect` are types that can cross the
+boundary: `()`, `bool`, `i64`, `f64`, `str`, and tuples, arrays, maps, structs,
+and enums of them. A function, a handler, and a fiber cannot cross. The host
+always answers, so the result is not `!`.
+
+The runtime checks an answer against the declared result, down to every field and
+element. A wrong answer is an error for the host, such as
+``host answer to `Fetch!`: at `.status`: expected `i64`, found a str``. The
+program does not see it, the log does not record it, and the call stays pending,
+so the host can answer again.
+
+| Type | `HostValue` |
+|---|---|
+| `()` | `Unit` |
+| `bool` | `Bool` |
+| `i64` | `Int` |
+| `f64` | `Float` |
+| `str` | `Str` |
+| `Vec<T>` | `Array` |
+| `(A, B)` | `Tuple` |
+| `Map<K, V>` | `Map`, in insertion order |
+| a struct | `Struct`, with the names of the type and its fields |
+| an enum | `Enum`, with the names of the type, the variant, and its fields |
+
+An `i64` and an `f64` do not stand in for each other. JSON does not separate the
+two, so a host that decodes JSON chooses by the declared type. Vuzol has no null.
+For a JSON `null`, a host sends what the declared type has for it, such as
+`Option::None`.
+
+A value that contains itself, or that nests deeper than 256, cannot cross.
+Performing a host effect with one faults the fiber.
 
 ## Math
 
@@ -852,108 +1092,14 @@ These paths name builtin constants and functions:
   `cos`, `log`, `exp`, `trunc`, `sign`
 - two-argument functions: `pow`, `min`, `max`
 
-A call with a different number of arguments faults the fiber. Every argument
-must be an `f64`, and every result is an `f64`. `round` takes a half up, so
-`Math::round(2.5)` is `3.0` and `Math::round(-2.5)` is `-2.0`.
-`Math::floor(3)` faults with
-`` `Math::floor` takes f64 arguments, got i64 ``. To get an integer, cast the
-result, as in `Math::floor(x) as i64`.
+Every argument and every result is an `f64`, so `Math::floor(3)` is an error.
+`round` takes a half up, so `Math::round(2.5)` is `3.0` and
+`Math::round(-2.5)` is `-2.0`. To get an integer, cast the result, as in
+`Math::floor(x) as i64`.
 
 There is no ambient clock, randomness, filesystem, network, or process API.
 Those operations must be explicit host effects, which keeps execution
 deterministic and auditable.
-
-## Types
-
-A program can state its types. `vuzol --check` holds the program to them, and
-a run ignores them. The check reports `Fork`, `ForkWith`, `Join`, and the
-type `Fiber<T>` as not supported yet.
-
-```vuzol
-fn twice<T, effect E>(value: T, f: fn(T) -> T / E) -> T / E {
-    f(f(value))
-}
-
-fn report(label: str, reading: (i64, f64)) / {Print} {
-    perform Print!(label, reading);
-}
-
-let limit: i64 = 40;
-report("limit", (limit, 0.5));
-twice(limit, |n: i64| -> i64 { n + 1 })
-```
-
-A type is one of:
-
-- a name, such as `i64`, `f64`, `bool`, `str`, or a type parameter
-- a name with type arguments, such as `Vec<Vec<i64>>`, `Map<str, i64>`, or
-  `Option<Route>`
-- `()`, the unit type, and `!`, the type of an expression that never has a
-  value
-- a tuple type such as `(i64, str)` or `(i64,)`
-- a function type such as `fn(i64, str) -> bool / {Print}`
-- `Handler<In, Out, {Handled}, Residual>`, the type of a handler that takes
-  the value `In` of a block, makes an `Out` of it, handles the effects
-  `{Handled}`, and leaves the effects `Residual`
-
-An effect row follows the `/` after a result type. `{Print, Read}` lists
-effects, `{Print, ..E}` adds the effects of a parameter `E`, and `E` alone is
-short for `{..E}`. In `fn() -> fn() -> i64 / E` the row belongs to the inner
-function type; parentheses move it, as in `fn() -> (fn() -> i64) / E`.
-
-A function can have type parameters and effect parameters, as in
-`<T, effect E>`. A closure can state the types of its parameters and its
-result, but not a row.
-
-The check holds structs, enums, and maps to these rules:
-
-- A `struct` or `enum` has type parameters only. A function in a field states
-  its whole row, as in `run: fn() / {Print}`.
-- A type that contains itself, directly or through other types, does so with
-  its own type parameters in order. `enum Nest<T> { Deep(Nest<Vec<T>>) }` is
-  refused.
-- The key of a `Map` is `bool`, `i64`, or `str`. A type parameter is no key.
-- `==` takes a struct or an enum if it takes the type of every part.
-- A `match` covers every variant. `match x {}` is complete when the type of `x`
-  is an enum without variants.
-- A pattern cannot bind the name of a variant, because `None` alone would match
-  every value. Write `Option::None`.
-- `let none = Option::None;` can be used as an `Option<i64>` and as an
-  `Option<str>`. A struct with a `mut` field has one type everywhere, because
-  one use can write what another reads.
-
-It holds effects and handlers to these rules:
-
-- A function performs only what its row lists.
-- The program handles every effect that it declares with `effect`. It can leave
-  a `host effect` to the host.
-- The clauses of a `handle` have one type, which is the type of the `handle`.
-  Without a `return` clause the block has that type too.
-- A `handle` performs what its clauses perform, and what its block performs
-  besides the effects of the clauses. So does `resume`, which runs the rest of
-  the block. A program can store a `resume` and call it anywhere that allows
-  those effects.
-- `return`, `break`, and `continue` cannot leave a `handle` or a `handler`. A
-  `resume` can run when the function or the loop around it has ended.
-- `handle { .. } with h` takes a block that performs only the effects
-  `{Handled}` and `Residual` of `h`, even where more effects are allowed.
-
-This handler passes a state along. Each clause evaluates to a function of the
-state:
-
-```vuzol
-effect Next() -> i64;
-
-fn count<T, effect E>(body: fn() -> T / {Next, ..E}) -> T / E {
-    let counter = handler {
-        Next!(resume) -> |n| resume(n)(n + 1),
-        return(value) -> |n| value,
-    };
-    (handle { body() } with counter)(0)
-}
-
-count(|| [perform Next!(), perform Next!(), perform Next!()])
-```
 
 ## Current stability caveats
 
@@ -962,8 +1108,8 @@ for these `0.1` limitations:
 
 - Source semantics and public Rust APIs are not frozen.
 - Snapshot and replay formats are versioned but do not yet have migrations.
-- Types, effect rows, and `mut` are checked only by `vuzol --check`, and it does
-  not cover fibers yet.
+- A type that a `let` states does not reach a closure inside of a call of a
+  generic function. See [Where to write a type](#where-to-write-a-type).
 - String escapes are retained rather than decoded.
 - There are no modules, imports, or string interpolation, and a program cannot
   define methods.
