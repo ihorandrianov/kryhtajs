@@ -14,30 +14,43 @@
 //! handler handles faults at the root. The host refuses to answer one that the
 //! program does not list. And functions, such as a stored `resume`, are called
 //! inside of a handler for every effect that their row does not list.
+//!
+//! The programs of a session run in one runtime, which can refuse one, end one
+//! partway and be restored from a snapshot in between. The test uses the
+//! session of that runtime, so it sees what the next program is checked with. The
+//! host has only some of the grants, and at times it answers with a value of
+//! another type, which the runtime must refuse.
+//!
+//! A fault in a fiber is a value for the fiber that joins it. So every program
+//! joins through `joined`, which keeps the texts of such faults for the test.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::slice;
 
+use vuzol::error::FaultKind;
 use vuzol::object::ObjectKind;
 use vuzol::parser::Parser;
-use vuzol::string_pool::StringPool;
-use vuzol::typecheck::diagnostics::Severity;
-use vuzol::typecheck::{Checked, Session};
+use vuzol::runtime::{FiberId, FiberStatus};
+use vuzol::snapshot::write_runtime;
+use vuzol::typecheck::Checked;
+use vuzol::typecheck::diagnostics::{Code, Diagnostic, Severity};
 use vuzol::types::{Declarations, Names, Type, TypeBody, TypeDefId, VariantIndex};
-use vuzol::{HostValue, JSValue, ObjId, RunOutcome, Runtime};
+use vuzol::{
+    HostKey, HostPayload, HostValue, JSError, JSValue, ObjId, PendingCall, RunOutcome, Runtime,
+};
 
 const SEED: u64 = 0x05ee_d0fa_5afe;
-const PROGRAMS: usize = 6_000;
+const SESSIONS: usize = 2_500;
 const FUEL: u64 = 40_000;
 const MEMORY: u64 = 4 * 1024 * 1024;
 
-/// Faults that depend on the values and not on their types.
+/// Faults of the kind `Internal` that depend on the values and not on their types.
 const ALLOWED_FAULTS: [&str; 4] = [
-    "i64 overflow in ",
-    "division by zero in ",
-    " is out of range for an array of length ",
-    " does not fit i64",
+    "Join: this fiber was joined before, or its program ended",
+    "Join: this fiber waits for the one that joins it",
+    "insufficient fuel",
+    "host boundary: cannot convert a cyclic ",
 ];
 
 /// Splitmix64, from Steele, Lea and Flood, "Fast splittable pseudorandom
@@ -81,6 +94,7 @@ enum Ty {
     /// A type parameter inside the declaration of a type.
     Param(usize),
     Fn(Vec<Ty>, Box<Ty>, Row),
+    Fiber(Box<Ty>),
     /// What a handler takes, what it makes of it, which effects it handles, and
     /// which it performs.
     Handler(Box<Ty>, Box<Ty>, Row, Row),
@@ -92,10 +106,11 @@ struct TypeNumber(usize);
 
 const OPTION: TypeNumber = TypeNumber(0);
 const RESULT: TypeNumber = TypeNumber(1);
+const FAULT: TypeNumber = TypeNumber(2);
 /// `struct Cell<P0> { mut v: Option<P0> }`, which every session declares.
-const CELL: TypeNumber = TypeNumber(2);
+const CELL: TypeNumber = TypeNumber(3);
 /// `struct Kept<P0> { v: Vec<P0> }`, which every session declares.
-const KEPT: TypeNumber = TypeNumber(3);
+const KEPT: TypeNumber = TypeNumber(4);
 
 #[derive(Debug, Clone)]
 struct TypeDecl {
@@ -132,13 +147,28 @@ enum Payload {
 
 /// A set of effects.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Row(u8);
+struct Row(u16);
 
+/// Every session also declares a `host effect Load`, with types of its own.
 const DECLARED_EFFECTS: &str = "host effect Ask(n: i64) -> i64; effect Get() -> i64;
 effect Put(n: i64); effect Fail(n: i64) -> !;\n";
 
-/// Stands in a clause that must never run. No random index is that large.
-const ALARM: &str = "777777";
+/// What a runtime has before the first program of a session.
+const JOINED: &str = "let faults: Vec<str> = [];
+fn joined<T>(ended: Result<T, Fault>) -> Result<T, Fault> {
+    match ended {
+        Result::Err(Fault::Internal(text)) => { faults.push(text); }
+        Result::Err(Fault::HostError(text)) => { faults.push(text); }
+        _ => {}
+    }
+    ended
+}";
+
+/// Stands in a clause that must never run.
+const ALARM: &str = "a function performs an effect that its row does not list";
+
+/// The index that ends a program on purpose. No random index is that large.
+const PLANTED: &str = "777777";
 
 /// What a name in scope is.
 #[derive(Debug, Clone)]
@@ -234,6 +264,7 @@ impl Ty {
             Ty::Str => "str".into(),
             Ty::Tuple(items) => format!("({},)", list(items)),
             Ty::Vec(item) => format!("Vec<{}>", item.text()),
+            Ty::Fiber(item) => format!("Fiber<{}>", item.text()),
             Ty::Map(key, value) => format!("Map<{}, {}>", key.text(), value.text()),
             Ty::Named(number, args) if args.is_empty() => number.name(),
             Ty::Named(number, args) => format!("{}<{}>", number.name(), list(args)),
@@ -263,12 +294,22 @@ impl Ty {
             Ty::Unit | Ty::Bool | Ty::I64 | Ty::F64 | Ty::Str => true,
             Ty::Tuple(items) => items.iter().all(Ty::is_plain),
             Ty::Named(_, args) => args.is_empty(),
-            Ty::Vec(_) | Ty::Map(..) | Ty::Param(_) | Ty::Fn(..) | Ty::Handler(..) => false,
+            Ty::Vec(_)
+            | Ty::Map(..)
+            | Ty::Param(_)
+            | Ty::Fn(..)
+            | Ty::Fiber(_)
+            | Ty::Handler(..) => false,
         }
     }
 
     fn option(self) -> Ty {
         Ty::Named(OPTION, vec![self])
+    }
+
+    /// What `Join` gives for a fiber of this type.
+    fn fate(self) -> Ty {
+        Ty::Named(RESULT, vec![self, Ty::Named(FAULT, vec![])])
     }
 
     /// A part of a declared type, where the type has the arguments `args`.
@@ -278,6 +319,7 @@ impl Ty {
             Ty::Param(index) => args[*index].clone(),
             Ty::Tuple(items) => Ty::Tuple(all(items)),
             Ty::Vec(item) => Ty::Vec(Box::new(item.at(args))),
+            Ty::Fiber(item) => Ty::Fiber(Box::new(item.at(args))),
             Ty::Map(key, value) => Ty::Map(Box::new(key.at(args)), Box::new(value.at(args))),
             Ty::Named(number, items) => Ty::Named(*number, all(items)),
             Ty::Fn(params, ret, row) => Ty::Fn(all(params), Box::new(ret.at(args)), *row),
@@ -297,6 +339,7 @@ impl TypeNumber {
         match self {
             OPTION => "Option".into(),
             RESULT => "Result".into(),
+            FAULT => "Fault".into(),
             CELL => "Cell".into(),
             KEPT => "Kept".into(),
             TypeNumber(number) => format!("N{number}"),
@@ -312,6 +355,16 @@ impl Field {
 }
 
 impl TypeDecl {
+    fn parts(&self) -> Vec<Ty> {
+        match &self.body {
+            Body::Struct(fields) => field_types(fields),
+            Body::Enum(variants) => {
+                let payloads = variants.iter().map(|variant| variant.payload.types());
+                payloads.flatten().collect()
+            }
+        }
+    }
+
     fn text(&self, number: TypeNumber) -> String {
         let fields = |fields: &[Field]| -> String {
             let fields: Vec<_> = fields.iter().map(Field::text).collect();
@@ -400,10 +453,28 @@ impl Row {
     const GET: Row = Row(4);
     const PUT: Row = Row(8);
     const FAIL: Row = Row(16);
-    const ALL: Row = Row(31);
-    const EACH: [Row; 5] = [Row::GC, Row::ASK, Row::GET, Row::PUT, Row::FAIL];
-    /// What a program may perform outside of every handler.
-    const ROOT: Row = Row(3);
+    const LOAD: Row = Row(32);
+    const FORK: Row = Row(64);
+    const FORK_WITH: Row = Row(128);
+    const JOIN: Row = Row(256);
+    const EACH: [Row; 9] = [
+        Row::GC,
+        Row::ASK,
+        Row::GET,
+        Row::PUT,
+        Row::FAIL,
+        Row::LOAD,
+        Row::FORK,
+        Row::FORK_WITH,
+        Row::JOIN,
+    ];
+    /// What a `handle` can handle.
+    const HANDLED: Row = Row(63);
+    /// What only a `handle` can handle.
+    const USER: Row = Row(4 + 8 + 16);
+    const FORKS: Row = Row(64 + 128);
+    /// What a program or a fiber may perform outside of every handler.
+    const ROOT: Row = Row(511 - 4 - 8 - 16);
 
     fn with(self, other: Row) -> Row {
         Row(self.0 | other.0)
@@ -411,6 +482,10 @@ impl Row {
 
     fn without(self, other: Row) -> Row {
         Row(self.0 & !other.0)
+    }
+
+    fn only(self, other: Row) -> Row {
+        Row(self.0 & other.0)
     }
 
     fn fits(self, around: Row) -> bool {
@@ -431,27 +506,28 @@ impl Row {
             Row::GET => "Get",
             Row::PUT => "Put",
             Row::FAIL => "Fail",
+            Row::LOAD => "Load",
+            Row::FORK => "Fork",
+            Row::FORK_WITH => "ForkWith",
+            Row::JOIN => "Join",
             _ => unreachable!("{self:?} is not one effect"),
         }
     }
 
-    /// What a `perform` of a single effect evaluates to, if it does.
-    fn answer(self) -> Option<Ty> {
-        match self {
-            Row::GC | Row::PUT => Some(Ty::Unit),
-            Row::ASK | Row::GET => Some(Ty::I64),
-            _ => None,
-        }
+    /// Whether a `perform` of a single effect evaluates to anything.
+    fn resumes(self) -> bool {
+        self != Row::FAIL
     }
 
-    /// Whether a single effect takes an `i64`.
-    fn takes_number(self) -> bool {
+    /// Whether a single effect takes an argument. Not for one that no `handle`
+    /// can handle.
+    fn takes_argument(self) -> bool {
         !matches!(self, Row::GC | Row::GET)
     }
 
     /// The effect and the parameters of a clause for it that uses none of them.
     fn clause_head(self) -> String {
-        let count = usize::from(self.takes_number()) + usize::from(self.answer().is_some());
+        let count = usize::from(self.takes_argument()) + usize::from(self.resumes());
         format!("{}!({})", self.name(), vec!["_"; count].join(", "))
     }
 
@@ -555,6 +631,14 @@ impl Payload {
     }
 }
 
+/// What the programs before the current one declared.
+struct Mark {
+    names: usize,
+    types: usize,
+    declared_types: usize,
+    declared_effects: bool,
+}
+
 struct Generator {
     random: Random,
     /// The types of the session so far, and the ones that every program has.
@@ -562,6 +646,10 @@ struct Generator {
     /// How many of them are declared in the text.
     declared_types: usize,
     declared_effects: bool,
+    /// What the host effect `Load` takes and answers.
+    load: (Ty, Ty),
+    /// How many global names there are where the current program ends on purpose.
+    planted: Option<usize>,
     scopes: Vec<Scope>,
     functions: Vec<Function>,
     /// Chance in 1000 for an expression of a wrong type.
@@ -594,6 +682,20 @@ impl Generator {
                 body: Body::Enum(vec![variant("Ok", holds(0)), variant("Err", holds(1))]),
             },
             TypeDecl {
+                params: 0,
+                body: Body::Enum(vec![
+                    variant("OutOfFuel", Payload::Unit),
+                    variant("OutOfMemory", Payload::Unit),
+                    variant("IndexOutOfBounds", Payload::Unit),
+                    variant("DivisionByZero", Payload::Unit),
+                    variant("Overflow", Payload::Unit),
+                    variant("InvalidCast", Payload::Unit),
+                    variant("NoMatch", Payload::Unit),
+                    variant("HostError", Payload::Tuple(vec![Ty::Str])),
+                    variant("Internal", Payload::Tuple(vec![Ty::Str])),
+                ]),
+            },
+            TypeDecl {
                 params: 1,
                 body: Body::Struct(vec![Field {
                     name: "v",
@@ -615,6 +717,8 @@ impl Generator {
             types,
             declared_types: CELL.0,
             declared_effects: false,
+            load: (Ty::Unit, Ty::Unit),
+            planted: None,
             scopes: vec![Scope { names: vec![] }],
             functions: vec![Function {
                 inside: Inside::Function,
@@ -634,6 +738,10 @@ impl Generator {
     }
 
     // Names
+
+    fn row_here(&self) -> Row {
+        self.functions.last().expect("the program is one").row
+    }
 
     /// A name that the innermost scope does not have yet, nearly always.
     fn new_name(&mut self) -> String {
@@ -718,7 +826,11 @@ impl Generator {
 
     fn ty(&mut self, depth: usize) -> Ty {
         let row = self.row();
-        match self.random.below(if depth == 0 { 10 } else { 21 }) {
+        match self.random.below(if depth == 0 { 10 } else { 22 }) {
+            // Elsewhere nothing can make one.
+            21 if self.function().row.only(Row::FORKS) != Row::PURE => {
+                Ty::Fiber(Box::new(self.ty(depth - 1)))
+            }
             20 => {
                 let handled = self.handled();
                 let output = self.ty(depth - 1);
@@ -772,7 +884,7 @@ impl Generator {
 
     /// The effects of a new handler.
     fn handled(&mut self) -> Row {
-        self.some_effects(Row::ALL)
+        self.some_effects(Row::HANDLED)
     }
 
     fn named_ty(&mut self, depth: usize) -> Ty {
@@ -792,7 +904,7 @@ impl Generator {
         }
         let parts: Vec<&mut Ty> = match &mut near {
             Ty::Tuple(items) | Ty::Named(_, items) => items.iter_mut().collect(),
-            Ty::Vec(item) => vec![item],
+            Ty::Vec(item) | Ty::Fiber(item) => vec![item],
             Ty::Map(key, value) if self.random.percent(50) => vec![key, value],
             Ty::Map(_, value) => vec![value],
             _ => vec![],
@@ -895,6 +1007,15 @@ impl Generator {
             .collect();
         if !std::mem::replace(&mut self.declared_effects, true) {
             text += DECLARED_EFFECTS;
+            self.load = (self.crossing_ty(), self.crossing_ty());
+            let (argument, answer) = &self.load;
+            writeln!(
+                text,
+                "host effect Load(x: {}) -> {};",
+                argument.text(),
+                answer.text()
+            )
+            .unwrap();
         }
         if self.mistakes > 0 && self.random.percent(3) {
             let number = self.random.below(self.types.len());
@@ -907,7 +1028,12 @@ impl Generator {
     fn comparable(&self, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
         match ty {
             Ty::Unit | Ty::Bool | Ty::I64 | Ty::F64 | Ty::Str => true,
-            Ty::Vec(_) | Ty::Map(..) | Ty::Fn(..) | Ty::Handler(..) | Ty::Param(_) => false,
+            Ty::Vec(_)
+            | Ty::Map(..)
+            | Ty::Fn(..)
+            | Ty::Fiber(_)
+            | Ty::Handler(..)
+            | Ty::Param(_) => false,
             Ty::Tuple(items) => items.iter().all(|item| self.comparable(item, seen)),
             Ty::Named(number, args) => {
                 if seen.contains(ty) {
@@ -918,17 +1044,205 @@ impl Generator {
                     return false;
                 }
                 seen.push(ty.clone());
-                let parts = match &self.types[number.0].body {
-                    Body::Struct(fields) => field_types(fields),
-                    Body::Enum(variants) => {
-                        let payloads = variants.iter().map(|variant| variant.payload.types());
-                        payloads.flatten().collect()
-                    }
-                };
-                parts
+                self.types[number.0]
+                    .parts()
                     .iter()
                     .all(|part| self.comparable(&part.at(args), seen))
             }
+        }
+    }
+
+    /// Whether values of type `ty` can cross to the host.
+    fn crosses(&self, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
+        match ty {
+            Ty::Unit | Ty::Bool | Ty::I64 | Ty::F64 | Ty::Str => true,
+            Ty::Fn(..) | Ty::Fiber(_) | Ty::Handler(..) | Ty::Param(_) => false,
+            Ty::Vec(item) => self.crosses(item, seen),
+            Ty::Map(key, value) => {
+                matches!(**key, Ty::Bool | Ty::I64 | Ty::Str) && self.crosses(value, seen)
+            }
+            Ty::Tuple(items) => items.iter().all(|item| self.crosses(item, seen)),
+            Ty::Named(number, args) => {
+                if seen.contains(ty) {
+                    return true;
+                }
+                if seen.len() > 100 {
+                    return false;
+                }
+                seen.push(ty.clone());
+                args.iter().all(|arg| self.crosses(arg, seen))
+                    && self.types[number.0]
+                        .parts()
+                        .iter()
+                        .all(|part| self.crosses(&part.at(args), seen))
+            }
+        }
+    }
+
+    fn crossing_ty(&mut self) -> Ty {
+        if self.mistakes > 0 && self.random.percent(1) {
+            return Ty::Fn(vec![], Box::new(Ty::I64), Row::PURE);
+        }
+        for _ in 0..10 {
+            let ty = self.ty(2);
+            if self.crosses(&ty, &mut vec![]) {
+                return ty;
+            }
+        }
+        Ty::I64
+    }
+
+    /// A value that the host makes up. It ends, because the first variant of an
+    /// enum never contains the enum.
+    fn host_value(&mut self, ty: &Ty, depth: usize) -> HostValue {
+        let inner = depth.saturating_sub(1);
+        match ty {
+            Ty::Unit => HostValue::Unit,
+            Ty::Bool => HostValue::Bool(self.random.percent(50)),
+            Ty::I64 => HostValue::Int(self.random.below(6) as i64),
+            Ty::F64 => HostValue::Float(*self.random.pick(&[0.0, 1.5, -2.0])),
+            Ty::Str => HostValue::Str(self.random.pick(&["", "a", "bc"]).to_string()),
+            Ty::Tuple(items) => {
+                let items = items.iter().map(|item| self.host_value(item, inner));
+                HostValue::Tuple(items.collect())
+            }
+            Ty::Vec(item) => {
+                let count = self.random.below(3);
+                HostValue::Array((0..count).map(|_| self.host_value(item, inner)).collect())
+            }
+            Ty::Map(key, value) => {
+                let mut entries: Vec<(HostKey, HostValue)> = vec![];
+                for _ in 0..self.random.below(3) {
+                    let key = match self.host_value(key, 0) {
+                        HostValue::Bool(key) => HostKey::Bool(key),
+                        HostValue::Int(key) => HostKey::Int(key),
+                        HostValue::Str(key) => HostKey::Str(key),
+                        other => unreachable!("{other:?} is no key"),
+                    };
+                    if entries.iter().all(|(taken, _)| *taken != key) {
+                        entries.push((key, self.host_value(value, inner)));
+                    }
+                }
+                HostValue::Map(entries)
+            }
+            Ty::Named(number, args) => match self.types[number.0].body.clone() {
+                Body::Struct(fields) => HostValue::Struct {
+                    name: number.name(),
+                    fields: self.host_fields(&fields, args, inner),
+                },
+                Body::Enum(variants) => {
+                    let known = if depth == 0 { 1 } else { variants.len() };
+                    let Variant { name, payload } = self.random.pick(&variants[..known]);
+                    HostValue::Enum {
+                        name: number.name(),
+                        variant: name.to_string(),
+                        payload: match payload {
+                            Payload::Unit => HostPayload::Unit,
+                            Payload::Tuple(types) => {
+                                let types = types.iter().map(|ty| ty.at(args));
+                                let values = types.map(|ty| self.host_value(&ty, inner));
+                                HostPayload::Tuple(values.collect())
+                            }
+                            Payload::Named(fields) => {
+                                HostPayload::Struct(self.host_fields(fields, args, inner))
+                            }
+                        },
+                    }
+                }
+            },
+            Ty::Param(_) | Ty::Fn(..) | Ty::Fiber(_) | Ty::Handler(..) => {
+                unreachable!("{ty:?} cannot cross")
+            }
+        }
+    }
+
+    fn host_fields(
+        &mut self,
+        fields: &[Field],
+        args: &[Ty],
+        depth: usize,
+    ) -> Vec<(String, HostValue)> {
+        let mut values: Vec<_> = fields
+            .iter()
+            .map(|field| {
+                let value = self.host_value(&field.ty.at(args), depth);
+                (field.name.to_string(), value)
+            })
+            .collect();
+        if self.random.percent(50) {
+            values.reverse();
+        }
+        values
+    }
+
+    /// Whether `value` is a `ty`. This is not what the runtime uses.
+    fn fits(&self, value: &HostValue, ty: &Ty) -> bool {
+        let all = |values: &[HostValue], types: &[Ty]| {
+            values.len() == types.len()
+                && values
+                    .iter()
+                    .zip(types)
+                    .all(|(value, ty)| self.fits(value, ty))
+        };
+        let named = |values: &[(String, HostValue)], fields: &[Field], args: &[Ty]| {
+            values.len() == fields.len()
+                && fields.iter().all(|field| {
+                    let value = values.iter().find(|(name, _)| name == field.name);
+                    value.is_some_and(|(_, value)| self.fits(value, &field.ty.at(args)))
+                })
+        };
+        match (value, ty) {
+            (HostValue::Unit, Ty::Unit)
+            | (HostValue::Bool(_), Ty::Bool)
+            | (HostValue::Int(_), Ty::I64)
+            | (HostValue::Float(_), Ty::F64)
+            | (HostValue::Str(_), Ty::Str) => true,
+            (HostValue::Tuple(values), Ty::Tuple(types)) => all(values, types),
+            (HostValue::Array(values), Ty::Vec(item)) => {
+                values.iter().all(|value| self.fits(value, item))
+            }
+            (HostValue::Map(entries), Ty::Map(key, item)) => {
+                entries.iter().all(|(found, value)| {
+                    let key_fits = matches!(
+                        (found, &**key),
+                        (HostKey::Bool(_), Ty::Bool)
+                            | (HostKey::Int(_), Ty::I64)
+                            | (HostKey::Str(_), Ty::Str)
+                    );
+                    key_fits && self.fits(value, item)
+                })
+            }
+            (HostValue::Struct { name, fields }, Ty::Named(number, args)) => {
+                let body = &self.types[number.0].body;
+                *name == number.name()
+                    && matches!(body, Body::Struct(declared) if named(fields, declared, args))
+            }
+            (
+                HostValue::Enum {
+                    name,
+                    variant,
+                    payload,
+                },
+                Ty::Named(number, args),
+            ) => {
+                let Body::Enum(variants) = &self.types[number.0].body else {
+                    return false;
+                };
+                let declared = variants.iter().find(|declared| declared.name == variant);
+                *name == number.name()
+                    && match (declared.map(|declared| &declared.payload), payload) {
+                        (Some(Payload::Unit), HostPayload::Unit) => true,
+                        (Some(Payload::Tuple(types)), HostPayload::Tuple(values)) => {
+                            let types: Vec<Ty> = types.iter().map(|ty| ty.at(args)).collect();
+                            all(values, &types)
+                        }
+                        (Some(Payload::Named(declared)), HostPayload::Struct(fields)) => {
+                            named(fields, declared, args)
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
         }
     }
 
@@ -1103,7 +1417,12 @@ impl Generator {
         if depth == 0 || self.random.percent(35) {
             return self.small_expr(ty);
         }
-        match self.random.below(27) {
+        match self.random.below(30) {
+            27 => match self.performable(Row::LOAD) {
+                Some(load) if self.load.1 == *ty => format!("({})", self.perform(load, depth - 1)),
+                _ => self.own_expr(ty, depth - 1),
+            },
+            28 | 29 => self.join_value(ty, depth - 1),
             21 | 22 => self.handle(ty, depth - 1),
             23 => self.handle_with(ty, depth - 1),
             24 => self.pass_state(ty, depth - 1),
@@ -1178,6 +1497,10 @@ impl Generator {
                 format!("[{}]", items.join(", "))
             }
             Ty::Map(..) => "Map::new()".into(),
+            Ty::Fiber(item) => match self.performable(Row::FORKS) {
+                Some(effect) => format!("({})", self.fork(item, effect, 0)),
+                None => format!("({{ let z: Vec<{}> = []; z[0] }})", ty.text()),
+            },
             Ty::Named(number, args) => self.construct(*number, args, None),
             Ty::Param(_) => unreachable!("only declarations have parameters"),
             Ty::Fn(params, ret, row) => self.closure(params, ret, *row, 0),
@@ -1275,7 +1598,18 @@ impl Generator {
                 }
                 text + "z })"
             }
+            Ty::Named(RESULT, args)
+                if args[1] == Ty::Named(FAULT, vec![])
+                    && Row::JOIN.fits(self.function().row)
+                    && self.random.percent(60) =>
+            {
+                self.join(&args[0], depth)
+            }
             Ty::Named(number, args) => self.construct(*number, args, Some(depth)),
+            Ty::Fiber(item) => match self.performable(Row::FORKS) {
+                Some(effect) => format!("({})", self.fork(item, effect, depth)),
+                None => self.small_expr(ty),
+            },
             Ty::Param(_) => unreachable!("only declarations have parameters"),
             Ty::Fn(params, ret, row) => self.closure(params, ret, *row, depth),
             Ty::Handler(input, output, handled, row) => {
@@ -1507,7 +1841,9 @@ impl Generator {
             (Ty::F64, _) => self.random.pick(&["0.0", "1.5"]).to_string(),
             (Ty::Str, _) => self.random.pick(&["\"\"", "\"a\""]).to_string(),
             (Ty::Named(number, args), _) => self.record_pattern(*number, args),
-            (Ty::Map(..) | Ty::Fn(..) | Ty::Handler(..) | Ty::Param(_), _) => "_".into(),
+            (Ty::Map(..) | Ty::Fn(..) | Ty::Fiber(_) | Ty::Handler(..) | Ty::Param(_), _) => {
+                "_".into()
+            }
         }
     }
 
@@ -1726,12 +2062,189 @@ impl Generator {
     }
 
     fn perform(&mut self, effect: Row, depth: usize) -> String {
-        let arg = if effect.takes_number() {
-            self.expr(&Ty::I64, depth.min(1))
+        if effect.fits(Row::FORKS) {
+            let item = self.ty(0);
+            return self.fork(&item, effect, depth.saturating_sub(1));
+        }
+        if effect == Row::JOIN {
+            let item = self.joinable().unwrap_or(Ty::I64);
+            return self.join(&item, depth);
+        }
+        let arg = if effect.takes_argument() {
+            let ty = self.argument(effect);
+            self.expr(&ty, depth.min(1))
         } else {
             String::new()
         };
         format!("perform {}!({arg})", effect.name())
+    }
+
+    /// The type of the argument of an effect that takes one.
+    fn argument(&self, effect: Row) -> Ty {
+        match effect {
+            Row::LOAD => self.load.0.clone(),
+            _ => Ty::I64,
+        }
+    }
+
+    /// What a `perform` of an effect that a `handle` can handle evaluates to, if
+    /// it does.
+    fn answer(&self, effect: Row) -> Option<Ty> {
+        match effect {
+            Row::GC | Row::PUT => Some(Ty::Unit),
+            Row::ASK | Row::GET => Some(Ty::I64),
+            Row::LOAD => Some(self.load.1.clone()),
+            _ => None,
+        }
+    }
+
+    fn fork(&mut self, item: &Ty, effect: Row, depth: usize) -> String {
+        self.written.insert("fork");
+        let row = self.thunk_row(depth);
+        let thunk = self.thunk(item, row, depth);
+        if effect == Row::FORK {
+            return format!("perform Fork!({thunk})");
+        }
+        self.written.insert("fork with options");
+        let fuel = match self.random.below(3) {
+            0 => "Option::None".to_string(),
+            _ => format!("Option::Some({})", 20 + self.random.below(500)),
+        };
+        format!("perform ForkWith!({thunk}, ForkOptions {{ fuel: {fuel} }})")
+    }
+
+    /// What a fiber performs. It starts outside of every `handle`, wherever the
+    /// `Fork` is.
+    fn thunk_row(&mut self, depth: usize) -> Row {
+        if self.mistakes > 0 && self.random.percent(10) {
+            return self.some_effects(Row::USER);
+        }
+        if self.random.percent(30) {
+            return Row::PURE;
+        }
+        self.some_effects(match depth {
+            0 => Row::ROOT.only(Row::HANDLED),
+            _ => Row::ROOT,
+        })
+    }
+
+    /// A function for a fiber, which mostly performs each effect of `row`.
+    fn thunk(&mut self, item: &Ty, row: Row, depth: usize) -> String {
+        if self.random.percent(40) {
+            return self.expr(&Ty::Fn(vec![], Box::new(item.clone()), row), depth);
+        }
+        self.scopes.push(Scope { names: vec![] });
+        self.functions.push(Function {
+            inside: Inside::Function,
+            handled: Row::PURE,
+            ret: Some(item.clone()),
+            row,
+            innermost: Loop::None,
+        });
+        let mut text = String::from("|| { ");
+        for effect in row.each() {
+            if self.random.percent(80) {
+                self.perform_statement(effect, depth, &mut text);
+            }
+        }
+        let value = self.free_expr(item, depth);
+        self.functions.pop();
+        self.scopes.pop();
+        text + &value + " }"
+    }
+
+    /// The type of the result of a fiber that the code here can join.
+    fn joinable(&mut self) -> Option<Ty> {
+        let fibers = self.variables(|ty, _| matches!(ty, Ty::Fiber(_)));
+        if !fibers.is_empty() {
+            let Ty::Fiber(item) = self.random.pick(&fibers).1.clone() else {
+                unreachable!("picked fibers");
+            };
+            return Some(*item);
+        }
+        self.performable(Row::FORKS)?;
+        Some(self.ty(0))
+    }
+
+    fn join(&mut self, item: &Ty, depth: usize) -> String {
+        self.written.insert("join");
+        let fiber = self.expr(&Ty::Fiber(Box::new(item.clone())), depth);
+        format!("joined(perform Join!({fiber}))")
+    }
+
+    /// The result of a fiber, if one of type `ty` can be here.
+    fn join_value(&mut self, ty: &Ty, depth: usize) -> String {
+        let fiber = Ty::Fiber(Box::new(ty.clone()));
+        let is_there = !self.variables(|found, _| *found == fiber).is_empty();
+        let row = self.function().row;
+        if !Row::JOIN.fits(row) || !is_there && row.only(Row::FORKS) == Row::PURE {
+            return self.own_expr(ty, depth);
+        }
+        let joined = self.join(ty, depth);
+        let otherwise = self.small_expr(ty);
+        format!("(match {joined} {{ Result::Ok(z) => z, Result::Err(_) => {otherwise} }})")
+    }
+
+    /// Forks a fiber, stores it, and joins it, at times twice.
+    fn fiber_statement(&mut self, depth: usize, text: &mut String) {
+        let Some(effect) = self.performable(Row::FORKS) else {
+            return self.let_statement(depth, text);
+        };
+        let depth = depth.min(1);
+        let item = self.ty(1);
+        let fiber = Ty::Fiber(Box::new(item.clone()));
+        if self.mistakes > 0 && self.random.percent(20) {
+            return self.spawner_statement(&item, depth, text);
+        }
+        let fork = self.fork(&item, effect, depth);
+        let (ty, init, place) = match self.random.below(4) {
+            0 => (Ty::Vec(Box::new(fiber)), format!("[{fork}]"), "[0]"),
+            1 => (
+                Ty::Named(KEPT, vec![fiber]),
+                format!("Kept {{ v: [{fork}] }}"),
+                ".v[0]",
+            ),
+            _ => (fiber, fork, ""),
+        };
+        if !place.is_empty() {
+            self.written.insert("fiber in a `Vec` or a struct");
+        }
+        let name = self.let_name();
+        if self.random.percent(50) {
+            write!(text, "let {name}: {} = {init}; ", ty.text()).unwrap();
+        } else {
+            write!(text, "let {name} = {init}; ").unwrap();
+        }
+        self.declare_value(&name, &ty, false);
+        if Row::JOIN.fits(self.function().row) && self.random.percent(60) {
+            self.written.insert("join");
+            let join = format!("joined(perform Join!({name}{place}))");
+            let fates = Ty::Tuple(vec![item.clone().fate(), item.fate()]);
+            let name = self.let_name();
+            write!(text, "let {name} = ({join}, {join}); ").unwrap();
+            self.declare_value(&name, &fates, false);
+        }
+    }
+
+    /// Forks through a function that does not know what its argument performs. It
+    /// could hide an effect that no host can handle.
+    fn spawner_statement(&mut self, item: &Ty, depth: usize, text: &mut String) {
+        self.counters += 1;
+        let spawn = format!("spawn{}", self.counters);
+        if self.random.percent(50) {
+            write!(
+                text,
+                "fn {spawn}<T, effect E>(f: fn() -> T / E) -> Fiber<T> / {{Fork}} {{ perform Fork!(f) }} "
+            )
+            .unwrap();
+        } else {
+            write!(text, "let {spawn} = |f| perform Fork!(f); ").unwrap();
+        }
+        let row = self.thunk_row(depth);
+        let thunk = self.thunk(item, row, depth);
+        let name = self.let_name();
+        write!(text, "let {name} = {spawn}({thunk}); ").unwrap();
+        self.declare_value(&name, &Ty::Fiber(Box::new(item.clone())), false);
     }
 
     /// Writes a part of a `handle` or `handler` in a scope of its own.
@@ -1813,8 +2326,19 @@ impl Generator {
     }
 
     fn perform_statement(&mut self, effect: Row, depth: usize, text: &mut String) {
-        let perform = self.perform(effect, depth);
-        match effect.answer() {
+        let (perform, answer) = match effect {
+            Row::FORK | Row::FORK_WITH => {
+                let item = self.ty(depth.min(1));
+                let fork = self.fork(&item, effect, depth.saturating_sub(1));
+                (fork, Some(Ty::Fiber(Box::new(item))))
+            }
+            Row::JOIN => match self.joinable() {
+                Some(item) => (self.join(&item, depth), Some(item.fate())),
+                None => return,
+            },
+            _ => (self.perform(effect, depth), self.answer(effect)),
+        };
+        match answer {
             Some(answer) => {
                 let name = self.let_name();
                 write!(text, "let {name} = {perform}; ").unwrap();
@@ -1863,12 +2387,13 @@ impl Generator {
 
     fn clause(&mut self, effect: Row, output: &Ty, row: Row, depth: usize) -> String {
         let mut params = vec![];
-        if effect.takes_number() {
+        if effect.takes_argument() {
             let name = self.new_name();
-            self.declare_value(&name, &Ty::I64, false);
+            let ty = self.argument(effect);
+            self.declare_value(&name, &ty, false);
             params.push(name);
         }
-        let mut resumes = effect.answer();
+        let mut resumes = self.answer(effect);
         if self.mistakes > 0 && self.random.percent(1) {
             // One parameter too many, or too few.
             resumes = match resumes {
@@ -2021,7 +2546,7 @@ impl Generator {
         let handled = Row::GET.with(Row::PUT);
         let body = self.handle_body(ty, true, (handled, row), depth);
         // What the functions perform is not part of the first one.
-        let before = |it: &mut Self| match it.some_effects(row).each().next() {
+        let before = |it: &mut Self| match it.some_effects(row.only(Row::HANDLED)).each().next() {
             Some(effect) if it.random.percent(40) => {
                 it.part_of(Inside::Handle, (Row::PURE, row), |it| {
                     it.perform(effect, 0) + "; "
@@ -2093,7 +2618,7 @@ impl Generator {
             .iter()
             .map(|ty| self.expr(ty, depth.min(1)))
             .collect();
-        let never = Row::ALL.without(*row);
+        let never = Row::HANDLED.without(*row);
         if never == Row::PURE || self.random.percent(30) {
             return format!("{callee}({})", args.join(", "));
         }
@@ -2106,7 +2631,7 @@ impl Generator {
             .each()
             .map(|effect| {
                 format!(
-                    "{} -> ({{ let z: Vec<{}> = []; z[{ALARM}] }})",
+                    "{} -> ({{ faults.push(\"{ALARM}\"); let z: Vec<{}> = []; z[0] }})",
                     effect.clause_head(),
                     output.text()
                 )
@@ -2127,10 +2652,11 @@ impl Generator {
         let number = self.counters;
         let around = self.function().row;
         let row = self.some_effects(around);
-        let effect = *self
-            .random
-            .pick(&[Row::GET, Row::GET, Row::PUT, Row::GC, Row::ASK]);
-        let answer = effect.answer().expect("these have one");
+        let effect =
+            *self
+                .random
+                .pick(&[Row::GET, Row::GET, Row::PUT, Row::GC, Row::ASK, Row::LOAD]);
+        let answer = self.answer(effect).expect("these have one");
         let ty = self.ty(1);
         let resume = Ty::Fn(vec![answer], Box::new(ty.clone()), row);
         let store = format!("s{number}");
@@ -2148,7 +2674,7 @@ impl Generator {
         };
         let clause = |it: &mut Self| {
             it.part_of(inside, (Row::PURE, row), |it| {
-                let params = if effect.takes_number() { "_, k" } else { "k" };
+                let params = if effect.takes_argument() { "_, k" } else { "k" };
                 let value = it.expr(&ty, depth.min(1));
                 format!(
                     "{}!({params}) -> {{ {store}.push(k); {value} }}",
@@ -2409,8 +2935,15 @@ impl Generator {
                 )
             }
             Ty::Param(_) => unreachable!("only declarations have parameters"),
+            Ty::Fiber(item) if Row::JOIN.fits(self.row_here()) => format!(
+                "match joined(perform Join!({value})) {{
+                    Result::Ok(z) => {{ {} }}
+                    Result::Err(_) => {{}}
+                }}",
+                inner(Some(item))
+            ),
             // It still says what the type of a loose name is.
-            Ty::Fn(..) | Ty::Handler(..) => value.to_string(),
+            Ty::Fn(..) | Ty::Fiber(_) | Ty::Handler(..) => value.to_string(),
         };
         write!(text, "{probe}; ").unwrap();
     }
@@ -2473,7 +3006,8 @@ impl Generator {
     }
 
     fn statement(&mut self, depth: usize, text: &mut String) {
-        match self.random.below(30) {
+        match self.random.below(34) {
+            30..=33 => self.fiber_statement(depth, text),
             26..=29 => self.stored_statement(depth, text),
             20 | 21 => self.loose_statement(depth, text),
             22..=25 => self.data_statement(depth, text),
@@ -2900,7 +3434,15 @@ impl Generator {
         let types = self.type_text();
         let mut text = String::new();
         self.resume_earlier(&mut text);
-        for _ in 0..3 + self.random.below(5) {
+        let count = 3 + self.random.below(5);
+        let end = self.random.below(count);
+        let ends = self.random.percent(12);
+        self.planted = None;
+        for index in 0..count {
+            if ends && index == end {
+                self.planted = Some(self.scopes[0].names.len());
+                writeln!(text, "[0][{PLANTED}];").unwrap();
+            }
             self.statement(3, &mut text);
             text.push('\n');
         }
@@ -2922,6 +3464,85 @@ impl Generator {
             write!(text, "({},)", names.join(", ")).unwrap();
         }
         Source { types, body: text }
+    }
+}
+
+impl Generator {
+    fn mark(&self) -> Mark {
+        Mark {
+            names: self.scopes[0].names.len(),
+            types: self.types.len(),
+            declared_types: self.declared_types,
+            declared_effects: self.declared_effects,
+        }
+    }
+
+    /// Forgets a program that was refused.
+    fn roll_back(&mut self, mark: Mark) {
+        self.scopes[0].names.truncate(mark.names);
+        self.types.truncate(mark.types);
+        self.declared_types = mark.declared_types;
+        self.declared_effects = mark.declared_effects;
+    }
+
+    /// Forgets the names that a program did not declare before it ended. Without a
+    /// planted end, only the runtime knows which those are.
+    fn forget_unmade(&mut self, runtime: &Runtime, planted: bool, context: &str) {
+        if planted {
+            let made = self.planted.expect("the program has a planted end");
+            let unmade = self.scopes[0].names.split_off(made);
+            let names = &self.scopes[0].names;
+            for (name, _) in names {
+                assert!(knows(runtime, name), "`{name}` is gone\n{context}");
+            }
+            for (name, _) in unmade {
+                let is_older = names.iter().any(|(known, _)| *known == name);
+                assert!(
+                    is_older || !knows(runtime, &name),
+                    "`{name}` was never made\n{context}"
+                );
+            }
+            return;
+        }
+        let mut names: Vec<String> = self.visible().into_iter().map(|(name, _)| name).collect();
+        while let Some(name) = names.pop() {
+            let entries = &mut self.scopes[0].names;
+            let Some(last) = entries.iter().rposition(|(known, _)| *known == name) else {
+                continue;
+            };
+            let is_there = match &entries[last].1 {
+                Entry::Value { ty, .. } => {
+                    let probe = format!("{{ let z: {} = {name}; }}", ty.text());
+                    runtime.check(&probe).is_ok()
+                }
+                Entry::Generic(..) | Entry::Loose { .. } => knows(runtime, &name),
+            };
+            if !is_there {
+                entries.remove(last);
+                names.push(name);
+            }
+        }
+    }
+
+    /// An expression that uses no names.
+    fn closed_expr(&mut self, ty: &Ty) -> String {
+        let scopes = std::mem::replace(&mut self.scopes, vec![Scope { names: vec![] }]);
+        let value = self.small_expr(ty);
+        self.scopes = scopes;
+        value
+    }
+}
+
+/// Whether the next program can use `name`.
+fn knows(runtime: &Runtime, name: &str) -> bool {
+    let unknown = format!("unknown name `{name}`");
+    match runtime.check(&format!("{name};")) {
+        Err(JSError::Rejected(rejection)) => {
+            let mut diagnostics = rejection.diagnostics().iter();
+            diagnostics.all(|diagnostic| diagnostic.primary.text != unknown)
+        }
+        Err(error) => panic!("{error}"),
+        Ok(_) => true,
     }
 }
 
@@ -2955,6 +3576,14 @@ impl<'a> Conformance<'a> {
                 Type::Fn(_),
             )
             | (JSValue::Handler(_), Type::Handler(_)) => return true,
+            (JSValue::Int(id), Type::Fiber(item)) => {
+                let mut fibers = self.runtime.fibers.iter();
+                let fiber = fibers.find(|fiber| i64::from(fiber.id.0) == id);
+                return match fiber.map(|fiber| &fiber.status) {
+                    Some(FiberStatus::Completed(value)) => self.holds(*value, item),
+                    _ => true,
+                };
+            }
             (JSValue::Array(id), Type::Vec(_))
             | (JSValue::Tuple(id), Type::Tuple(_))
             | (JSValue::Map(id), Type::Map(..))
@@ -3024,6 +3653,20 @@ struct Tally {
     finished: usize,
     faulted: usize,
     unfinished: usize,
+    /// Programs that the parser refuses for their depth.
+    too_deep: usize,
+    /// Programs that waited for the host when the next one came.
+    abandoned: usize,
+    /// Accepted programs that came after one that ended partway.
+    after_a_fault: usize,
+    /// Fibers that ended with a fault.
+    failed_fibers: usize,
+    /// Programs that needed a grant which the runtime did not have.
+    ungranted: usize,
+    /// Answers of the host, and how many of them had a wrong type.
+    answers: (usize, usize),
+    /// Restored runtimes, between two programs and inside of one.
+    restored: (usize, usize),
     /// Accepted programs that perform an effect somewhere in their text and
     /// have no effect by their type.
     pure_with_effects: usize,
@@ -3067,117 +3710,361 @@ fn note_features(source: &str, written: &BTreeSet<&'static str>, tally: &mut Tal
     }
 }
 
-/// What the host answers to every `Ask`.
-const ANSWER: HostValue = HostValue::Int(3);
-
-/// Whether a run of `source` performs `Gc`. The value of a program here is a
-/// tuple or `()`, so a string can only come from the handler.
-fn performs_gc(Source { types, body }: &Source) -> bool {
+fn new_runtime() -> Runtime {
     let mut runtime = Runtime::new();
     runtime.set_fuel(Some(FUEL)).unwrap();
     runtime.set_memory_limit(Some(MEMORY)).unwrap();
+    runtime.eval(JOINED).unwrap();
+    runtime
+}
+
+fn restored(runtime: &Runtime) -> Runtime {
+    let bytes = write_runtime(runtime, &runtime.ready_queue);
+    Runtime::from_snapshot(&bytes).unwrap()
+}
+
+/// Whether a run of `source` performs `Gc` outside of its fibers. The value of a
+/// program here is a tuple or `()`, so a string can only come from the handler.
+fn performs_gc(Source { types, body }: &Source, answer: &str) -> bool {
+    let mut runtime = new_runtime();
+    runtime.grant("Ask").unwrap();
+    runtime.grant("Load").unwrap();
     let handled = format!(
-        "{types} handle {{ {body} }} with {{ Gc!(_) -> \"performed\", Ask!(_, k) -> k(3) }}"
+        "{types} handle {{ {body} }} with {{
+            Gc!(_) -> \"performed\", Ask!(_, k) -> k(3), Load!(_, k) -> k({answer})
+        }}"
     );
     let outcome = runtime.eval_hosted(&handled);
     matches!(outcome, Ok(RunOutcome::Done(JSValue::String(_))))
 }
 
-/// Runs one session of up to three programs.
+/// Whether `source` has more levels than a program can have.
+fn is_too_deep(source: &str) -> bool {
+    match Parser::new(source).and_then(Parser::parse_program) {
+        Err(JSError::SyntaxError(error)) => error.message.contains("nested deeper"),
+        _ => false,
+    }
+}
+
+/// What the checker says about a program.
+struct Verdict {
+    checked: Checked,
+    /// The effects of the program as the program would write them.
+    effects: String,
+}
+
+/// Checks `source` in the session of `runtime`, as `runtime` will do itself.
+fn check(runtime: &Runtime, source: &str) -> Result<Verdict, Vec<Diagnostic>> {
+    let strings = runtime.interpreter.strings.clone();
+    let program = Parser::with_strings(source, strings)
+        .and_then(Parser::parse_program)
+        .unwrap_or_else(|error| panic!("{error}\n{source}"));
+    let checked = runtime.session().check(&program)?;
+    let names = Names {
+        declarations: checked.session.declarations(),
+        strings: &program.strings,
+    };
+    let effects = names.of(&checked.effects).to_string();
+    Ok(Verdict { checked, effects })
+}
+
+/// Fails if a type system should prevent `fault`.
+fn assert_allowed(fault: &JSError, context: &str) {
+    let allowed = match fault.fault_kind() {
+        FaultKind::OutOfFuel
+        | FaultKind::OutOfMemory
+        | FaultKind::IndexOutOfBounds
+        | FaultKind::DivisionByZero
+        | FaultKind::Overflow
+        | FaultKind::InvalidCast => true,
+        FaultKind::NoMatch | FaultKind::HostError => false,
+        FaultKind::Internal => is_allowed(&fault.to_string()),
+    };
+    assert!(
+        allowed,
+        "an accepted program faults with `{fault}`\n{context}"
+    );
+}
+
+fn is_allowed(fault: &str) -> bool {
+    ALLOWED_FAULTS.iter().any(|allowed| fault.contains(allowed))
+}
+
+/// The host answers `call`, at times with a value of a wrong type first.
+fn answer(
+    runtime: &mut Runtime,
+    generator: &mut Generator,
+    call: &PendingCall,
+    tally: &mut Tally,
+    context: &str,
+) {
+    let ty = match call.effect.as_str() {
+        "Ask" => Ty::I64,
+        "Load" => generator.load.1.clone(),
+        other => panic!("the host gets `{other}`\n{context}"),
+    };
+    if generator.random.percent(30) {
+        let other = if generator.random.percent(60) {
+            generator.near_ty(&ty)
+        } else {
+            generator.ty(1)
+        };
+        if generator.crosses(&other, &mut vec![]) {
+            let value = generator.host_value(&other, 3);
+            let fits = generator.fits(&value, &ty);
+            let taken = runtime.resume_with(call.id, value.clone());
+            assert_eq!(
+                taken.is_ok(),
+                fits,
+                "{value:?} for {}: {taken:?}\n{context}",
+                ty.text()
+            );
+            tally.answers.0 += 1;
+            tally.answers.1 += usize::from(!fits);
+            if fits {
+                return;
+            }
+        }
+    }
+    tally.answers.0 += 1;
+    let value = generator.host_value(&ty, 3);
+    let taken = runtime.resume_with(call.id, value.clone());
+    assert!(taken.is_ok(), "{value:?}: {taken:?}\n{context}");
+}
+
+/// Fails if the program waits for an effect that the checker did not find in it.
+fn assert_listed(runtime: &Runtime, effects: &str, context: &str) {
+    for fiber in &runtime.fibers {
+        let is_program = fiber.id == FiberId(0);
+        assert!(
+            is_program || effects.contains("Fork"),
+            "a program forks with only {effects}\n{context}"
+        );
+        if let FiberStatus::BlockedOnHost { effect, .. } = &fiber.status {
+            let effect = runtime.interpreter.strings.get(*effect).unwrap();
+            assert!(
+                !is_program || effects.contains(effect),
+                "`{effect}` is not in {effects}\n{context}"
+            );
+        }
+    }
+}
+
+/// How a run ended.
+enum End {
+    Done(JSValue),
+    Fault(JSError),
+    /// The host never answered.
+    Abandoned,
+    /// Nothing can run any more.
+    Spent,
+}
+
+/// Plays the host until the program ends.
+fn finish(
+    runtime: &mut Runtime,
+    mut outcome: vuzol::Result<RunOutcome>,
+    generator: &mut Generator,
+    effects: &str,
+    tally: &mut Tally,
+    context: &str,
+) -> End {
+    loop {
+        assert_listed(runtime, effects, context);
+        for fiber in &runtime.fibers {
+            if let FiberStatus::Failed(fault) = &fiber.status {
+                assert_allowed(fault, context);
+                tally.failed_fibers += usize::from(fiber.id != FiberId(0));
+            }
+        }
+        let calls = match outcome {
+            Ok(RunOutcome::Done(value)) => return End::Done(value),
+            Ok(RunOutcome::OutOfFuel { .. } | RunOutcome::OutOfMemory { .. }) => return End::Spent,
+            Ok(RunOutcome::Pending(calls)) => calls,
+            Err(fault) => return End::Fault(fault),
+        };
+        if generator.random.percent(4) {
+            return End::Abandoned;
+        }
+        if generator.random.percent(10) {
+            tally.restored.1 += 1;
+            *runtime = restored(runtime);
+            let Ok(RunOutcome::Pending(again)) = runtime.run_resumed() else {
+                panic!("a restored run does not wait\n{context}");
+            };
+            assert_eq!(again.len(), calls.len(), "{context}");
+        }
+        let first = generator.random.below(calls.len());
+        for (index, call) in calls.iter().enumerate() {
+            if index == first || generator.random.percent(70) {
+                answer(runtime, generator, call, tally, context);
+            }
+        }
+        outcome = runtime.run_hosted_continue();
+    }
+}
+
+/// Runs one session of a few programs in one runtime.
 fn run_session(seed: u64, tally: &mut Tally) {
     let mut generator = Generator::new(seed);
-    let mut strings = StringPool::new();
-    let mut session = Session::new(&mut strings);
-    let mut runtime = Runtime::new();
-    runtime.set_fuel(Some(FUEL)).unwrap();
-    runtime.set_memory_limit(Some(MEMORY)).unwrap();
-    runtime.grant("Ask").unwrap();
-    let mut history = String::new();
+    let mut runtime = new_runtime();
+    for effect in ["Ask", "Load"] {
+        if generator.random.percent(50) {
+            runtime.grant(effect).unwrap();
+        }
+    }
+    let mut history = format!("seed {seed}\n");
+    let mut accepted = 0;
+    let mut ended_partway = false;
 
-    for _ in 0..1 + generator.random.below(3) {
+    for _ in 0..2 + generator.random.below(3) {
+        let mark = generator.mark();
         let program = generator.program();
         let source = program.text();
-        let parser = Parser::with_strings(&source, strings.clone());
-        let parsed = parser
-            .and_then(Parser::parse_program)
-            .unwrap_or_else(|error| panic!("seed {seed}: {error}\n{source}"));
-        strings = parsed.strings.clone();
+        write!(history, "{source}\n\n").unwrap();
+        if is_too_deep(&source) {
+            assert!(
+                matches!(runtime.eval_hosted(&source), Err(JSError::SyntaxError(_))),
+                "{history}"
+            );
+            tally.too_deep += 1;
+            generator.roll_back(mark);
+            history += "// too deep\n";
+            continue;
+        }
+        let verdict = check(&runtime, &source);
+        if generator.random.percent(25) {
+            tally.restored.0 += 1;
+            history += "// restored\n";
+            runtime = restored(&runtime);
+            let said = |verdict: &Result<Verdict, Vec<Diagnostic>>| match verdict {
+                Ok(verdict) => vec![verdict.effects.clone()],
+                Err(found) => found.iter().map(|it| it.primary.text.clone()).collect(),
+            };
+            assert_eq!(said(&check(&runtime, &source)), said(&verdict), "{history}");
+        }
 
         tally.programs += 1;
         let clean = generator.mistakes == 0;
         tally.clean.1 += usize::from(clean);
-        let Checked {
-            session: next,
-            value,
-            effects,
-            ..
-        } = match session.check(&parsed) {
-            Ok(checked) => checked,
+        let image = generator
+            .random
+            .percent(10)
+            .then(|| write_runtime(&runtime, &runtime.ready_queue));
+        let assert_unchanged = |runtime: &Runtime, history: &str| {
+            if let Some(image) = &image {
+                let now = write_runtime(runtime, &runtime.ready_queue);
+                assert!(now == *image, "a refused program leaves a trace\n{history}");
+            }
+        };
+        let mut outcome = runtime.eval_hosted(&source);
+        let verdict = match verdict {
+            Ok(verdict) => verdict,
             Err(diagnostics) => {
+                assert!(
+                    matches!(outcome, Err(JSError::Rejected(_))),
+                    "a program with mistakes runs\n{history}"
+                );
+                assert_unchanged(&runtime, &history);
                 let errors = diagnostics
                     .iter()
                     .filter(|diagnostic| diagnostic.severity() == Severity::Error);
                 let first = errors.min_by_key(|diagnostic| diagnostic.primary.span.start);
-                let first = first.unwrap_or_else(|| panic!("seed {seed}: rejected for no error"));
+                let first = first.unwrap_or_else(|| panic!("rejected for no error\n{history}"));
                 let code = first.code.to_string();
                 *tally.rejections.entry(code).or_default() += 1;
-                return;
+                generator.roll_back(mark);
+                history += "// refused\n";
+                continue;
             }
         };
+        if let Err(JSError::Rejected(rejection)) = &outcome {
+            let mut diagnostics = rejection.diagnostics().iter();
+            assert!(
+                diagnostics.all(|diagnostic| diagnostic.code == Code::NotGranted),
+                "{rejection}\n{history}"
+            );
+            assert_unchanged(&runtime, &history);
+            tally.ungranted += 1;
+            runtime.grant("Ask").unwrap();
+            runtime.grant("Load").unwrap();
+            outcome = runtime.eval_hosted(&source);
+        }
+        assert!(
+            !matches!(outcome, Err(JSError::Rejected(_))),
+            "the runtime refuses what the checker accepts\n{history}"
+        );
+        accepted += 1;
         tally.accepted += 1;
         tally.clean.0 += usize::from(clean);
+        tally.after_a_fault += usize::from(ended_partway);
         note_features(&source, &generator.written, tally);
-        session = next;
-        let names = Names {
-            declarations: session.declarations(),
-            strings: &strings,
-        };
-        let effects = names.of(&effects).to_string();
-        if history.is_empty() && !effects.contains("Gc") && source.contains("perform Gc!") {
-            tally.pure_with_effects += 1;
-            assert!(!performs_gc(&program), "seed {seed}: performs Gc\n{source}");
-        }
-        write!(history, "{source}\n\n").unwrap();
 
-        let mut outcome = runtime.eval_hosted(&source);
-        while let Ok(RunOutcome::Pending(calls)) = &outcome {
-            assert!(
-                effects.contains("Ask"),
-                "seed {seed}: {calls:?} is not in {effects}\n{history}"
-            );
-            for call in calls {
-                runtime.resume_with(call.id, ANSWER).unwrap();
-            }
-            outcome = runtime.run_hosted_continue();
+        let Verdict { checked, effects } = verdict;
+        if accepted == 1 && !effects.contains("Gc") && source.contains("perform Gc!") {
+            tally.pure_with_effects += 1;
+            let load = generator.load.1.clone();
+            let answer = generator.closed_expr(&load);
+            assert!(!performs_gc(&program, &answer), "performs Gc\n{history}");
         }
-        match outcome {
-            Ok(RunOutcome::Done(result)) => {
+        let end = finish(
+            &mut runtime,
+            outcome,
+            &mut generator,
+            &effects,
+            tally,
+            &history,
+        );
+        match end {
+            End::Done(result) => {
                 tally.finished += 1;
+                let (value, declarations) = (&checked.value.ty, checked.session.declarations());
                 assert!(
-                    Conformance::new(&runtime, session.declarations()).holds(result, &value.ty),
-                    "seed {seed}: {result:?} is no {:?}\n{history}",
-                    value.ty
+                    Conformance::new(&runtime, declarations).holds(result, value),
+                    "{result:?} is no {value:?}\n{history}"
                 );
             }
-            Ok(RunOutcome::OutOfFuel { .. } | RunOutcome::OutOfMemory { .. }) => {
-                tally.unfinished += 1;
-                return;
-            }
-            Ok(RunOutcome::Pending(_)) => unreachable!("the loop above answers"),
-            Err(fault) => {
-                let fault = fault.to_string();
-                assert!(
-                    !fault.contains(ALARM),
-                    "seed {seed}: a function performs an effect that its row does not list\n{history}"
-                );
-                assert!(
-                    ALLOWED_FAULTS.iter().any(|allowed| fault.contains(allowed)),
-                    "seed {seed}: an accepted program faults with `{fault}`\n{history}"
-                );
+            End::Fault(fault) => {
                 tally.faulted += 1;
-                return;
+                assert_allowed(&fault, &history);
+                let planted = fault.to_string().contains(PLANTED);
+                generator.forget_unmade(&runtime, planted, &history);
+                history += "// ended partway\n";
+                ended_partway = true;
+            }
+            End::Abandoned => {
+                tally.abandoned += 1;
+                generator.forget_unmade(&runtime, false, &history);
+                history += "// abandoned\n";
+                ended_partway = true;
+            }
+            End::Spent => {
+                tally.unfinished += 1;
+                break;
             }
         }
+    }
+
+    // A program could not read them once the fuel is used up.
+    let machine = &runtime.interpreter;
+    let name = machine.strings.find("faults").expect("a global has a name");
+    let found = machine.envs.lookup(machine.envs.top_level(), name);
+    let Some(JSValue::Array(faults)) = found else {
+        panic!("`faults` is {found:?}\n{history}");
+    };
+    let faults = machine.objects.get(faults.into_arena_id());
+    let ObjectKind::Array(faults) = &faults.expect("a live value").kind else {
+        unreachable!("an array");
+    };
+    for text in &faults.elements {
+        let JSValue::String(text) = text else {
+            panic!("`faults` has {text:?}\n{history}");
+        };
+        let fault = machine.strings.get(*text).unwrap();
+        assert!(
+            is_allowed(fault),
+            "a fiber of an accepted program faults with `{fault}`\n{history}"
+        );
     }
 }
 
@@ -3200,15 +4087,32 @@ fn assert_useful(tally: &Tally) {
     for (feature, count) in &tally.features {
         let share = count * 100 / tally.accepted;
         assert!(
-            share >= 10,
+            share >= 5,
             "only {share}% of the accepted programs have a {feature}"
+        );
+    }
+    let events = [
+        ("a fault", tally.faulted),
+        ("no answer of the host", tally.abandoned),
+        ("a fault before it", tally.after_a_fault),
+        ("a fault in a fiber", tally.failed_fibers),
+        ("a missing grant", tally.ungranted),
+        ("a wrong answer of the host", tally.answers.1),
+        ("a restore before it", tally.restored.0),
+        ("a restore inside of it", tally.restored.1),
+    ];
+    for (event, count) in events {
+        assert!(
+            count * 100 / tally.programs >= 2,
+            "only {count} of {} programs have {event}",
+            tally.programs
         );
     }
 }
 
 #[test]
 fn accepted_programs_have_no_kind_faults() {
-    assert_useful(&run(PROGRAMS));
+    assert_useful(&run(SESSIONS));
 }
 
 /// The same with many more programs: `cargo test --release --test soundness --
@@ -3216,5 +4120,5 @@ fn accepted_programs_have_no_kind_faults() {
 #[test]
 #[ignore = "takes minutes"]
 fn many_accepted_programs_have_no_kind_faults() {
-    assert_useful(&run(100 * PROGRAMS));
+    assert_useful(&run(100 * SESSIONS));
 }

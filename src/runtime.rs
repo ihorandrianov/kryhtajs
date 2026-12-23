@@ -402,6 +402,15 @@ impl Runtime {
         })
     }
 
+    /// What the next program can use: the declarations of the programs so far and
+    /// the bindings that they made.
+    pub fn session(&self) -> Session {
+        let mut session = self.interpreter.session.clone();
+        // The last program may have ended before it made all of its bindings.
+        session.keep_globals(self.interpreter.envs.top_level_depth());
+        session
+    }
+
     /// Checks `source` against what the programs so far declared, without
     /// running it. Answers the warnings. The host effects that the program needs
     /// are no error here, because they depend on how it is run.
@@ -439,10 +448,8 @@ impl Runtime {
         let program =
             Parser::with_state(source, self.interpreter.strings.clone(), self.ast.clone())?
                 .parse_program()?;
-        let mut session = self.interpreter.session.clone();
-        // The last program may have ended before it made all of its bindings.
-        session.keep_globals(self.interpreter.envs.top_level_depth());
-        let checked = session
+        let checked = self
+            .session()
             .into_checked(&program)
             .map_err(|errors| rejected(source, errors))?;
         Ok((program, checked))

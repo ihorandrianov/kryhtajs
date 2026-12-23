@@ -344,7 +344,7 @@ impl Checker<'_> {
     /// the host effects to `uses`.
     fn settle_forks(&mut self, uses: &mut Vec<HostUse>) {
         for fork in std::mem::take(&mut self.forks) {
-            self.solver.close_row(&fork.row);
+            // Nothing adds an effect to an unsolved tail after this: `finish` closes it.
             let row = self.solver.zonk_row(&fork.row);
             let mut refused = vec![];
             let mut known = BTreeSet::new();
