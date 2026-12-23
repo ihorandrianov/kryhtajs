@@ -1817,6 +1817,318 @@ error[E0267]: `return` cannot leave a `handle`
     }
 }
 
+mod handler_values {
+    use super::*;
+
+    const EFFECTS: &str = "effect Get() -> i64; effect Put(v: i64); effect Fail(why: str) -> !;
+        host effect Ask(q: str) -> str; ";
+
+    #[track_caller]
+    fn handler_accepts(source: &str, expected: &str) {
+        accepts(&format!("{EFFECTS}{source}"), expected);
+    }
+
+    #[track_caller]
+    fn handler_rejects(source: &str, expected: &[&str]) {
+        rejects(&format!("{EFFECTS}{source}"), expected);
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_handler_is_a_value_with_a_type() {
+        handler_accepts(
+            "handler { Get!(resume) -> resume(1) }",
+            "Handler<_, _, {Get}, _>",
+        );
+        handler_accepts(
+            "handler { Get!(resume) -> resume(1), Put!(v, resume) -> 1, return(x) -> x * 2 }",
+            "Handler<i64, i64, {Get, Put}, _>",
+        );
+        handler_accepts(
+            "handler { Fail!(why) -> { perform Print!(why); Option::None } return(x) -> Option::Some(x) }",
+            "Handler<_, Option<_>, {Fail}, {Print, .._}>",
+        );
+        handler_accepts("handler {}", "Handler<_, _, {}, _>");
+        handler_accepts(
+            "let h = handler { Get!(resume) -> resume(42) }; handle { perform Get!() } with h",
+            "i64",
+        );
+        handler_accepts("handle { 1 } with handler { return(x) -> \"a\" }", "str");
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_let_bound_handler_is_generic() {
+        handler_accepts(
+            "let h = handler { Get!(resume) -> resume(42) };
+             (handle { perform Get!() } with h, handle { perform Get!(); \"a\" } with h)",
+            "(i64, str)",
+        );
+        // Each use has a row of its own.
+        handler_accepts(
+            "let h = handler { Get!(resume) -> resume(42) };
+             fn pure() -> i64 { handle { perform Get!() } with h }
+             fn log() -> i64 / {Print} { handle { perform Print!(1); perform Get!() } with h }
+             pure()",
+            "i64",
+        );
+        // What is in a `Vec` has one type.
+        handler_accepts(
+            "let hs = [handler { Get!(resume) -> resume(42) }];
+             handle { perform Get!() } with hs[0];
+             hs",
+            "Vec<Handler<i64, i64, {Get}, {}>>",
+        );
+        handler_rejects(
+            "let hs = [handler { Get!(resume) -> resume(42) }];
+             handle { perform Get!() } with hs[0];
+             handle { \"a\" } with hs[0]",
+            &["E0308 ‹\"a\"› expected `i64`, found `str`"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_handler_can_pass_a_state_on() {
+        handler_accepts(
+            "let state = handler {
+                 Put!(v, resume) -> |s| resume(())(v),
+                 Get!(resume) -> |s| resume(s)(s),
+                 return(x) -> |s| (x, s)
+             };
+             fn twice() -> i64 / {Get, Put} { perform Put!(perform Get!() * 2); perform Get!() }
+             let run = handle { twice() } with state;
+             let log = handle { perform Print!(1); twice(); \"a\" } with state;
+             (run(1), log(2))",
+            "((i64, i64), (str, i64)) / {Print}",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_body_has_exactly_the_row_of_its_handler() {
+        // Allowing the effects around the `handle` in its body would give
+        // `resume` a row without `Print`, although it performs that.
+        handler_rejects(
+            "fn run(h: Handler<i64, i64, {Get}, {}>) -> i64 / {Print} {
+                 handle { let a = perform Get!(); perform Print!(a); a } with h
+             }",
+            &["E0401 ‹perform Print!(a)› the handler does not allow `Print` here"],
+        );
+        handler_accepts(
+            "fn run(h: Handler<i64, i64, {Get}, {Print}>) -> i64 / {Print, Gc} {
+                 perform Gc!();
+                 handle { let a = perform Get!(); perform Print!(a); a } with h
+             }",
+            "()",
+        );
+        handler_accepts(
+            "let ks = [];
+             let h = handler { Get!(resume) -> { ks.push(resume); 0 } };
+             handle { let a = perform Get!(); perform Print!(a); a } with h;
+             ks",
+            "Vec<fn(i64) -> i64 / {Print}> / {Print}",
+        );
+        handler_rejects(
+            "let ks: Vec<fn(i64) -> i64> = [];
+             let h = handler { Get!(resume) -> { ks.push(resume); 0 } };
+             handle { let a = perform Get!(); perform Print!(a); a } with h;",
+            &["E0401 ‹perform Print!(a)› the handler does not allow `Print` here"],
+        );
+        // The row of the handler counts even if the body is pure.
+        handler_rejects(
+            "fn run(h: Handler<i64, i64, {Get}, {Print}>) -> i64 { handle { 1 } with h }",
+            &["E0401 ‹handle { 1 } with h› `run` does not declare `Print`"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_handler_is_checked_against_a_written_type() {
+        handler_accepts(
+            "struct Holder { h: Handler<i64, str, {Get}, {Print}> }
+             fn make(n: i64) -> Handler<i64, str, {Get}, {Print}> {
+                 handler { Get!(resume) -> { perform Print!(n); resume(n) } return(x) -> \"a\" }
+             }
+             let all: Vec<Holder> = [
+                 Holder { h: make(1) },
+                 Holder { h: handler { Get!(resume) -> \"b\", return(x) -> \"c\" } },
+             ];
+             handle { perform Get!() } with all[1].h",
+            "str / {Print}",
+        );
+        handler_rejects(
+            "let h: Handler<i64, i64, {Get}, {}> = handler {
+                 Get!(resume) -> { perform Print!(1); resume(\"a\") }
+             };",
+            &[
+                "E0401 ‹perform Print!(1)› this handler must not perform `Print`",
+                "E0308 ‹\"a\"› expected `i64`, found `str`",
+            ],
+        );
+        handler_rejects(
+            "let h: Handler<i64, i64, {Get}, {}> = handler { Get!(resume) -> \"a\" };",
+            &["E0308 ‹\"a\"› expected `i64`, found `str`"],
+        );
+        handler_rejects(
+            "let h: Handler<i64, str, {Get}, {}> = handler { Get!(resume) -> \"a\" };",
+            &[
+                "E0308 ‹handler { Get!(resume) -> \"a\" }› expected `Handler<i64, str, {Get}, {}>`, found `Handler<i64, i64, {Get}, {}>`",
+            ],
+        );
+        handler_rejects(
+            "let h: Handler<i64, i64, {Get, Put}, {}> = handler { Get!(resume) -> 1 };",
+            &[
+                "E0308 ‹handler { Get!(resume) -> 1 }› expected `Handler<i64, i64, {Get, Put}, {}>`, found `Handler<i64, i64, {Get}, _>`",
+            ],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn two_handler_types_are_equal_or_do_not_fit() {
+        handler_rejects(
+            "fn run(h: Handler<i64, i64, {Get}, {Print}>) -> i64 / {Print} {
+                 handle { perform Get!() } with h
+             }
+             |h: Handler<i64, i64, {Get}, {}>| run(h)",
+            &[
+                "E0308 ‹h› expected `Handler<i64, i64, {Get}, {Print}>`, found `Handler<i64, i64, {Get}, {}>`",
+            ],
+        );
+        handler_rejects(
+            "|h: Handler<i64, i64, {Get, Put}, {}>| { let g: Handler<i64, i64, {Get}, {}> = h; }",
+            &[
+                "E0308 ‹h› expected `Handler<i64, i64, {Get}, {}>`, found `Handler<i64, i64, {Get, Put}, {}>`",
+            ],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_function_can_be_generic_over_the_row_of_a_handler() {
+        handler_accepts(
+            "fn run<T, effect E>(h: Handler<T, T, {Get}, E>, body: fn() -> T / {Get, ..E}) -> T / E {
+                 handle { body() } with h
+             }
+             let a = run(handler { Get!(resume) -> resume(1) }, || perform Get!());
+             let b = run(
+                 handler { Get!(resume) -> { perform Gc!(); resume(1) } },
+                 || { perform Print!(1); perform Get!() }
+             );
+             (a, b)",
+            "(i64, i64) / {Print, Gc}",
+        );
+        handler_rejects(
+            "fn run<effect E>(h: Handler<i64, i64, {Get}, E>) -> i64 / E {
+                 handle { perform Print!(1); perform Get!() } with h
+             }",
+            &["E0401 ‹perform Print!(1)› the handler does not allow `Print` here"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn only_a_handler_handles() {
+        handler_rejects(
+            "handle { 1 } with (1)",
+            &["E0308 ‹(1)› expected a handler, found `i64`"],
+        );
+        handler_rejects(
+            "|h| handle { 1 } with h",
+            &["E0282 ‹h› the type must be known here"],
+        );
+        handler_rejects(
+            "handle { 1 } with nope",
+            &["E0425 ‹nope› unknown name `nope`"],
+        );
+        handler_rejects(
+            "[handler { Get!(resume) -> resume(1) }]",
+            &[
+                "E0282 ‹handler { Get!(resume) -> resume(1) }› cannot tell what this handler takes and returns",
+            ],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_handler_type_names_each_effect_once() {
+        handler_rejects(
+            "fn f(h: Handler<i64, i64, {Get, Get}, {}>) {}",
+            &["E0201 ‹Get› a second `Get`"],
+        );
+        handler_rejects(
+            "fn f(h: Handler<i64, i64, {Print, Nope}, {Nope}>) {}",
+            &[
+                "E0407 ‹Print› only the runtime handles `Print`",
+                "E0405 ‹Nope› unknown effect `Nope`",
+                "E0405 ‹Nope› unknown effect `Nope`",
+            ],
+        );
+        handler_accepts("fn f(h: Handler<i64, i64, {Get}, {Get}>) {}", "()");
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn nothing_leaves_a_handler() {
+        handler_rejects(
+            "fn f() -> i64 { let h = handler { Get!(resume) -> return 1 }; 1 }",
+            &["E0267 ‹return 1› this would leave the `handler`"],
+        );
+        handler_rejects(
+            "fn f(h: Handler<i64, i64, {Get}, {}>) -> i64 { handle { return 1 } with h }",
+            &["E0267 ‹return 1› this would leave the `handle`"],
+        );
+        // The clauses decide whether the `handle` ends.
+        handler_rejects(
+            "fn f(h: Handler<!, i64, {Fail}, {}>) -> i64 { handle { perform Fail!(\"a\") } with h; }",
+            &["E0308 ‹}› expected `i64`, found `()`"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn mistakes_with_a_handler_are_explained() {
+        assert_eq!(
+            rendered(
+                "effect Get() -> i64;\nfn run(h: Handler<i64, i64, {Get}, {}>) -> i64 / {Print} {\n    handle { perform Print!(1); perform Get!() } with h\n}"
+            ),
+            "\
+error[E0401]: missing effect `Print`
+ --> job.vzl:3:14
+  |
+3 |     handle { perform Print!(1); perform Get!() } with h
+  |              ^^^^^^^^^^^^^^^^^                        - this is a `Handler<i64, i64, {Get}, {}>`
+  |              |
+  |              the handler does not allow `Print` here
+  |
+  = help: `resume` runs this body, so the type of the handler must be `Handler<i64, i64, {Get}, {Print}>`
+"
+        );
+        assert_eq!(
+            rendered(
+                "effect Get() -> i64;\nlet h: Handler<i64, i64, {Get}, {}> = handler {\n    Get!(resume) -> { perform Print!(1); resume(1) }\n};"
+            ),
+            "\
+error[E0401]: missing effect `Print`
+ --> job.vzl:3:23
+  |
+2 | let h: Handler<i64, i64, {Get}, {}> = handler {
+  |        ---------------------------- expected because of this type
+3 |     Get!(resume) -> { perform Print!(1); resume(1) }
+  |                       ^^^^^^^^^^^^^^^^^ this handler must not perform `Print`
+"
+        );
+        let error = rendered(
+            "effect Get() -> i64; let h: Handler<i64, str, {Get}, {}> = handler { Get!(k) -> k(1) };",
+        );
+        assert!(
+            error.contains("help: add a clause that makes the `str`, as in `return(x) -> ..`"),
+            "{error}"
+        );
+    }
+}
+
 mod sessions {
     use super::*;
 
