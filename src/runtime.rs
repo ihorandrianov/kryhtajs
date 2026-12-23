@@ -22,6 +22,11 @@ use crate::value::JSValue;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FiberId(pub u32);
 
+impl FiberId {
+    /// The fiber that runs the program itself.
+    pub(crate) const ROOT: Self = Self(0);
+}
+
 #[derive(Debug, Clone)]
 pub enum FiberStatus {
     Ready,
@@ -460,7 +465,7 @@ impl Runtime {
         self.steps_total = 0;
 
         let root_fiber = Fiber {
-            id: FiberId(0),
+            id: FiberId::ROOT,
             control: self.interpreter.control.clone(),
             cont: self.interpreter.cont,
             env: self.interpreter.env,
@@ -469,8 +474,10 @@ impl Runtime {
         };
 
         self.fibers.push(root_fiber);
-        self.ready_queue.push_back(FiberId(0));
-        self.next_fiber_id = 1;
+        self.ready_queue.push_back(FiberId::ROOT);
+        // Never an id of an earlier run: the program can still hold it, and
+        // then it would join a fiber of another type.
+        self.next_fiber_id = self.next_fiber_id.max(1);
 
         let result = self.run_scheduler(ast);
         self.finish_run(result)
@@ -653,8 +660,16 @@ impl Runtime {
         calls
     }
 
+    fn root_status(&self) -> Option<&FiberStatus> {
+        let root = self.fibers.iter().find(|f| f.id == FiberId::ROOT);
+        root.map(|fiber| &fiber.status)
+    }
+
     fn run_scheduler(&mut self, ast: &AstArena) -> Result<RunOutcome> {
-        let mut main_result = JSValue::Unit;
+        // Its fault ended the run, and the other fibers with it.
+        if let Some(FiberStatus::Failed(error)) = self.root_status() {
+            return Err(error.clone());
+        }
 
         loop {
             if self.current.is_none() {
@@ -663,15 +678,15 @@ impl Runtime {
                     if !pending.is_empty() {
                         return Ok(RunOutcome::Pending(pending));
                     }
-                    // Prefer the root fiber's recorded result: on a continued
-                    // or resumed run, the root may have completed in an
-                    // earlier scheduler entry, where the local `main_result`
-                    // never saw it.
-                    let root = self.fibers.iter().find_map(|f| match (&f.id, &f.status) {
-                        (FiberId(0), FiberStatus::Completed(v)) => Some(*v),
-                        _ => None,
-                    });
-                    return Ok(RunOutcome::Done(root.unwrap_or(main_result)));
+                    return match self.root_status() {
+                        Some(FiberStatus::Completed(value)) => Ok(RunOutcome::Done(*value)),
+                        Some(_) => Err(JSError::InternalError(
+                            "the program waits for a fiber that cannot run",
+                        )),
+                        None => Err(JSError::Message(
+                            "there is no program to go on with".to_string(),
+                        )),
+                    };
                 }
             }
 
@@ -706,9 +721,6 @@ impl Runtime {
 
             match result {
                 Ok(Outcome::Done(value)) => {
-                    if self.current == Some(FiberId(0)) {
-                        main_result = value;
-                    }
                     self.complete_current_fiber(value);
                     self.current = None;
                 }
@@ -722,18 +734,8 @@ impl Runtime {
                             self.interpreter.control =
                                 Control::Value(JSValue::Int(i64::from(id.0)));
                         }
-                        Err(err) => {
-                            // Contain like the interpreter-error arm below:
-                            // the root fiber's failure is the program's
-                            // failure; a child fiber's effect-handler failure
-                            // (e.g. a carve fork with insufficient fuel) is
-                            // contained and surfaces at whoever joins it.
-                            if self.current == Some(FiberId(0)) {
-                                return Err(err);
-                            }
-                            self.fail_current_fiber(err);
-                            self.current = None;
-                        }
+                        // Such as a `ForkWith!` for more fuel than there is.
+                        Err(err) => self.end_current_fiber(err)?,
                     }
                 }
                 Ok(Outcome::Preempted) => {
@@ -766,18 +768,18 @@ impl Runtime {
                         }
                     }
                 }
-                Err(err) => {
-                    // The root fiber's failure is the program's failure;
-                    // a child fiber's failure is contained and surfaces
-                    // as a throw in whoever joins it.
-                    if self.current == Some(FiberId(0)) {
-                        return Err(err);
-                    }
-                    self.fail_current_fiber(err);
-                    self.current = None;
-                }
+                Err(err) => self.end_current_fiber(err)?,
             }
         }
+    }
+
+    /// The failure of the root fiber is that of the program. The failure of
+    /// another fiber is what its `Join!` answers.
+    fn end_current_fiber(&mut self, error: JSError) -> Result<()> {
+        let is_root = self.current == Some(FiberId::ROOT);
+        self.fail_current_fiber(error.clone());
+        self.current = None;
+        if is_root { Err(error) } else { Ok(()) }
     }
 
     fn select_next_fiber(&mut self) -> Option<FiberId> {
@@ -861,8 +863,8 @@ impl Runtime {
         env: EnvId,
         control: Control,
         meter: MeterId,
-    ) -> FiberId {
-        let id = self.get_next_fiber_id();
+    ) -> Result<FiberId> {
+        let id = self.take_fiber_id()?;
 
         let fiber = Fiber {
             id,
@@ -875,13 +877,15 @@ impl Runtime {
 
         self.fibers.push(fiber);
         self.ready_queue.push_back(id);
-        id
+        Ok(id)
     }
 
-    fn get_next_fiber_id(&mut self) -> FiberId {
+    fn take_fiber_id(&mut self) -> Result<FiberId> {
         let id = FiberId(self.next_fiber_id);
-        self.next_fiber_id += 1;
-        id
+        self.next_fiber_id = id.0.checked_add(1).ok_or_else(|| {
+            JSError::Message("Fork: the runtime has no number left for a fiber".to_string())
+        })?;
+        Ok(id)
     }
 
     fn handle_effect(
@@ -954,7 +958,7 @@ impl Runtime {
     fn fork(&mut self, effect: &str, function: JSValue, meter: MeterId) -> Result<EffectResult> {
         let func_data = self.forked_function(effect, function)?;
         let cont = self.interpreter.conts.alloc(Kont::Halt);
-        let id = self.spawn_fiber(cont, func_data.env, Control::Expr(func_data.body), meter);
+        let id = self.spawn_fiber(cont, func_data.env, Control::Expr(func_data.body), meter)?;
         Ok(EffectResult::Spawned(id))
     }
 
@@ -1027,8 +1031,10 @@ impl Runtime {
         // An id past u32 names no fiber. Truncating it would join another one.
         let target = u32::try_from(id)
             .ok()
-            .and_then(|id| self.fibers.iter().find(|f| f.id == FiberId(id)))
-            .ok_or(JSError::runtime_error("Join: fiber not found"))?;
+            .and_then(|id| self.fibers.iter().find(|f| f.id == FiberId(id)));
+        let Some(target) = target else {
+            return self.refuse_join("this fiber was joined before, or its program ended");
+        };
         let target_id = target.id;
 
         match &target.status {
@@ -1046,6 +1052,9 @@ impl Runtime {
                 self.remove_fiber(target_id);
                 Ok(EffectResult::Resume)
             }
+            _ if self.waits_for(target_id, current_id) => {
+                self.refuse_join("this fiber waits for the one that joins it")
+            }
             _ => {
                 self.join_waiters
                     .entry(target_id)
@@ -1056,6 +1065,28 @@ impl Runtime {
                 Ok(EffectResult::Block)
             }
         }
+    }
+
+    /// A `Join!` that no fiber can answer is a fault as a value, like the fault
+    /// of a fiber.
+    fn refuse_join(&mut self, why: &str) -> Result<EffectResult> {
+        let error = JSError::Message(format!("Join: {why}"));
+        let result = self.failure_value(&error);
+        self.interpreter.control = Control::Value(result);
+        Ok(EffectResult::Resume)
+    }
+
+    /// Whether `fiber` is `other`, or joins a fiber for which this is true.
+    fn waits_for(&self, fiber: FiberId, other: FiberId) -> bool {
+        let joins: HashMap<FiberId, FiberId> = self
+            .join_waiters
+            .iter()
+            .flat_map(|(joined, waiters)| waiters.iter().map(|waiter| (*waiter, *joined)))
+            .collect();
+        // The bound is for a snapshot that has a circle already.
+        std::iter::successors(Some(fiber), |fiber| joins.get(fiber).copied())
+            .take(joins.len() + 1)
+            .any(|fiber| fiber == other)
     }
 
     fn save_current_fiber_state(&mut self) {

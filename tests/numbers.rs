@@ -185,8 +185,9 @@ fn a_fiber_id_past_u32_names_no_fiber() {
         let mut runtime = granted("Ask");
         let call = pending(runtime.eval_hosted(source).unwrap());
         runtime.resume_with(call.id, HostValue::Int(id)).unwrap();
-        let error = runtime.run_hosted_continue().unwrap_err().to_string();
-        assert!(error.contains("fiber not found"), "{id}: {error}");
+        let fate = done(runtime.run_hosted_continue().unwrap());
+        let fate = runtime.interpreter.to_string(fate);
+        assert!(fate.contains("was joined before"), "{id}: {fate}");
     }
 }
 

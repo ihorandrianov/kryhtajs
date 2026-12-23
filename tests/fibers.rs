@@ -182,3 +182,102 @@ fn a_snapshot_says_on_which_side_of_it_the_run_is() {
     );
     std::fs::remove_file(&path).unwrap();
 }
+
+/// What `Join!` answers for a fiber that is not there.
+const GONE: &str =
+    "Result::Err(Fault::Internal(\"Join: this fiber was joined before, or its program ended\"))";
+
+#[test]
+fn a_fiber_that_was_joined_is_gone() {
+    assert_eq!(
+        printed(
+            "let f = perform Fork!(|| 1); let first = perform Join!(f); (first, perform Join!(f))"
+        ),
+        format!("(Result::Ok(1), {GONE})")
+    );
+    assert_eq!(
+        printed(
+            "struct Task { name: str, fiber: Fiber<i64> }
+             let task = Task { name: \"a\", fiber: perform Fork!(|| 1) };
+             let all = [task.fiber, perform Fork!(|| 2), task.fiber];
+             let mut fates = [];
+             for fiber in all { fates.push(perform Join!(fiber)); }
+             fates"
+        ),
+        format!("[Result::Ok(1), Result::Ok(2), {GONE}]")
+    );
+}
+
+#[test]
+fn a_fiber_of_an_earlier_program_is_gone() {
+    let mut runtime = Runtime::new();
+    runtime
+        .eval("let old = perform Fork!(|| \"text\");")
+        .unwrap();
+    let value = runtime
+        .eval("let new = perform Fork!(|| 1); (perform Join!(old), perform Join!(new))")
+        .unwrap();
+    assert_eq!(
+        runtime.interpreter.to_string(value),
+        format!("({GONE}, Result::Ok(1))")
+    );
+}
+
+/// The program would wait for good.
+#[test]
+fn a_join_that_closes_a_circle_answers_a_fault() {
+    let circle =
+        "Result::Err(Fault::Internal(\"Join: this fiber waits for the one that joins it\"))";
+    let slot = "struct Slot { mut fiber: Option<Fiber<()>>, mut fate: Option<Result<(), Fault>> }
+         fn wait(slot: Slot) / {Join} {
+             match slot.fiber {
+                 Option::Some(fiber) => { slot.fate = Option::Some(perform Join!(fiber)); },
+                 Option::None => (),
+             }
+         }";
+    assert_eq!(
+        printed(&format!(
+            "{slot} let own = Slot {{ fiber: Option::None, fate: Option::None }};
+             own.fiber = Option::Some(perform Fork!(|| wait(own)));
+             wait(Slot {{ fiber: own.fiber, fate: Option::None }});
+             own.fate"
+        )),
+        format!("Option::Some({circle})")
+    );
+    // The third one closes it.
+    assert_eq!(
+        printed(&format!(
+            "{slot} let slots = [
+                 Slot {{ fiber: Option::None, fate: Option::None }},
+                 Slot {{ fiber: Option::None, fate: Option::None }},
+                 Slot {{ fiber: Option::None, fate: Option::None }},
+             ];
+             let fibers = [
+                 perform Fork!(|| wait(slots[0])),
+                 perform Fork!(|| wait(slots[1])),
+                 perform Fork!(|| wait(slots[2])),
+             ];
+             slots[0].fiber = Option::Some(fibers[1]);
+             slots[1].fiber = Option::Some(fibers[2]);
+             slots[2].fiber = Option::Some(fibers[0]);
+             perform Join!(perform Fork!(|| ()));
+             perform Join!(perform Fork!(|| ()));
+             (slots[0].fate, slots[1].fate, slots[2].fate)"
+        )),
+        format!("(Option::Some(Result::Ok(())), Option::Some(Result::Ok(())), Option::Some({circle}))")
+    );
+}
+
+#[test]
+fn a_run_that_faulted_does_not_go_on() {
+    let mut runtime = Runtime::new();
+    let source = "let mut seen = 0; seen = 1 / 0; seen = 5;";
+    let fault = runtime.eval_hosted(source).unwrap_err().to_string();
+    assert!(fault.contains("division by zero"), "{fault}");
+    assert_eq!(
+        runtime.run_hosted_continue().unwrap_err().to_string(),
+        fault
+    );
+    let value = runtime.eval("seen").unwrap();
+    assert_eq!(runtime.interpreter.to_string(value), "0");
+}
