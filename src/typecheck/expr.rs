@@ -4,7 +4,7 @@
 //! that type down, so a closure learns its parameters and a mistake is reported
 //! where it is. [`Checker::infer`] finds the type of any other expression.
 
-use super::context::{Expected, Function, FunctionKind, LoopExit, Reason, ReasonKind};
+use super::context::{Expected, Function, FunctionKind, LoopExit, Owner, Reason, ReasonKind};
 use super::diagnostics::{Code, Diagnostic};
 use super::scope::{Binding, BindingKind};
 use super::{Checker, Effect, Unknown, UnknownOrigin};
@@ -84,6 +84,7 @@ impl<'p> Checker<'p> {
                 let arms = self.arena.get_arm_list(arms_start, arms_count);
                 self.match_on(scrutinee, arms, Some(expected))
             }
+            (Expr::Handle { body, .. }, _) => self.handle(id, body, Some(expected)),
             (
                 Expr::Closure {
                     params_start,
@@ -227,7 +228,7 @@ impl<'p> Checker<'p> {
                 let names = self.arena.get_param_list(params_start, params_count);
                 self.closure(id, names, params_start, body, None)
             }
-            Expr::Handler { .. } => self.unsupported(self.span(id), "`handler` values are"),
+            Expr::Handler { .. } => self.unsupported(self.span(id), "handler values are"),
             Expr::Block(block) => self.block(id, block, None),
             Expr::If {
                 test,
@@ -252,15 +253,13 @@ impl<'p> Checker<'p> {
             }
             Expr::Return(value) => self.leave_function(id, value),
             Expr::Break => {
-                let exit = self.body_mut().loops.last_mut();
-                *exit.expect("the parser puts `break` only in a loop") = LoopExit::HasBreak;
+                if let Some(exit) = self.innermost_loop(id, "break") {
+                    *exit = LoopExit::HasBreak;
+                }
                 Type::Never
             }
             Expr::Continue => {
-                debug_assert!(
-                    !self.body().loops.is_empty(),
-                    "the parser puts `continue` only in a loop"
-                );
+                self.innermost_loop(id, "continue");
                 Type::Never
             }
             Expr::Match {
@@ -279,9 +278,8 @@ impl<'p> Checker<'p> {
                 let args = self.arena.get_expr_list(args_start, args_count);
                 self.perform(id, effect, args)
             }
-            Expr::Handle { .. } | Expr::HandleWith { .. } => {
-                self.unsupported(self.span(id), "`handle` is")
-            }
+            Expr::Handle { body, .. } => self.handle(id, body, None),
+            Expr::HandleWith { .. } => self.unsupported(self.span(id), "handler values are"),
         }
     }
 
@@ -632,7 +630,7 @@ impl<'p> Checker<'p> {
     }
 
     /// The span of the word that an expression starts with.
-    fn keyword(&self, id: ExprId, word: &str) -> Span {
+    pub(super) fn keyword(&self, id: ExprId, word: &str) -> Span {
         let start = self.span(id).start;
         Span::new(start, BytePos(start.0 + word.len() as u32))
     }
@@ -664,11 +662,22 @@ impl<'p> Checker<'p> {
         exit.expect("pushed above")
     }
 
+    /// The loop that `word` is for, or `None` if a `handle` is in between.
+    fn innermost_loop(&mut self, id: ExprId, word: &str) -> Option<&mut LoopExit> {
+        if self.body().loops.is_empty() {
+            let reported = self.leaves_handle(id, word);
+            debug_assert!(reported, "the parser puts `{word}` only in a loop");
+        }
+        self.body_mut().loops.last_mut()
+    }
+
     fn leave_function(&mut self, id: ExprId, value: Option<ExprId>) -> Type {
-        let function = self.body().function.as_ref();
-        let Some(expected) = function.map(|function| function.ret.clone()) else {
+        let Owner::Function(Function { ret, .. }) = &self.body().owner else {
             if let Some(value) = value {
                 self.infer_misplaced(value);
+            }
+            if self.leaves_handle(id, "return") {
+                return Type::Never;
             }
             self.report(
                 Diagnostic::new(
@@ -681,6 +690,7 @@ impl<'p> Checker<'p> {
             );
             return Type::Never;
         };
+        let expected = ret.clone();
         match value {
             Some(value) => {
                 self.check(value, &expected);
@@ -788,7 +798,7 @@ impl<'p> Checker<'p> {
         self.end_function(&given);
 
         if wanted.is_none() {
-            self.close_closure_row(&params, &row);
+            self.close_own_row(&row, &params.iter().collect::<Vec<_>>());
         }
         Type::function(params, ret.ty, row)
     }

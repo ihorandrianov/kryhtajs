@@ -1,10 +1,10 @@
 //! How the checker words what it reports.
 
-use super::context::{Function, FunctionKind, Reason, ReasonKind};
+use super::context::{Function, FunctionKind, HandlePart, Reason, ReasonKind};
 use super::diagnostics::{Code, Diagnostic};
 use super::effect::RefusedEffects;
 use super::scope::UnknownName;
-use super::unify::{Cause, RowError, UnifyError};
+use super::unify::{Cause, RowError, RowPart, UnifyError};
 use super::{Checker, Unknown, UnknownOrigin};
 use crate::ast::{Block, Expr, ExprId, Stmt, StmtId};
 use crate::span::Span;
@@ -290,7 +290,7 @@ impl Checker<'_> {
     }
 
     /// `Ask!(_, resume)`, how a clause for `effect` starts.
-    fn clause_head(&self, effect: EffectDefId) -> String {
+    pub(super) fn clause_head(&self, effect: EffectDefId) -> String {
         let def = self.session.declarations.effect_def(effect);
         let signature = def
             .handler_signature()
@@ -305,18 +305,12 @@ impl Checker<'_> {
     /// Reports the effects that `function` performs at `span` and may not.
     pub(super) fn report_missing_effects(
         &mut self,
-        error: &RowError,
+        missing: &RowPart,
         function: &Function,
         span: Span,
         refused: &mut RefusedEffects,
     ) {
-        let RowError::NotIncluded { missing, .. } = error else {
-            unreachable!("a call checks inclusion");
-        };
-        let mut effects = missing.effects.clone();
-        effects.dedup();
-        effects.retain(|effect| !refused.effects.contains(effect));
-        let param = missing.param.filter(|param| refused.param != Some(*param));
+        let RowPart { effects, param } = refused.add(missing);
         if effects.is_empty() && param.is_none() {
             return;
         }
@@ -360,10 +354,41 @@ impl Checker<'_> {
                 }
             }
         };
-        refused.effects.extend(effects);
-        refused.param = refused.param.or(param);
         refused.reports.push(self.diagnostics.len());
         self.report(diagnostic);
+    }
+
+    /// Reports what `part` of a `handle` performs at `span` although a function
+    /// that `resume` is used as does not.
+    pub(super) fn report_missing_in_handle(
+        &mut self,
+        missing: &RowPart,
+        part: &HandlePart,
+        span: Span,
+        refused: &mut RefusedEffects,
+    ) {
+        let RowPart { effects, param } = refused.add(missing);
+        if effects.is_empty() && param.is_none() {
+            return;
+        }
+        let shown = self.effect_names(&effects, param);
+        let plural = if shown.len() == 1 { "" } else { "s" };
+        let shown = list(&shown);
+        let allowed = self
+            .names()
+            .of(&self.solver.zonk_row(&part.rest))
+            .to_string();
+        self.report(
+            Diagnostic::new(
+                Code::MissingEffect,
+                format!("missing effect{plural} {shown}"),
+                span,
+                format!("`resume` is used as a function that does not perform {shown}"),
+            )
+            .with_help(format!(
+                "`resume` performs what the `handle` performs, but its type here says `{allowed}`"
+            )),
+        );
     }
 }
 

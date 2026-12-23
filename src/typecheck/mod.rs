@@ -13,6 +13,7 @@ mod context;
 mod declare;
 mod effect;
 mod expr;
+mod handle;
 mod item;
 mod lower;
 mod map;
@@ -33,7 +34,7 @@ use crate::type_table::{RecordId, TypeTable, parse_prelude, prelude};
 use crate::types::{
     BuiltInSignature, Declarations, EffectDefId, EffectOrigin, EffectRow, Scheme, Signature, Type,
 };
-use context::Body;
+use context::{Body, Owner};
 use declare::{NominalUse, Place};
 use diagnostics::{Diagnostic, Severity};
 use map::PendingKey;
@@ -185,7 +186,8 @@ struct Checker<'p> {
     places: HashMap<RecordId, Vec<Place>>,
     /// The structs and enums in the types written so far.
     nominal_uses: Vec<NominalUse>,
-    /// The program and then each function around the current place.
+    /// The program and then each function and each part of a `handle` around the
+    /// current place.
     bodies: Vec<Body>,
     pending: Vec<PendingOperator>,
     keys: Vec<PendingKey>,
@@ -227,7 +229,7 @@ impl<'p> Checker<'p> {
             reported_types: HashSet::new(),
             places: HashMap::new(),
             nominal_uses: vec![],
-            bodies: vec![Body::default()],
+            bodies: vec![Body::new(Owner::Program)],
             pending: vec![],
             keys: vec![],
             unknowns: vec![],

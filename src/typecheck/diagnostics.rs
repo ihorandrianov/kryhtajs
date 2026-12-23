@@ -16,6 +16,8 @@ pub enum Severity {
 pub enum Code {
     /// A `match` misses values.
     MissingPattern,
+    /// A clause does not take what its effect gives it.
+    ClauseParameters,
     VariantPatternArity,
     PatternFieldTwice,
     UnknownPatternField,
@@ -26,9 +28,12 @@ pub enum Code {
     DuplicateField,
     /// A pattern binds a name that a variant has.
     VariantAsBinding,
+    DuplicateClause,
     /// A type of a host effect that holds a function or another part of the
     /// program.
     NotHostData,
+    /// A `return`, `break` or `continue` for something outside of a `handle`.
+    LeavesHandle,
     /// A type that cannot be the key of a `Map`.
     WrongKey,
     AnnotationNeeded,
@@ -44,6 +49,8 @@ pub enum Code {
     UnknownEffect,
     /// A `struct` or `enum` has a part that it cannot have.
     WrongDeclaration,
+    /// A clause for an effect that only the runtime handles.
+    CannotHandle,
     ReservedName,
     /// The program performs an effect outside of every handler for it.
     UnhandledEffect,
@@ -89,6 +96,7 @@ impl Code {
         match self {
             Code::UnreachableArm => Severity::Warning,
             Code::MissingPattern
+            | Code::ClauseParameters
             | Code::VariantPatternArity
             | Code::PatternFieldTwice
             | Code::UnknownPatternField
@@ -98,7 +106,10 @@ impl Code {
             | Code::MissingField
             | Code::DuplicateField
             | Code::VariantAsBinding
+            | Code::DuplicateClause
             | Code::NotHostData
+            | Code::LeavesHandle
+            | Code::CannotHandle
             | Code::WrongKey
             | Code::AnnotationNeeded
             | Code::TypeMismatch
@@ -134,6 +145,7 @@ impl fmt::Display for Code {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Code::MissingPattern => "E0004",
+            Code::ClauseParameters => "E0050",
             Code::VariantPatternArity => "E0023",
             Code::PatternFieldTwice => "E0025",
             Code::UnknownPatternField => "E0026",
@@ -144,7 +156,9 @@ impl fmt::Display for Code {
             Code::WrongTypeArguments => "E0107",
             Code::DuplicateField => "E0124",
             Code::VariantAsBinding => "E0170",
+            Code::DuplicateClause => "E0201",
             Code::NotHostData => "E0204",
+            Code::LeavesHandle => "E0267",
             Code::WrongKey => "E0277",
             Code::AnnotationNeeded => "E0282",
             Code::TypeMismatch => "E0308",
@@ -155,6 +169,7 @@ impl fmt::Display for Code {
             Code::DuplicateGeneric => "E0403",
             Code::UnknownEffect => "E0405",
             Code::WrongDeclaration => "E0406",
+            Code::CannotHandle => "E0407",
             Code::ReservedName => "E0410",
             Code::UnhandledEffect => "E0411",
             Code::UnknownType => "E0412",

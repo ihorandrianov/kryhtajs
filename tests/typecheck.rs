@@ -1402,7 +1402,6 @@ mod handles {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_handle_has_the_type_of_its_body_and_its_clauses() {
         handle_accepts(
             "handle { perform Get!() + 1 } with { Get!(resume) -> resume(1) }",
@@ -1439,7 +1438,6 @@ mod handles {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_return_clause_makes_the_result_from_the_value_of_the_body() {
         handle_accepts(
             "handle { perform Get!() } with { Get!(resume) -> resume(1), return(x) -> (x, true) }",
@@ -1470,7 +1468,6 @@ mod handles {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_handle_can_pass_a_state_on() {
         // No annotation says what the clauses return or what `s` is.
         handle_accepts(
@@ -1517,7 +1514,6 @@ mod handles {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_handle_performs_what_it_does_not_handle() {
         handle_accepts(
             "handle { perform Print!(1); perform Get!() } with { Get!(resume) -> resume(1) }",
@@ -1552,7 +1548,6 @@ mod handles {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_clause_runs_outside_of_its_own_handler() {
         handle_accepts(
             "handle {
@@ -1571,7 +1566,6 @@ mod handles {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn an_unhandled_effect_is_reported_inside_of_the_handle() {
         handle_rejects(
             "handle {
@@ -1593,7 +1587,6 @@ mod handles {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_resume_performs_what_the_handle_leaves() {
         handle_accepts(
             "let ks = [];
@@ -1638,7 +1631,6 @@ mod handles {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_handle_leaves_the_row_of_a_function_that_it_calls() {
         handle_accepts(
             "fn or<T, effect E>(f: fn() -> T / {Fail, ..E}, other: T) -> T / E {
@@ -1671,7 +1663,6 @@ mod handles {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_body_that_leaves_does_not_make_the_handle_leave() {
         handle_accepts(
             "handle { perform Fail!(\"a\") } with { Fail!(why) -> why }",
@@ -1701,7 +1692,6 @@ mod handles {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn nothing_leaves_a_handle_but_its_value() {
         let leaves = |word: &str| format!("E0267 ‹{word}› this would leave the `handle`");
         let (ret, brk, cont) = (leaves("return 1"), leaves("break"), leaves("continue"));
@@ -1733,7 +1723,6 @@ mod handles {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_clause_takes_the_parameters_and_then_resume() {
         handle_rejects(
             "handle { perform Put!(1); 1 } with { Put!(resume) -> resume(()) }",
@@ -1750,7 +1739,6 @@ mod handles {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_handler_has_one_clause_for_an_effect_that_it_can_handle() {
         handle_rejects(
             "handle { 1 } with { Get!(resume) -> resume(1), Get!(resume) -> resume(2) }",
@@ -1781,7 +1769,6 @@ mod handles {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn mistakes_in_a_handle_are_explained() {
         assert_eq!(
             rendered(
@@ -3108,10 +3095,6 @@ mod unsupported {
 
     #[test]
     fn what_the_checker_cannot_check_is_never_accepted() {
-        assert_unsupported(
-            "effect A() -> i64; handle { 1 } with { A!(k) -> k(1) }",
-            &["handle { 1 } with { A!(k) -> k(1) }"],
-        );
         assert_unsupported(
             "effect A() -> i64; let h = handler { A!(k) -> k(1) };",
             &["handler { A!(k) -> k(1) }"],
