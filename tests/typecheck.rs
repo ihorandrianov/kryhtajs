@@ -1385,6 +1385,451 @@ error[E0411]: unhandled effect `Ask`
     }
 }
 
+mod handles {
+    use super::*;
+
+    const EFFECTS: &str = "effect Get() -> i64; effect Put(v: i64); effect Fail(why: str) -> !;
+        host effect Ask(q: str) -> str; ";
+
+    #[track_caller]
+    fn handle_accepts(source: &str, expected: &str) {
+        accepts(&format!("{EFFECTS}{source}"), expected);
+    }
+
+    #[track_caller]
+    fn handle_rejects(source: &str, expected: &[&str]) {
+        rejects(&format!("{EFFECTS}{source}"), expected);
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_handle_has_the_type_of_its_body_and_its_clauses() {
+        handle_accepts(
+            "handle { perform Get!() + 1 } with { Get!(resume) -> resume(1) }",
+            "i64",
+        );
+        handle_accepts("handle { 1 } with {}", "i64");
+        handle_accepts(
+            "handle { perform Put!(1); perform Get!() } with {
+                 Put!(v, resume) -> { resume(()); v }
+                 Get!(resume) -> resume(1) + resume(2)
+             }",
+            "i64",
+        );
+        handle_accepts(
+            "handle { perform Ask!(\"a\") } with { Ask!(q, resume) -> resume(q) }",
+            "str",
+        );
+        handle_rejects(
+            "handle { 1 } with { Get!(resume) -> \"a\" }",
+            &["E0308 ‹\"a\"› expected `i64`, found `str`"],
+        );
+        handle_rejects(
+            "handle { perform Get!() } with { Get!(resume) -> resume(\"a\") }",
+            &["E0308 ‹\"a\"› expected `i64`, found `str`"],
+        );
+        handle_rejects(
+            "handle { perform Put!(1) } with { Put!(v, resume) -> resume() }",
+            &["E0061 ‹resume()› `resume` takes 1 argument, got 0"],
+        );
+        handle_rejects(
+            "|| handle { perform Fail!(\"a\") } with { Get!(resume) -> resume }",
+            &["E0644 ‹resume› this needs a type that contains itself"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_return_clause_makes_the_result_from_the_value_of_the_body() {
+        handle_accepts(
+            "handle { perform Get!() } with { Get!(resume) -> resume(1), return(x) -> (x, true) }",
+            "(i64, bool)",
+        );
+        handle_accepts(
+            "handle { perform Fail!(\"a\") } with {
+                 return(x) -> Option::Some(x),
+                 Fail!(why) -> Option::None
+             }",
+            "Option<!>",
+        );
+        handle_accepts(
+            "handle { perform Get!() } with {
+                 Get!(resume) -> match resume(1) { Option::Some(n) => Option::Some(n + 1), Option::None => Option::None },
+                 return(x) -> Option::Some(x)
+             }",
+            "Option<i64>",
+        );
+        handle_rejects(
+            "handle { perform Get!() } with { Get!(resume) -> 1, return(x) -> \"a\" }",
+            &["E0308 ‹1› expected `str`, found `i64`"],
+        );
+        handle_rejects(
+            "handle { \"a\" } with { return(x) -> x - 1 }",
+            &["E0369 ‹x› `-` does not take `str`"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_handle_can_pass_a_state_on() {
+        // No annotation says what the clauses return or what `s` is.
+        handle_accepts(
+            "effect Inc(); effect Read() -> i64;
+             let n = handle { perform Inc!(); perform Inc!(); perform Read!() } with {
+                 Inc!(resume) -> |s| resume(())(s + 1),
+                 Read!(resume) -> |s| resume(s)(s),
+                 return(x) -> |s| x
+             }(0);
+             n",
+            "i64",
+        );
+        handle_accepts(
+            "let n = handle {
+                 perform Put!(10);
+                 let x = perform Get!();
+                 perform Put!(x * 2);
+                 perform Get!()
+             } with {
+                 Put!(v, resume) -> |s| resume(())(v),
+                 Get!(resume) -> |s| resume(s)(s),
+                 return(x) -> |s| x
+             }(0);
+             n",
+            "i64",
+        );
+        // The body, the clauses and the functions that they return may each
+        // perform something.
+        handle_accepts(
+            "handle { perform Print!(1); perform Get!() } with {
+                 Get!(resume) -> |s| resume(s)(s),
+                 return(x) -> |s| x
+             }",
+            "fn(i64) -> i64 / {Print} / {Print}",
+        );
+        handle_accepts(
+            "let n = handle { perform Get!() } with {
+                 Get!(resume) -> |s| { perform Print!(s); resume(s)(s) },
+                 return(x) -> |s| { perform Gc!(); x }
+             }(0);
+             n",
+            "i64 / {Print, Gc}",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_handle_performs_what_it_does_not_handle() {
+        handle_accepts(
+            "handle { perform Print!(1); perform Get!() } with { Get!(resume) -> resume(1) }",
+            "i64 / {Print}",
+        );
+        handle_accepts(
+            "handle { perform Get!() } with { Get!(resume) -> { perform Print!(1); resume(1) } }",
+            "i64 / {Print}",
+        );
+        handle_accepts(
+            "handle { perform Get!() } with {
+                 Get!(resume) -> resume(1),
+                 return(x) -> { perform Print!(x); x }
+             }",
+            "i64 / {Print}",
+        );
+        handle_accepts(
+            "handle { perform Ask!(\"a\") } with { Get!(resume) -> \"b\" }",
+            "str / {Ask}",
+        );
+        handle_accepts(
+            "|| handle { perform Put!(1); perform Get!() } with { Get!(resume) -> resume(1) }",
+            "fn() -> i64 / {Put}",
+        );
+        handle_accepts(
+            "fn f() -> i64 / {Put} {
+                 handle { perform Put!(1); perform Get!() } with { Get!(resume) -> resume(1) }
+             }
+             || f()",
+            "fn() -> i64 / {Put}",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_clause_runs_outside_of_its_own_handler() {
+        handle_accepts(
+            "handle {
+                 handle { perform Get!() } with { Get!(resume) -> resume(perform Get!() + 1) }
+             } with { Get!(resume) -> resume(1) }",
+            "i64",
+        );
+        handle_rejects(
+            "handle { perform Get!() } with { Get!(resume) -> resume(perform Get!() + 1) }",
+            &["E0411 ‹perform Get!()› this performs `Get`, and nothing handles it"],
+        );
+        handle_rejects(
+            "handle { perform Get!() } with { Get!(resume) -> resume(1), return(x) -> perform Get!() }",
+            &["E0411 ‹perform Get!()› this performs `Get`, and nothing handles it"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn an_unhandled_effect_is_reported_inside_of_the_handle() {
+        handle_rejects(
+            "handle {
+                 handle { perform Put!(1); perform Get!() } with { Get!(resume) -> resume(1) }
+             } with { Fail!(why) -> 0 }",
+            &["E0411 ‹perform Put!(1)› this performs `Put`, and nothing handles it"],
+        );
+        handle_rejects(
+            "fn f() -> i64 / {Print} {
+                 handle { perform Print!(1); perform Put!(1); perform Get!() } with {
+                     Get!(resume) -> { perform Gc!(); resume(1) }
+                 }
+             }",
+            &[
+                "E0401 ‹perform Put!(1)› `f` does not declare `Put`",
+                "E0401 ‹perform Gc!()› `f` does not declare `Gc`",
+            ],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_resume_performs_what_the_handle_leaves() {
+        handle_accepts(
+            "let ks = [];
+             handle { let a = perform Get!(); perform Print!(a); a } with {
+                 Get!(resume) -> { ks.push(resume); 0 }
+             };
+             ks",
+            "Vec<fn(i64) -> i64 / {Print}> / {Print}",
+        );
+        handle_rejects(
+            "struct Job { run: fn(i64) -> i64 }
+             let jobs: Vec<Job> = [];
+             handle { let a = perform Get!(); perform Print!(a); a } with {
+                 Get!(resume) -> { jobs.push(Job { run: resume }); 0 }
+             }",
+            &["E0308 ‹resume› expected `fn(i64) -> i64`, found `fn(i64) -> i64 / {Print, .._}`"],
+        );
+        // Here the type of `resume` is decided before the effect is met.
+        handle_rejects(
+            "struct Job { run: fn(i64) -> i64 }
+             let jobs: Vec<Job> = [];
+             handle { perform Get!() } with {
+                 Get!(resume) -> { jobs.push(Job { run: resume }); 0 }
+                 Put!(v, resume) -> { perform Print!(v); 0 }
+             }",
+            &[
+                "E0401 ‹perform Print!(v)› `resume` is used as a function that does not perform `Print`",
+            ],
+        );
+        // A resume can be called when its function has returned.
+        handle_accepts(
+            "fn start(ks: Vec<fn(i64) -> i64 / {Print}>) -> i64 / {Print} {
+                 handle { let a = perform Get!(); perform Print!(a); a } with {
+                     Get!(resume) -> { ks.push(resume); 0 }
+                 }
+             }
+             let ks = [];
+             start(ks);
+             ks[0](1)",
+            "i64 / {Print}",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_handle_leaves_the_row_of_a_function_that_it_calls() {
+        handle_accepts(
+            "fn or<T, effect E>(f: fn() -> T / {Fail, ..E}, other: T) -> T / E {
+                 handle { f() } with { Fail!(why) -> other }
+             }
+             or(|| { perform Print!(1); if true { perform Fail!(\"a\") } else { 1 } }, 2)",
+            "i64 / {Print}",
+        );
+        handle_accepts(
+            "|f| handle { f() + 0 } with { Get!(resume) -> resume(1) }",
+            "fn(fn() -> i64 / {Get, .._}) -> i64 / _",
+        );
+        handle_accepts(
+            "|f: fn() -> i64 / {Get, Print}| handle { f() } with { Get!(resume) -> resume(1) }",
+            "fn(fn() -> i64 / {Print, Get}) -> i64 / {Print}",
+        );
+        handle_rejects(
+            "fn or<effect E>(f: fn() -> i64 / {Fail, ..E}) -> i64 {
+                 handle { f() } with { Fail!(why) -> 1 }
+             }",
+            &["E0401 ‹f()› `or` does not declare `..E`"],
+        );
+        // `f` can use an effect of the same name that this handler is not for.
+        handle_rejects(
+            "fn or(f: fn() -> i64 / {Fail, Fail}) -> i64 {
+                 handle { f() } with { Fail!(why) -> 1 }
+             }",
+            &["E0401 ‹f()› `or` does not declare `Fail`"],
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_body_that_leaves_does_not_make_the_handle_leave() {
+        handle_accepts(
+            "handle { perform Fail!(\"a\") } with { Fail!(why) -> why }",
+            "str",
+        );
+        handle_accepts(
+            "handle { perform Fail!(\"a\"); } with { Fail!(why) -> why }",
+            "str",
+        );
+        handle_rejects(
+            "fn f() -> i64 { handle { perform Fail!(\"a\") } with { Fail!(why) -> 1 }; }",
+            &["E0308 ‹}› expected `i64`, found `()`"],
+        );
+        // This one has no value from any side.
+        handle_accepts(
+            "fn f() -> i64 / {Fail} {
+                 handle { perform Fail!(\"a\") } with { Get!(resume) -> perform Fail!(\"b\") }
+             }",
+            "()",
+        );
+        handle_accepts(
+            "fn f() -> i64 / {Fail} {
+                 handle { perform Get!() } with { Get!(resume) -> perform Fail!(\"b\") }
+             }",
+            "()",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn nothing_leaves_a_handle_but_its_value() {
+        let leaves = |word: &str| format!("E0267 ‹{word}› this would leave the `handle`");
+        let (ret, brk, cont) = (leaves("return 1"), leaves("break"), leaves("continue"));
+        handle_rejects(
+            "fn f() -> i64 { handle { return 1 } with { Get!(resume) -> resume(1) } }",
+            &[&ret],
+        );
+        handle_rejects(
+            "fn f() -> i64 { handle { perform Get!() } with { Get!(resume) -> return 1 } }",
+            &[&ret],
+        );
+        handle_rejects(
+            "fn f() -> i64 { handle { perform Get!() } with { return(x) -> return 1 }; 1 }",
+            &["E0401 ‹perform Get!()› `f` does not declare `Get`", &ret],
+        );
+        handle_rejects(
+            "while true { handle { break } with { Get!(resume) -> { continue } } }",
+            &[&brk, &cont],
+        );
+        handle_accepts(
+            "handle {
+                 let mut n = 0;
+                 while true { n = n + 1; if n > 3 { break } else { continue } }
+                 let f = |x| { if x > 1 { return x } x + 1 };
+                 f(n)
+             } with { Get!(resume) -> { for i in 0..3 { if i > 1 { break } } resume(1) } }",
+            "i64",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_clause_takes_the_parameters_and_then_resume() {
+        handle_rejects(
+            "handle { perform Put!(1); 1 } with { Put!(resume) -> resume(()) }",
+            &["E0050 ‹Put› a clause for `Put` takes 2 parameters, got 1"],
+        );
+        handle_rejects(
+            "handle { perform Fail!(\"a\") } with { Fail!(why, resume) -> resume(1) }",
+            &["E0050 ‹Fail› a clause for `Fail` takes 1 parameter, got 2"],
+        );
+        handle_accepts(
+            "handle { perform Put!(1); 1 } with { Put!(_, _) -> 2 }",
+            "i64",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn a_handler_has_one_clause_for_an_effect_that_it_can_handle() {
+        handle_rejects(
+            "handle { 1 } with { Get!(resume) -> resume(1), Get!(resume) -> resume(2) }",
+            &["E0201 ‹Get› a second clause for `Get`"],
+        );
+        handle_rejects(
+            "handle { perform Nope!() } with { Nope!(resume) -> resume(1) }",
+            &[
+                "E0405 ‹Nope› unknown effect `Nope`",
+                "E0405 ‹Nope› unknown effect `Nope`",
+            ],
+        );
+        for effect in ["Print", "Fork", "ForkWith", "Join"] {
+            handle_rejects(
+                &format!("handle {{ 1 }} with {{ {effect}!(x, resume) -> resume(x) }}"),
+                &[&format!(
+                    "E0407 ‹{effect}› only the runtime handles `{effect}`"
+                )],
+            );
+        }
+        handle_accepts(
+            "handle { perform Gc!(); perform Snapshot!(\"a\") } with {
+                 Gc!(resume) -> resume(()),
+                 Snapshot!(key, resume) -> resume(SnapshotState::Saved)
+             }",
+            "SnapshotState",
+        );
+    }
+
+    #[test]
+    #[ignore = "the next commit"]
+    fn mistakes_in_a_handle_are_explained() {
+        assert_eq!(
+            rendered(
+                "effect Get(key: str) -> i64;\nhandle { perform Get!(\"a\") } with {\n    Get!(resume) -> resume(1)\n}"
+            ),
+            "\
+error[E0050]: wrong number of parameters
+ --> job.vzl:3:5
+  |
+3 |     Get!(resume) -> resume(1)
+  |     ^^^ a clause for `Get` takes 2 parameters, got 1
+  |
+  = help: write `Get!(_, resume) -> ..`
+"
+        );
+        assert_eq!(
+            rendered(
+                "effect Fail() -> !;\nhandle { perform Fail!() } with {\n    Fail!(resume) -> resume(1)\n}"
+            ),
+            "\
+error[E0050]: wrong number of parameters
+ --> job.vzl:3:5
+  |
+3 |     Fail!(resume) -> resume(1)
+  |     ^^^^ a clause for `Fail` takes 0 parameters, got 1
+  |
+  = help: write `Fail!() -> ..`, because `Fail` returns `!` and nothing resumes it
+"
+        );
+        assert_eq!(
+            rendered(
+                "effect Get() -> i64;\nfn f() -> i64 {\n    handle { return 1 } with { Get!(resume) -> resume(1) }\n}"
+            ),
+            "\
+error[E0267]: `return` cannot leave a `handle`
+ --> job.vzl:3:14
+  |
+3 |     handle { return 1 } with { Get!(resume) -> resume(1) }
+  |     ------   ^^^^^^^^ this would leave the `handle`
+  |     |
+  |     this `handle`
+  |
+  = help: a `resume` can run this when the code around the `handle` has ended, so end with a value instead
+"
+        );
+    }
+}
+
 mod sessions {
     use super::*;
 
