@@ -9,6 +9,11 @@
 //! another type. It takes few names, so that blocks and closures shadow and
 //! capture each other all the time. Every session declares structs and enums
 //! of its own.
+//!
+//! An effect that a row does not list shows in three ways. One that only a
+//! handler handles faults at the root. The host refuses to answer one that the
+//! program does not list. And functions, such as a stored `resume`, are called
+//! inside of a handler for every effect that their row does not list.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -19,8 +24,8 @@ use vuzol::parser::Parser;
 use vuzol::string_pool::StringPool;
 use vuzol::typecheck::diagnostics::Severity;
 use vuzol::typecheck::{Checked, Session};
-use vuzol::types::{Declarations, EffectRow, Type, TypeBody, TypeDefId, VariantIndex};
-use vuzol::{JSValue, ObjId, RunOutcome, Runtime};
+use vuzol::types::{Declarations, Names, Type, TypeBody, TypeDefId, VariantIndex};
+use vuzol::{HostValue, JSValue, ObjId, RunOutcome, Runtime};
 
 const SEED: u64 = 0x05ee_d0fa_5afe;
 const PROGRAMS: usize = 6_000;
@@ -76,6 +81,9 @@ enum Ty {
     /// A type parameter inside the declaration of a type.
     Param(usize),
     Fn(Vec<Ty>, Box<Ty>, Row),
+    /// What a handler takes, what it makes of it, which effects it handles, and
+    /// which it performs.
+    Handler(Box<Ty>, Box<Ty>, Row, Row),
 }
 
 /// Place of a struct or enum in `Generator::types`.
@@ -122,11 +130,15 @@ enum Payload {
     Named(Vec<Field>),
 }
 
+/// A set of effects.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Row {
-    Pure,
-    Gc,
-}
+struct Row(u8);
+
+const DECLARED_EFFECTS: &str = "host effect Ask(n: i64) -> i64; effect Get() -> i64;
+effect Put(n: i64); effect Fail(n: i64) -> !;\n";
+
+/// Stands in a clause that must never run. No random index is that large.
+const ALARM: &str = "777777";
 
 /// What a name in scope is.
 #[derive(Debug, Clone)]
@@ -184,6 +196,17 @@ enum Shape {
     /// `(Vec<T>, fn(T) -> U / E) -> Vec<U> / E`. Never a closure, because a
     /// closure cannot say that its parameter is a `Vec` of any type.
     Map,
+    /// `fn() -> T / {Get, ..E} -> T / E`
+    Supply,
+    /// `(fn() -> T / {Fail, ..E}, T) -> T / E`
+    Catch,
+    /// `Handler<T, T, {Get}, E>`, or a function that makes one.
+    Answer,
+    /// `Handler<T, Option<T>, {Fail}, E>`, or a function that makes one.
+    Attempt,
+    /// `(Handler<T, U, {Get}, E>, fn() -> T / {Get, ..E}) -> U / E`. Never a
+    /// closure, because the type of the handler must be written.
+    Run,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -222,6 +245,13 @@ impl Ty {
                 };
                 format!("fn({}) -> {ret}{}", list(params), row.text())
             }
+            Ty::Handler(input, output, handled, row) => format!(
+                "Handler<{}, {}, {}, {}>",
+                input.text(),
+                output.text(),
+                handled.set(),
+                row.set()
+            ),
         }
     }
 }
@@ -233,7 +263,7 @@ impl Ty {
             Ty::Unit | Ty::Bool | Ty::I64 | Ty::F64 | Ty::Str => true,
             Ty::Tuple(items) => items.iter().all(Ty::is_plain),
             Ty::Named(_, args) => args.is_empty(),
-            Ty::Vec(_) | Ty::Map(..) | Ty::Param(_) | Ty::Fn(..) => false,
+            Ty::Vec(_) | Ty::Map(..) | Ty::Param(_) | Ty::Fn(..) | Ty::Handler(..) => false,
         }
     }
 
@@ -251,6 +281,12 @@ impl Ty {
             Ty::Map(key, value) => Ty::Map(Box::new(key.at(args)), Box::new(value.at(args))),
             Ty::Named(number, items) => Ty::Named(*number, all(items)),
             Ty::Fn(params, ret, row) => Ty::Fn(all(params), Box::new(ret.at(args)), *row),
+            Ty::Handler(input, output, handled, row) => Ty::Handler(
+                Box::new(input.at(args)),
+                Box::new(output.at(args)),
+                *handled,
+                *row,
+            ),
             Ty::Unit | Ty::Bool | Ty::I64 | Ty::F64 | Ty::Str => self.clone(),
         }
     }
@@ -358,10 +394,76 @@ impl Loose {
 }
 
 impl Row {
-    fn text(self) -> &'static str {
+    const PURE: Row = Row(0);
+    const GC: Row = Row(1);
+    const ASK: Row = Row(2);
+    const GET: Row = Row(4);
+    const PUT: Row = Row(8);
+    const FAIL: Row = Row(16);
+    const ALL: Row = Row(31);
+    const EACH: [Row; 5] = [Row::GC, Row::ASK, Row::GET, Row::PUT, Row::FAIL];
+    /// What a program may perform outside of every handler.
+    const ROOT: Row = Row(3);
+
+    fn with(self, other: Row) -> Row {
+        Row(self.0 | other.0)
+    }
+
+    fn without(self, other: Row) -> Row {
+        Row(self.0 & !other.0)
+    }
+
+    fn fits(self, around: Row) -> bool {
+        self.without(around) == Row::PURE
+    }
+
+    fn each(self) -> impl Iterator<Item = Row> {
+        Row::EACH
+            .into_iter()
+            .filter(move |effect| effect.fits(self))
+    }
+
+    /// The name of a single effect.
+    fn name(self) -> &'static str {
         match self {
-            Row::Pure => "",
-            Row::Gc => " / {Gc}",
+            Row::GC => "Gc",
+            Row::ASK => "Ask",
+            Row::GET => "Get",
+            Row::PUT => "Put",
+            Row::FAIL => "Fail",
+            _ => unreachable!("{self:?} is not one effect"),
+        }
+    }
+
+    /// What a `perform` of a single effect evaluates to, if it does.
+    fn answer(self) -> Option<Ty> {
+        match self {
+            Row::GC | Row::PUT => Some(Ty::Unit),
+            Row::ASK | Row::GET => Some(Ty::I64),
+            _ => None,
+        }
+    }
+
+    /// Whether a single effect takes an `i64`.
+    fn takes_number(self) -> bool {
+        !matches!(self, Row::GC | Row::GET)
+    }
+
+    /// The effect and the parameters of a clause for it that uses none of them.
+    fn clause_head(self) -> String {
+        let count = usize::from(self.takes_number()) + usize::from(self.answer().is_some());
+        format!("{}!({})", self.name(), vec!["_"; count].join(", "))
+    }
+
+    fn set(self) -> String {
+        let names: Vec<_> = self.each().map(Row::name).collect();
+        format!("{{{}}}", names.join(", "))
+    }
+
+    fn text(self) -> String {
+        match self {
+            Row::PURE => String::new(),
+            _ => format!(" / {}", self.set()),
         }
     }
 }
@@ -374,11 +476,34 @@ struct Scope {
     names: Vec<(String, Entry)>,
 }
 
+/// What the generator writes the inside of.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Inside {
+    Function,
+    /// The body or a clause of a `handle`.
+    Handle,
+    /// A clause of a `handler`.
+    Handler,
+}
+
+/// Where the innermost loop of a function is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Loop {
+    None,
+    /// The code is in the test of a loop. To the parser that is outside of every
+    /// loop.
+    Test,
+    Body,
+}
+
 /// What `return` takes here, and whether `break` has a loop.
 struct Function {
+    inside: Inside,
+    /// The effects that a `handle` around its body handles.
+    handled: Row,
     ret: Option<Ty>,
     row: Row,
-    in_loop: bool,
+    innermost: Loop,
 }
 
 /// How a `match` makes sure that some arm takes the value.
@@ -436,6 +561,7 @@ struct Generator {
     types: Vec<TypeDecl>,
     /// How many of them are declared in the text.
     declared_types: usize,
+    declared_effects: bool,
     scopes: Vec<Scope>,
     functions: Vec<Function>,
     /// Chance in 1000 for an expression of a wrong type.
@@ -488,11 +614,14 @@ impl Generator {
             random,
             types,
             declared_types: CELL.0,
+            declared_effects: false,
             scopes: vec![Scope { names: vec![] }],
             functions: vec![Function {
+                inside: Inside::Function,
+                handled: Row::PURE,
                 ret: None,
-                row: Row::Gc,
-                in_loop: false,
+                row: Row::ROOT,
+                innermost: Loop::None,
             }],
             mistakes,
             counters: 0,
@@ -588,12 +717,18 @@ impl Generator {
     // Types
 
     fn ty(&mut self, depth: usize) -> Ty {
-        let row = if self.random.percent(30) {
-            Row::Gc
-        } else {
-            Row::Pure
-        };
-        match self.random.below(if depth == 0 { 10 } else { 20 }) {
+        let row = self.row();
+        match self.random.below(if depth == 0 { 10 } else { 21 }) {
+            20 => {
+                let handled = self.handled();
+                let output = self.ty(depth - 1);
+                let input = if self.random.percent(50) {
+                    self.ty(depth - 1)
+                } else {
+                    output.clone()
+                };
+                Ty::Handler(Box::new(input), Box::new(output), handled, row)
+            }
             0..=3 => Ty::I64,
             4 => Ty::F64,
             5 | 6 => Ty::Str,
@@ -617,6 +752,29 @@ impl Generator {
         }
     }
 
+    /// Mostly no effects.
+    fn row(&mut self) -> Row {
+        if self.random.percent(65) {
+            return Row::PURE;
+        }
+        self.some_effects(Row::ROOT.with(Row::GET).with(Row::PUT).with(Row::FAIL))
+    }
+
+    /// One or two of `effects`, or none if there are none.
+    fn some_effects(&mut self, effects: Row) -> Row {
+        let effects: Vec<Row> = effects.each().collect();
+        if effects.is_empty() {
+            return Row::PURE;
+        }
+        let one = *self.random.pick(&effects);
+        one.with(*self.random.pick(&effects))
+    }
+
+    /// The effects of a new handler.
+    fn handled(&mut self) -> Row {
+        self.some_effects(Row::ALL)
+    }
+
     fn named_ty(&mut self, depth: usize) -> Ty {
         let number = self.random.below(self.types.len());
         let args = (0..self.types[number].params)
@@ -628,6 +786,10 @@ impl Generator {
     /// `ty` with another type somewhere inside.
     fn near_ty(&mut self, ty: &Ty) -> Ty {
         let mut near = ty.clone();
+        if let Ty::Fn(_, _, row) | Ty::Handler(_, _, _, row) = &mut near {
+            *row = self.row();
+            return near;
+        }
         let parts: Vec<&mut Ty> = match &mut near {
             Ty::Tuple(items) | Ty::Named(_, items) => items.iter_mut().collect(),
             Ty::Vec(item) => vec![item],
@@ -731,6 +893,9 @@ impl Generator {
         let mut text: String = new
             .map(|number| self.types[number].text(TypeNumber(number)))
             .collect();
+        if !std::mem::replace(&mut self.declared_effects, true) {
+            text += DECLARED_EFFECTS;
+        }
         if self.mistakes > 0 && self.random.percent(3) {
             let number = self.random.below(self.types.len());
             text += &self.types[number].text(TypeNumber(number));
@@ -742,7 +907,7 @@ impl Generator {
     fn comparable(&self, ty: &Ty, seen: &mut Vec<Ty>) -> bool {
         match ty {
             Ty::Unit | Ty::Bool | Ty::I64 | Ty::F64 | Ty::Str => true,
-            Ty::Vec(_) | Ty::Map(..) | Ty::Fn(..) | Ty::Param(_) => false,
+            Ty::Vec(_) | Ty::Map(..) | Ty::Fn(..) | Ty::Handler(..) | Ty::Param(_) => false,
             Ty::Tuple(items) => items.iter().all(|item| self.comparable(item, seen)),
             Ty::Named(number, args) => {
                 if seen.contains(ty) {
@@ -938,7 +1103,11 @@ impl Generator {
         if depth == 0 || self.random.percent(35) {
             return self.small_expr(ty);
         }
-        match self.random.below(21) {
+        match self.random.below(27) {
+            21 | 22 => self.handle(ty, depth - 1),
+            23 => self.handle_with(ty, depth - 1),
+            24 => self.pass_state(ty, depth - 1),
+            25 | 26 => self.call_stored(ty, depth - 1),
             16 => self.loose_use(ty, depth - 1),
             17..=19 => {
                 let fields = self.places(|found, _| found == ty);
@@ -1012,6 +1181,9 @@ impl Generator {
             Ty::Named(number, args) => self.construct(*number, args, None),
             Ty::Param(_) => unreachable!("only declarations have parameters"),
             Ty::Fn(params, ret, row) => self.closure(params, ret, *row, 0),
+            Ty::Handler(input, output, handled, row) => {
+                self.handler(input, output, *handled, *row, 0)
+            }
         }
     }
 
@@ -1050,7 +1222,14 @@ impl Generator {
                     }
                 }
             }
-            Ty::I64 => match self.random.below(6) {
+            Ty::I64 => match self.random.below(8) {
+                6 | 7 => {
+                    let answers = Row::ASK.with(Row::GET);
+                    match self.performable(answers) {
+                        Some(effect) => format!("({})", self.perform(effect, depth)),
+                        None => self.small_expr(ty),
+                    }
+                }
                 0 => {
                     let item = self.ty(0);
                     format!("{}.len()", self.receiver(&Ty::Vec(Box::new(item)), depth))
@@ -1099,6 +1278,9 @@ impl Generator {
             Ty::Named(number, args) => self.construct(*number, args, Some(depth)),
             Ty::Param(_) => unreachable!("only declarations have parameters"),
             Ty::Fn(params, ret, row) => self.closure(params, ret, *row, depth),
+            Ty::Handler(input, output, handled, row) => {
+                self.handler(input, output, *handled, *row, depth)
+            }
         }
     }
 
@@ -1325,7 +1507,7 @@ impl Generator {
             (Ty::F64, _) => self.random.pick(&["0.0", "1.5"]).to_string(),
             (Ty::Str, _) => self.random.pick(&["\"\"", "\"a\""]).to_string(),
             (Ty::Named(number, args), _) => self.record_pattern(*number, args),
-            (Ty::Map(..) | Ty::Fn(..) | Ty::Param(_), _) => "_".into(),
+            (Ty::Map(..) | Ty::Fn(..) | Ty::Handler(..) | Ty::Param(_), _) => "_".into(),
         }
     }
 
@@ -1381,7 +1563,7 @@ impl Generator {
     fn call(&mut self, ty: &Ty, depth: usize) -> String {
         let may = self.function().row;
         let functions = self.variables(|found, _| match found {
-            Ty::Fn(_, ret, row) => **ret == *ty && (*row == Row::Pure || may == Row::Gc),
+            Ty::Fn(_, ret, row) => **ret == *ty && row.fits(may),
             _ => false,
         });
         if functions.is_empty() {
@@ -1448,6 +1630,25 @@ impl Generator {
                 let xs = self.free_expr(&Ty::Vec(Box::new(param.clone())), depth);
                 format!("{xs}, {}", self.closure(&[param], item, row, depth))
             }
+            (Shape::Supply, _) => self.closure(&[], ty, row.with(Row::GET), depth),
+            (Shape::Catch, _) => {
+                let body = self.closure(&[], ty, row.with(Row::FAIL), depth);
+                format!("{body}, {}", self.free_expr(ty, depth))
+            }
+            (Shape::Answer, _) => {
+                return Some(self.with_generic(generic, ty, Row::GET, depth));
+            }
+            (Shape::Attempt, Ty::Named(OPTION, items)) => {
+                return Some(self.with_generic(generic, &items[0], Row::FAIL, depth));
+            }
+            (Shape::Run, _) => {
+                let input = self.ty(0);
+                let handler =
+                    Ty::Handler(Box::new(input.clone()), Box::new(ty.clone()), Row::GET, row);
+                let handler = self.free_expr(&handler, depth);
+                let body = self.closure(&[], &input, row.with(Row::GET), depth);
+                format!("{handler}, {body}")
+            }
             _ => return None,
         };
         self.written.insert(match generic.declared {
@@ -1471,19 +1672,570 @@ impl Generator {
     fn leave(&mut self, ty: &Ty, depth: usize) -> String {
         let test = self.expr(&Ty::Bool, depth);
         let value = self.expr(ty, depth);
-        let in_loop = self.function().in_loop;
+        let in_loop = self.function().innermost == Loop::Body;
         let way = match self.function().ret.clone() {
             _ if in_loop && self.random.percent(60) => {
                 self.random.pick(&["break", "continue"]).to_string()
             }
+            _ if Row::FAIL.fits(self.function().row) && self.random.percent(60) => {
+                self.perform(Row::FAIL, depth)
+            }
             Some(ret) => format!("return {}", self.expr(&ret, depth)),
-            None => return value,
+            None => match self.wrong_way(depth) {
+                Some(way) => way,
+                None => return value,
+            },
         };
         if self.random.percent(50) {
             format!("(if {test} {{ {way} }} else {{ {value} }})")
         } else {
             format!("(match {test} {{ true => {value}, _ => {way} }})")
         }
+    }
+
+    /// A `return` or a `break` out of the `handle` around, which is a mistake.
+    fn wrong_way(&mut self, depth: usize) -> Option<String> {
+        if self.mistakes == 0 || self.random.percent(50) {
+            return None;
+        }
+        // To the parser a `handler` is outside of every loop, but not a `handle`.
+        let handles = self.functions.iter().rev();
+        let handles = handles.take_while(|it| it.inside == Inside::Handle).count();
+        let around = self.functions.len() - handles;
+        let around = &self.functions[around.saturating_sub(1)..];
+        let mut loops = around.iter().rev().map(|it| it.innermost);
+        if loops.find(|it| *it != Loop::None) == Some(Loop::Body) {
+            return Some("break".into());
+        }
+        let mut functions = self.functions.iter().rev();
+        let function = functions.find(|it| it.inside == Inside::Function)?;
+        let ret = function.ret.clone()?;
+        Some(format!("return {}", self.expr(&ret, depth)))
+    }
+
+    // Handlers
+
+    /// One of `effects` that the code here may perform. In a program with
+    /// mistakes it may be another one.
+    fn performable(&mut self, effects: Row) -> Option<Row> {
+        let any = self.mistakes > 0 && self.random.percent(3);
+        let row = self.function().row;
+        let effects = effects.each().filter(|effect| any || effect.fits(row));
+        let effects: Vec<Row> = effects.collect();
+        (!effects.is_empty()).then(|| *self.random.pick(&effects))
+    }
+
+    fn perform(&mut self, effect: Row, depth: usize) -> String {
+        let arg = if effect.takes_number() {
+            self.expr(&Ty::I64, depth.min(1))
+        } else {
+            String::new()
+        };
+        format!("perform {}!({arg})", effect.name())
+    }
+
+    /// Writes a part of a `handle` or `handler` in a scope of its own.
+    fn part_of(
+        &mut self,
+        inside: Inside,
+        (handled, row): (Row, Row),
+        write: impl FnOnce(&mut Self) -> String,
+    ) -> String {
+        self.scopes.push(Scope { names: vec![] });
+        let row = row.with(handled);
+        self.functions.push(Function {
+            inside,
+            handled,
+            ret: None,
+            row,
+            innermost: Loop::None,
+        });
+        let text = write(self);
+        self.functions.pop();
+        self.scopes.pop();
+        text
+    }
+
+    /// A block with the value `ty` that mostly performs each of `handled`. It
+    /// says itself what `ty` is if `free`.
+    fn handle_body(
+        &mut self,
+        ty: &Ty,
+        free: bool,
+        (handled, row): (Row, Row),
+        depth: usize,
+    ) -> String {
+        let around = self.functions.iter().map(|it| it.handled);
+        let around = around.fold(Row::PURE, Row::with);
+        if handled.0 & around.0 != 0 {
+            self.written
+                .insert("handle inside of a handle for one effect");
+        }
+        self.part_of(Inside::Handle, (handled, row), |it| {
+            let mut text = String::from("{ ");
+            for effect in handled.each().chain(it.some_effects(row).each()) {
+                if it.random.percent(80) {
+                    it.perform_statement(effect, depth, &mut text);
+                }
+            }
+            if depth > 0 && it.random.percent(40) {
+                it.statement(depth - 1, &mut text);
+            }
+            if it.random.percent(20)
+                && let Some(way) = it.wrong_way(depth)
+            {
+                let test = it.expr(&Ty::Bool, 0);
+                write!(text, "if {test} {{ {way}; }} ").unwrap();
+            }
+            let value = if Row::FAIL.fits(handled) && it.random.percent(20) {
+                it.written.insert("handle body that never ends");
+                it.handle_never(handled, depth)
+            } else if free {
+                it.free_expr(ty, depth)
+            } else {
+                it.expr(ty, depth)
+            };
+            text + &value + " }"
+        })
+    }
+
+    /// A block of type `!` for a `handle` for `handled`.
+    fn handle_never(&mut self, handled: Row, depth: usize) -> String {
+        let fail = self.perform(Row::FAIL, depth);
+        let others = handled.without(Row::FAIL).each().next();
+        match others {
+            Some(other) if self.random.percent(50) => {
+                let other = self.perform(other, depth);
+                format!("{{ while true {{ {other}; if true {{ {fail}; }} }} }}")
+            }
+            _ => format!("{{ {fail} }}"),
+        }
+    }
+
+    fn perform_statement(&mut self, effect: Row, depth: usize, text: &mut String) {
+        let perform = self.perform(effect, depth);
+        match effect.answer() {
+            Some(answer) => {
+                let name = self.let_name();
+                write!(text, "let {name} = {perform}; ").unwrap();
+                self.declare_value(&name, &answer, false);
+            }
+            None => {
+                self.written.insert("effect without an answer");
+                let test = self.expr(&Ty::Bool, 0);
+                write!(text, "if {test} {{ {perform}; }} ").unwrap();
+            }
+        }
+    }
+
+    /// The clauses of a handler. With an `input` there is a `return` clause.
+    fn clauses(
+        &mut self,
+        inside: Inside,
+        input: Option<&Ty>,
+        output: &Ty,
+        (handled, row): (Row, Row),
+        depth: usize,
+    ) -> String {
+        let mut clauses = vec![];
+        if let Some(input) = input {
+            clauses.push(self.part_of(inside, (Row::PURE, row), |it| {
+                let name = it.new_name();
+                it.declare_value(&name, input, false);
+                format!("return({name}) -> {}", it.expr(output, depth))
+            }));
+        }
+        for effect in handled.each() {
+            let clause = |it: &mut Self| it.clause(effect, output, row, depth);
+            clauses.push(self.part_of(inside, (Row::PURE, row), clause));
+        }
+        if self.mistakes > 0 && self.random.percent(1) {
+            let clause = self.random.pick(&clauses).clone();
+            if !clause.starts_with("return") {
+                clauses.push(clause);
+            }
+        }
+        if self.random.percent(50) {
+            clauses.reverse();
+        }
+        clauses.join(", ")
+    }
+
+    fn clause(&mut self, effect: Row, output: &Ty, row: Row, depth: usize) -> String {
+        let mut params = vec![];
+        if effect.takes_number() {
+            let name = self.new_name();
+            self.declare_value(&name, &Ty::I64, false);
+            params.push(name);
+        }
+        let mut resumes = effect.answer();
+        if self.mistakes > 0 && self.random.percent(1) {
+            // One parameter too many, or too few.
+            resumes = match resumes {
+                Some(_) => None,
+                None => Some(Ty::Unit),
+            };
+        }
+        let value = match resumes {
+            None => self.expr(output, depth),
+            Some(answer) => {
+                let mut name = self.new_name();
+                if params.contains(&name) {
+                    name = "k".into();
+                }
+                let resume = Ty::Fn(vec![answer], Box::new(output.clone()), row);
+                self.declare_value(&name, &resume, false);
+                params.push(name.clone());
+                self.clause_value(&name, &resume, depth)
+            }
+        };
+        format!("{}!({}) -> {value}", effect.name(), params.join(", "))
+    }
+
+    /// What a clause does with its `resume`.
+    fn clause_value(&mut self, name: &str, resume: &Ty, depth: usize) -> String {
+        let Ty::Fn(params, output, _) = resume else {
+            unreachable!("a `resume` is a function");
+        };
+        let call = |it: &mut Self| format!("{name}({})", it.expr(&params[0], depth.min(1)));
+        match self.random.below(10) {
+            0..=3 => call(self),
+            4 => {
+                self.written.insert("several resumes");
+                format!("{{ {}; {} }}", call(self), call(self))
+            }
+            5..=7 => {
+                let stores = self.stores(|it| it == resume);
+                if stores.is_empty() {
+                    return call(self);
+                }
+                self.written.insert("stored resume");
+                let store = self.random.pick(&stores).0.clone();
+                format!("{{ {store}.push({name}); {} }}", self.expr(output, depth))
+            }
+            8 => format!(
+                "{{ let z: {} = {name}; {} }}",
+                resume.text(),
+                call(self).replacen(name, "z", 1)
+            ),
+            _ => self.expr(output, depth),
+        }
+    }
+
+    /// The variables that are a `Vec` of functions, with the function type.
+    fn stores(&self, fits: impl Fn(&Ty) -> bool) -> Vec<(String, Ty)> {
+        let is_store =
+            |ty: &Ty| matches!(ty, Ty::Vec(it) if matches!(**it, Ty::Fn(..)) && fits(it));
+        let stores = self.variables(|ty, _| is_store(ty)).into_iter();
+        stores
+            .map(|(name, ty)| match ty {
+                Ty::Vec(item) => (name, *item),
+                _ => unreachable!("picked arrays"),
+            })
+            .collect()
+    }
+
+    fn handle(&mut self, ty: &Ty, depth: usize) -> String {
+        self.written.insert("handle");
+        let rows = (self.handled(), self.function().row);
+        let input = self.random.percent(40).then(|| self.ty(1));
+        let body = match &input {
+            Some(input) => self.handle_body(input, true, rows, depth),
+            None => self.handle_body(ty, false, rows, depth),
+        };
+        let clauses = self.clauses(Inside::Handle, input.as_ref(), ty, rows, depth);
+        format!("(handle {body} with {{ {clauses} }})")
+    }
+
+    fn handler(&mut self, input: &Ty, output: &Ty, handled: Row, row: Row, depth: usize) -> String {
+        self.written.insert("handler value");
+        let forgets = self.mistakes > 0 && self.random.percent(5);
+        let returns = input != output && !forgets || self.random.percent(30);
+        let input = returns.then_some(input);
+        let clauses = self.clauses(Inside::Handler, input, output, (handled, row), depth);
+        format!("handler {{ {clauses} }}")
+    }
+
+    fn handle_with(&mut self, ty: &Ty, depth: usize) -> String {
+        let around = self.function().row;
+        let generics = self.generics().into_iter();
+        let generics: Vec<_> = generics
+            .filter(|it| matches!(it.shape, Shape::Answer | Shape::Attempt))
+            .collect();
+        if !generics.is_empty() && self.random.percent(50) {
+            let generic = self.random.pick(&generics).clone();
+            if let Some(handle) = self.call_of(&generic, ty, depth) {
+                return handle;
+            }
+        }
+        let known = self.places(|found, _| match found {
+            Ty::Handler(_, output, _, row) => **output == *ty && row.fits(around),
+            _ => false,
+        });
+        let (name, handler) = if known.is_empty() || self.random.percent(20) {
+            let input = if self.random.percent(40) {
+                self.ty(1)
+            } else {
+                ty.clone()
+            };
+            let (handled, row) = (self.handled(), self.some_effects(around));
+            let handler = Ty::Handler(Box::new(input), Box::new(ty.clone()), handled, row);
+            (format!("({})", self.free_expr(&handler, depth)), handler)
+        } else {
+            self.random.pick(&known).clone()
+        };
+        self.body_with(&name, &handler, depth)
+    }
+
+    /// Uses a handler of the type `handler`.
+    fn body_with(&mut self, name: &str, handler: &Ty, depth: usize) -> String {
+        let Ty::Handler(input, _, handled, row) = handler else {
+            unreachable!("picked handlers");
+        };
+        let around = self.function().row;
+        let row = if self.mistakes > 0 && self.random.percent(30) {
+            around
+        } else {
+            *row
+        };
+        let body = self.handle_body(input, false, (*handled, row), depth);
+        format!("(handle {body} with {name})")
+    }
+
+    /// Uses a handler of any type and with any row.
+    fn with_generic(&mut self, generic: &Generic, ty: &Ty, handled: Row, depth: usize) -> String {
+        self.written.insert("use of a generic handler");
+        let rows = (handled, self.function().row);
+        let body = self.handle_body(ty, true, rows, depth);
+        let call = match generic.declared {
+            Declared::Fn => "()",
+            Declared::Closure => "",
+        };
+        format!("(handle {body} with {}{call})", generic.name)
+    }
+
+    /// A handler whose clauses are functions of a state.
+    fn pass_state(&mut self, ty: &Ty, depth: usize) -> String {
+        self.written.insert("state passing");
+        let row = self.function().row;
+        let handled = Row::GET.with(Row::PUT);
+        let body = self.handle_body(ty, true, (handled, row), depth);
+        // What the functions perform is not part of the first one.
+        let before = |it: &mut Self| match it.some_effects(row).each().next() {
+            Some(effect) if it.random.percent(40) => {
+                it.part_of(Inside::Handle, (Row::PURE, row), |it| {
+                    it.perform(effect, 0) + "; "
+                })
+            }
+            _ => String::new(),
+        };
+        let (one, two, three) = (before(self), before(self), before(self));
+        let mut clauses = [
+            format!("Get!(k) -> |s| {{ {one}k(s)(s) }}"),
+            format!("Put!(v, k) -> |s| {{ {two}k(())(v) }}"),
+            format!("return(x) -> |s| {{ {three}x }}"),
+        ];
+        if self.random.percent(50) {
+            clauses.reverse();
+        }
+        let clauses = clauses.join(", ");
+        let state = self.random.below(5);
+        if self.random.percent(50) {
+            format!("(handle {body} with {{ {clauses} }})({state})")
+        } else {
+            self.written.insert("handler value");
+            format!("({{ let z = handler {{ {clauses} }}; (handle {body} with z)({state}) }})")
+        }
+    }
+
+    /// Calls a function in a `Vec`, which can be a `resume` whose `handle` has
+    /// ended.
+    fn call_stored(&mut self, ty: &Ty, depth: usize) -> String {
+        let row = self.function().row;
+        let stores = self.stores(
+            |it| matches!(it, Ty::Fn(_, output, needs) if **output == *ty && needs.fits(row)),
+        );
+        if stores.is_empty() {
+            return self.handle(ty, depth);
+        }
+        let (name, function) = self.random.pick(&stores).clone();
+        let call = self.guarded_call(&format!("{name}[0]"), &function, depth);
+        let otherwise = self.small_expr(ty);
+        format!("(if {name}.len() > 0 {{ {call} }} else {{ {otherwise} }})")
+    }
+
+    /// Calls what the programs before this one have stored.
+    fn resume_earlier(&mut self, text: &mut String) {
+        let row = self.function().row;
+        let stores = self.stores(|it| matches!(it, Ty::Fn(_, _, needs) if needs.fits(row)));
+        for (store, function) in stores {
+            let Ty::Fn(_, output, _) = &function else {
+                unreachable!("picked functions");
+            };
+            // Other names are arrays of closures.
+            if store.starts_with('s') {
+                self.written.insert("stored resume of an earlier program");
+            }
+            let call = self.guarded_call(&format!("{store}[0]"), &function, 1);
+            write!(text, "if {store}.len() > 0 {{ ").unwrap();
+            self.probe(&call, output, text);
+            text.push_str("} ");
+        }
+    }
+
+    /// Calls `callee` inside of a handler for every effect that `function` does
+    /// not list. The program writes the type down, so the checker agrees to it.
+    fn guarded_call(&mut self, callee: &str, function: &Ty, depth: usize) -> String {
+        let Ty::Fn(params, output, row) = function else {
+            unreachable!("picked functions");
+        };
+        let args: Vec<_> = params
+            .iter()
+            .map(|ty| self.expr(ty, depth.min(1)))
+            .collect();
+        let never = Row::ALL.without(*row);
+        if never == Row::PURE || self.random.percent(30) {
+            return format!("{callee}({})", args.join(", "));
+        }
+        let mut before = format!("let w: {} = {callee}; ", function.text());
+        for (index, (arg, ty)) in args.iter().zip(params).enumerate() {
+            write!(before, "let w{index}: {} = {arg}; ", ty.text()).unwrap();
+        }
+        let args: Vec<_> = (0..args.len()).map(|index| format!("w{index}")).collect();
+        let clauses: Vec<_> = never
+            .each()
+            .map(|effect| {
+                format!(
+                    "{} -> ({{ let z: Vec<{}> = []; z[{ALARM}] }})",
+                    effect.clause_head(),
+                    output.text()
+                )
+            })
+            .collect();
+        format!(
+            "({{ {before}handle {{ w({}) }} with {{ {} }} }})",
+            args.join(", "),
+            clauses.join(", ")
+        )
+    }
+
+    /// Stores a `resume` and calls it when its `handle` has ended, at times in
+    /// another handler for the same effect.
+    fn stored_statement(&mut self, depth: usize, text: &mut String) {
+        self.written.insert("stored resume");
+        self.counters += 1;
+        let number = self.counters;
+        let around = self.function().row;
+        let row = self.some_effects(around);
+        let effect = *self
+            .random
+            .pick(&[Row::GET, Row::GET, Row::PUT, Row::GC, Row::ASK]);
+        let answer = effect.answer().expect("these have one");
+        let ty = self.ty(1);
+        let resume = Ty::Fn(vec![answer], Box::new(ty.clone()), row);
+        let store = format!("s{number}");
+        if self.random.percent(50) {
+            write!(text, "let {store}: Vec<{}> = []; ", resume.text()).unwrap();
+        } else {
+            write!(text, "let {store} = []; ").unwrap();
+        }
+
+        let inline = self.random.percent(40);
+        let inside = if inline {
+            Inside::Handle
+        } else {
+            Inside::Handler
+        };
+        let clause = |it: &mut Self| {
+            it.part_of(inside, (Row::PURE, row), |it| {
+                let params = if effect.takes_number() { "_, k" } else { "k" };
+                let value = it.expr(&ty, depth.min(1));
+                format!(
+                    "{}!({params}) -> {{ {store}.push(k); {value} }}",
+                    effect.name()
+                )
+            })
+        };
+        let handler = Ty::Handler(Box::new(ty.clone()), Box::new(ty.clone()), effect, row);
+        if !inline {
+            let clause = clause(self);
+            self.written.insert("handler value");
+            let annotation = if self.random.percent(50) {
+                format!(": {}", handler.text())
+            } else {
+                String::new()
+            };
+            write!(text, "let h{number}{annotation} = handler {{ {clause} }}; ").unwrap();
+            self.declare_value(&format!("h{number}"), &handler, false);
+        }
+        // The body may only perform what the handler lists.
+        let wrong = self.mistakes > 0 && self.random.percent(40);
+        let rows = (effect, if wrong { around } else { row });
+        let handle = |it: &mut Self| {
+            let body = it.handle_body(&ty, true, rows, depth.min(1));
+            let with = if inline {
+                format!("{{ {} }}", clause(it))
+            } else if wrong && it.random.percent(50) {
+                let (input, output) = (Box::new(ty.clone()), Box::new(ty.clone()));
+                let wider = Ty::Handler(input, output, effect, around);
+                format!("({{ let z: {} = h{number}; z }})", wider.text())
+            } else {
+                format!("h{number}")
+            };
+            let mut text = format!("let r{number} = handle {body} with {with}; ");
+            it.probe(&format!("r{number}"), &ty, &mut text);
+            text
+        };
+        // The function or the loop around the `handle` can end before the call.
+        match self.random.below(10) {
+            0..=3 => {
+                self.written.insert("stored resume of an ended function");
+                let ret = self.ty(0);
+                self.scopes.push(Scope { names: vec![] });
+                self.functions.push(Function {
+                    inside: Inside::Function,
+                    handled: Row::PURE,
+                    ret: Some(ret.clone()),
+                    row: around,
+                    innermost: Loop::None,
+                });
+                let handle = handle(self);
+                let value = self.small_expr(&ret);
+                self.functions.pop();
+                self.scopes.pop();
+                write!(text, "(|| -> ({}) {{ {handle}{value} }})(); ", ret.text()).unwrap();
+            }
+            4 | 5 => {
+                let outer = std::mem::replace(&mut self.function().innermost, Loop::Body);
+                self.scopes.push(Scope { names: vec![] });
+                let handle = handle(self);
+                self.scopes.pop();
+                self.function().innermost = outer;
+                write!(text, "for _ in 0..1 {{ {handle}}} ").unwrap();
+            }
+            _ => text.push_str(&handle(self)),
+        }
+        self.declare_value(&store, &Ty::Vec(Box::new(resume.clone())), false);
+
+        let resumed = format!("{store}[0]");
+        let call = if self.random.percent(40) {
+            let call = self.part_of(Inside::Handle, (effect, around), |it| {
+                it.guarded_call(&resumed, &resume, depth)
+            });
+            let head = effect.clause_head();
+            let value = self.small_expr(&ty);
+            format!("(handle {{ {call} }} with {{ {head} -> {value} }})")
+        } else {
+            self.guarded_call(&resumed, &resume, depth)
+        };
+        let mut probe = String::new();
+        self.probe("z", &ty, &mut probe);
+        write!(
+            text,
+            "if {store}.len() > 0 {{ let z: {} = {call}; {probe}}} ",
+            ty.text()
+        )
+        .unwrap();
     }
 
     fn closure(&mut self, params: &[Ty], ret: &Ty, row: Row, depth: usize) -> String {
@@ -1509,9 +2261,11 @@ impl Generator {
             });
         }
         self.functions.push(Function {
+            inside: Inside::Function,
+            handled: Row::PURE,
             ret: Some(ret.clone()),
             row,
-            in_loop: false,
+            innermost: Loop::None,
         });
         let body = if self.random.percent(30) {
             let body = self.block(ret, depth);
@@ -1554,17 +2308,21 @@ impl Generator {
     fn leaving_end(&mut self, value: &str, depth: usize) -> String {
         let test = self.loop_test(depth);
         let falls_off = self.mistakes > 0 && self.random.percent(40);
-        let choice = self.random.below(5) + if falls_off { 5 } else { 0 };
+        let choice = self.random.below(5) + if falls_off { 6 } else { 0 };
         let end = if self.random.percent(50) { ";" } else { "" };
         let text = match choice {
             0 | 1 => format!("return {value}"),
             2 => format!("if {test} {{ return {value}; }} else {{ return {value}; }}"),
             3 => format!("while true {{ if {test} {{ return {value}; }} return {value}; }}"),
             4 => format!("match {test} {{ true => return {value}, _ => {{ return {value}; }} }}"),
-            5 => format!("if {test} {{ return {value}; }}"),
-            6 => format!("if {test} {{ return {value}; }} else {{ }}"),
-            7 => format!("while true {{ if {test} {{ break; }} return {value}; }}"),
-            8 => format!("while {test} {{ return {value}; }}"),
+            6 => {
+                let body = self.handle_never(Row::FAIL, 0);
+                format!("handle {body} with {{ Fail!(_) -> () }}")
+            }
+            7 if self.random.percent(50) => format!("if {test} {{ return {value}; }}"),
+            7 => format!("if {test} {{ return {value}; }} else {{ }}"),
+            8 => format!("while true {{ if {test} {{ break; }} return {value}; }}"),
+            9 => format!("while {test} {{ return {value}; }}"),
             _ => format!("match {test} {{ true => return {value}, _ => {{ }} }}"),
         };
         text + end
@@ -1580,9 +2338,9 @@ impl Generator {
                 continue;
             }
             match ty {
-                Ty::Fn(params, ret, Row::Pure) => {
-                    let args: Vec<_> = params.iter().map(|ty| self.small_expr(ty)).collect();
-                    self.probe(&format!("{name}({})", args.join(", ")), &ret, text);
+                Ty::Fn(_, ref ret, row) if row.fits(self.function().row) => {
+                    let call = self.guarded_call(&name, &ty, 0);
+                    self.probe(&call, ret, text);
                 }
                 ty => self.probe(&name, &ty, text),
             }
@@ -1652,7 +2410,7 @@ impl Generator {
             }
             Ty::Param(_) => unreachable!("only declarations have parameters"),
             // It still says what the type of a loose name is.
-            Ty::Fn(..) => value.to_string(),
+            Ty::Fn(..) | Ty::Handler(..) => value.to_string(),
         };
         write!(text, "{probe}; ").unwrap();
     }
@@ -1706,14 +2464,17 @@ impl Generator {
                 let test = self.expr(&Ty::Bool, depth);
                 format!("(if {test} {})", self.block(&Ty::Unit, depth))
             }
-            6 if self.function().row == Row::Gc => "perform Gc!()".into(),
-            6 if self.mistakes > 0 && self.random.percent(20) => "perform Gc!()".into(),
+            6 => match self.performable(Row::GC.with(Row::PUT)) {
+                Some(effect) => format!("({})", self.perform(effect, depth)),
+                None => "()".into(),
+            },
             _ => self.call(&Ty::Unit, depth),
         }
     }
 
     fn statement(&mut self, depth: usize, text: &mut String) {
-        match self.random.below(26) {
+        match self.random.below(30) {
+            26..=29 => self.stored_statement(depth, text),
             20 | 21 => self.loose_statement(depth, text),
             22..=25 => self.data_statement(depth, text),
             0..=6 => self.let_statement(depth, text),
@@ -1882,7 +2643,7 @@ impl Generator {
             self.probe(&kind.apply(&name, &value), &ty, text);
         }
         if kind == (Loose::Function { mutable: true }) && self.random.percent(50) {
-            let closure = self.closure(slice::from_ref(&ty), &ty, Row::Pure, depth);
+            let closure = self.closure(slice::from_ref(&ty), &ty, Row::PURE, depth);
             write!(text, "{name} = {closure}; ").unwrap();
             if self.mistakes > 0 && self.random.percent(30) {
                 let other = self.ty(0);
@@ -1894,16 +2655,16 @@ impl Generator {
 
     /// The test of a loop is not part of any loop.
     fn loop_test(&mut self, depth: usize) -> String {
-        let outer = std::mem::replace(&mut self.function().in_loop, false);
+        let outer = std::mem::replace(&mut self.function().innermost, Loop::Test);
         let test = self.expr(&Ty::Bool, depth);
-        self.function().in_loop = outer;
+        self.function().innermost = outer;
         test
     }
 
     fn loop_body(&mut self, depth: usize) -> String {
-        let outer = std::mem::replace(&mut self.function().in_loop, true);
+        let outer = std::mem::replace(&mut self.function().innermost, Loop::Body);
         let body = self.block(&Ty::Unit, depth);
-        self.function().in_loop = outer;
+        self.function().innermost = outer;
         body
     }
 
@@ -1945,11 +2706,7 @@ impl Generator {
             let arity = self.random.below(3);
             let params: Vec<Ty> = (0..arity).map(|_| self.ty(1)).collect();
             let ret = self.ty(1);
-            let row = if self.random.percent(30) {
-                Row::Gc
-            } else {
-                Row::Pure
-            };
+            let row = self.row();
             let name = self.new_name();
             let ty = Ty::Fn(params.clone(), Box::new(ret.clone()), row);
             self.declare_value(&name, &ty, false);
@@ -1971,9 +2728,11 @@ impl Generator {
                 .map(|(name, ty)| format!("{name}: {ty}"))
                 .collect();
             self.functions.push(Function {
+                inside: Inside::Function,
+                handled: Row::PURE,
                 ret: Some(ret.clone()),
                 row,
-                in_loop: false,
+                innermost: Loop::None,
             });
             let body = self.block(&ret, depth);
             self.functions.pop();
@@ -1994,20 +2753,29 @@ impl Generator {
             Shape::Fill,
             Shape::Nothing,
             Shape::Nothing,
+            Shape::Nothing,
             Shape::Map,
+            Shape::Supply,
+            Shape::Catch,
+            Shape::Answer,
+            Shape::Answer,
+            Shape::Attempt,
+            Shape::Run,
         ];
         let shape = *self.random.pick(&shapes);
         let as_closure = match shape {
-            Shape::Map => false,
+            Shape::Map | Shape::Run => false,
             Shape::Nothing => true,
             _ => self.random.percent(50),
         };
         // The code before the value sees everything around the function.
         self.scopes.push(Scope { names: vec![] });
         self.functions.push(Function {
+            inside: Inside::Function,
+            handled: Row::PURE,
             ret: None,
-            row: Row::Pure,
-            in_loop: false,
+            row: Row::PURE,
+            innermost: Loop::None,
         });
         let mut before = String::new();
         if self.random.percent(30) {
@@ -2054,6 +2822,34 @@ impl Generator {
                     let out: Vec<U> = []; @ for item in x { out.push(y(item)); } out
                 }",
             ),
+            Shape::Supply => (
+                "|x| { @ handle { x() } with { Get!(k) -> k(4) } }",
+                "<T, effect E>(x: fn() -> T / {Get, ..E}) -> T / E {
+                    @ handle { x() } with { Get!(k) -> k(4) }
+                }",
+            ),
+            Shape::Catch => (
+                "|x, y| { @ handle { x() } with { Fail!(z) -> y } }",
+                "<T, effect E>(x: fn() -> T / {Fail, ..E}, y: T) -> T / E {
+                    @ handle { x() } with { Fail!(z) -> y }
+                }",
+            ),
+            Shape::Answer => (
+                "handler { Get!(k) -> k(3) }",
+                "<T, effect E>() -> Handler<T, T, {Get}, E> { @ handler { Get!(k) -> k(3) } }",
+            ),
+            Shape::Attempt => (
+                "handler { Fail!(z) -> Option::None, return(z) -> Option::Some(z) }",
+                "<T, effect E>() -> Handler<T, Option<T>, {Fail}, E> {
+                    @ handler { return(z) -> Option::Some(z), Fail!(z) -> Option::None }
+                }",
+            ),
+            Shape::Run => (
+                "",
+                "<T, U, effect E>(x: Handler<T, U, {Get}, E>, y: fn() -> T / {Get, ..E}) -> U / E {
+                    @ handle { y() } with x
+                }",
+            ),
         };
         if as_closure {
             write!(text, "let {name} = {}; ", closure.replace('@', &before)).unwrap();
@@ -2077,8 +2873,14 @@ impl Generator {
         for _ in 0..2 {
             let (one, other) = (self.ty(0), self.ty(0));
             let ty = match shape {
-                Shape::Same | Shape::Apply | Shape::Open => one,
-                Shape::Hold | Shape::Nothing => one.option(),
+                Shape::Same
+                | Shape::Apply
+                | Shape::Open
+                | Shape::Supply
+                | Shape::Catch
+                | Shape::Answer
+                | Shape::Run => one,
+                Shape::Hold | Shape::Nothing | Shape::Attempt => one.option(),
                 Shape::Fill => Ty::Named(CELL, vec![one]),
                 Shape::Wrap | Shape::Map => Ty::Vec(Box::new(one)),
                 Shape::Swap => Ty::Tuple(vec![one, other]),
@@ -2097,15 +2899,22 @@ impl Generator {
         }
         let types = self.type_text();
         let mut text = String::new();
+        self.resume_earlier(&mut text);
         for _ in 0..3 + self.random.below(5) {
             self.statement(3, &mut text);
             text.push('\n');
+        }
+        if self.mistakes > 0 && self.random.percent(15) {
+            let effect = *self.random.pick(&Row::EACH);
+            self.perform_statement(effect, 0, &mut text);
         }
         let names: Vec<String> = self
             .variables(|_, _| true)
             .into_iter()
             .map(|(name, ty)| match ty {
-                Ty::Fn(params, ..) if params.is_empty() => format!("{name}()"),
+                Ty::Fn(params, _, row) if params.is_empty() && row.fits(Row::ROOT) => {
+                    format!("{name}()")
+                }
                 _ => name,
             })
             .collect();
@@ -2141,7 +2950,11 @@ impl<'a> Conformance<'a> {
             | (JSValue::Int(_), Type::I64)
             | (JSValue::Float(_), Type::F64)
             | (JSValue::String(_), Type::Str)
-            | (JSValue::Function(_) | JSValue::Native(_), Type::Fn(_)) => return true,
+            | (
+                JSValue::Function(_) | JSValue::Native(_) | JSValue::Continuation(..),
+                Type::Fn(_),
+            )
+            | (JSValue::Handler(_), Type::Handler(_)) => return true,
             (JSValue::Array(id), Type::Vec(_))
             | (JSValue::Tuple(id), Type::Tuple(_))
             | (JSValue::Map(id), Type::Map(..))
@@ -2254,13 +3067,18 @@ fn note_features(source: &str, written: &BTreeSet<&'static str>, tally: &mut Tal
     }
 }
 
+/// What the host answers to every `Ask`.
+const ANSWER: HostValue = HostValue::Int(3);
+
 /// Whether a run of `source` performs `Gc`. The value of a program here is a
 /// tuple or `()`, so a string can only come from the handler.
 fn performs_gc(Source { types, body }: &Source) -> bool {
     let mut runtime = Runtime::new();
     runtime.set_fuel(Some(FUEL)).unwrap();
     runtime.set_memory_limit(Some(MEMORY)).unwrap();
-    let handled = format!("{types} handle {{ {body} }} with {{ Gc!(resume) -> \"performed\" }}");
+    let handled = format!(
+        "{types} handle {{ {body} }} with {{ Gc!(_) -> \"performed\", Ask!(_, k) -> k(3) }}"
+    );
     let outcome = runtime.eval_hosted(&handled);
     matches!(outcome, Ok(RunOutcome::Done(JSValue::String(_))))
 }
@@ -2273,6 +3091,7 @@ fn run_session(seed: u64, tally: &mut Tally) {
     let mut runtime = Runtime::new();
     runtime.set_fuel(Some(FUEL)).unwrap();
     runtime.set_memory_limit(Some(MEMORY)).unwrap();
+    runtime.grant("Ask").unwrap();
     let mut history = String::new();
 
     for _ in 0..1 + generator.random.below(3) {
@@ -2309,13 +3128,29 @@ fn run_session(seed: u64, tally: &mut Tally) {
         tally.clean.0 += usize::from(clean);
         note_features(&source, &generator.written, tally);
         session = next;
-        if history.is_empty() && effects == EffectRow::pure() && source.contains("perform Gc!") {
+        let names = Names {
+            declarations: session.declarations(),
+            strings: &strings,
+        };
+        let effects = names.of(&effects).to_string();
+        if history.is_empty() && !effects.contains("Gc") && source.contains("perform Gc!") {
             tally.pure_with_effects += 1;
-            assert!(!performs_gc(&program), "seed {seed}: is not pure\n{source}");
+            assert!(!performs_gc(&program), "seed {seed}: performs Gc\n{source}");
         }
         write!(history, "{source}\n\n").unwrap();
 
-        match runtime.eval_hosted(&source) {
+        let mut outcome = runtime.eval_hosted(&source);
+        while let Ok(RunOutcome::Pending(calls)) = &outcome {
+            assert!(
+                effects.contains("Ask"),
+                "seed {seed}: {calls:?} is not in {effects}\n{history}"
+            );
+            for call in calls {
+                runtime.resume_with(call.id, ANSWER).unwrap();
+            }
+            outcome = runtime.run_hosted_continue();
+        }
+        match outcome {
             Ok(RunOutcome::Done(result)) => {
                 tally.finished += 1;
                 assert!(
@@ -2328,11 +3163,13 @@ fn run_session(seed: u64, tally: &mut Tally) {
                 tally.unfinished += 1;
                 return;
             }
-            Ok(RunOutcome::Pending(calls)) => {
-                panic!("seed {seed}: waits for {calls:?}\n{history}")
-            }
+            Ok(RunOutcome::Pending(_)) => unreachable!("the loop above answers"),
             Err(fault) => {
                 let fault = fault.to_string();
+                assert!(
+                    !fault.contains(ALARM),
+                    "seed {seed}: a function performs an effect that its row does not list\n{history}"
+                );
                 assert!(
                     ALLOWED_FAULTS.iter().any(|allowed| fault.contains(allowed)),
                     "seed {seed}: an accepted program faults with `{fault}`\n{history}"
