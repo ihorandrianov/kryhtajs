@@ -472,6 +472,13 @@ impl EffectDef {
         }
     }
 
+    /// Whether a program can handle this effect. Unlike the signature this is known
+    /// from `declare_effect` on, because a program can handle all that a program
+    /// declares.
+    pub fn can_be_handled(&self) -> bool {
+        self.origin.is_none() || self.handler_signature().is_some()
+    }
+
     /// Whether the runtime handles this effect when no `handle` does. A forked
     /// fiber may perform only such effects.
     pub fn runs_at_root(&self) -> bool {
@@ -1118,9 +1125,11 @@ mod tests {
 
         for handled in [&user, &host, &snapshot] {
             assert_eq!(handled.handler_signature(), Some(&fixed));
+            assert!(handled.can_be_handled());
         }
         for unhandled in [&print, &join] {
             assert_eq!(unhandled.handler_signature(), None);
+            assert!(!unhandled.can_be_handled());
         }
         assert!(!user.runs_at_root());
         for root in [&host, &snapshot, &print, &join] {

@@ -10,7 +10,7 @@ use crate::ast::{Block, Expr, ExprId, Stmt, StmtId};
 use crate::span::Span;
 use crate::string_pool::StrId;
 use crate::type_table::RecordId;
-use crate::types::{EffectDefId, Names, RowParamId, RowTail, Type};
+use crate::types::{EffectDefId, HandlerType, Names, RowParamId, RowTail, Type};
 
 impl Checker<'_> {
     pub(super) fn report(&mut self, diagnostic: Diagnostic) {
@@ -205,6 +205,10 @@ impl Checker<'_> {
                     format!("write the type, as in `|{name}: i64|`"),
                 )
             }
+            UnknownOrigin::Handler => (
+                "cannot tell what this handler takes and returns".to_string(),
+                "write its type, as in `let h: Handler<i64, i64, {Get}, {}> = ..`".to_string(),
+            ),
             UnknownOrigin::Generic(name) if name == self.session.unnamed => (
                 "cannot tell the full type of this".to_string(),
                 "bind it with `let` and write its type".to_string(),
@@ -348,10 +352,7 @@ impl Checker<'_> {
             }
             (FunctionKind::Closure(reason), _) => {
                 let diagnostic = missing(format!("this closure must not perform {shown}"));
-                match reason.and_then(|reason| Some((reason.span, explain(reason.kind)?))) {
-                    Some((span, text)) => diagnostic.with_label(span, text),
-                    None => diagnostic,
-                }
+                self.with_reason(diagnostic, reason)
             }
         };
         refused.reports.push(self.diagnostics.len());
@@ -367,28 +368,59 @@ impl Checker<'_> {
         span: Span,
         refused: &mut RefusedEffects,
     ) {
-        let RowPart { effects, param } = refused.add(missing);
-        if effects.is_empty() && param.is_none() {
+        let missing = refused.add(missing);
+        if missing.is_empty() {
             return;
         }
-        let shown = self.effect_names(&effects, param);
+        let shown = self.effect_names(&missing.effects, missing.param);
         let plural = if shown.len() == 1 { "" } else { "s" };
         let shown = list(&shown);
-        let allowed = self
-            .names()
-            .of(&self.solver.zonk_row(&part.rest))
-            .to_string();
-        self.report(
-            Diagnostic::new(
-                Code::MissingEffect,
-                format!("missing effect{plural} {shown}"),
-                span,
-                format!("`resume` is used as a function that does not perform {shown}"),
-            )
-            .with_help(format!(
-                "`resume` performs what the `handle` performs, but its type here says `{allowed}`"
-            )),
-        );
+        let report = |label: String| {
+            let message = format!("missing effect{plural} {shown}");
+            Diagnostic::new(Code::MissingEffect, message, span, label)
+        };
+        let diagnostic = match self.expr(part.handle) {
+            Expr::HandleWith { handler, .. } => {
+                let mut diagnostic = report(format!("the handler does not allow {shown} here"));
+                let ty = self.types.of(handler).map(|ty| self.solver.zonk(ty));
+                if let Some(Type::Handler(ty)) = ty {
+                    let names = self.names();
+                    let found = names.of(&Type::Handler(ty.clone())).to_string();
+                    diagnostic =
+                        diagnostic.with_label(self.span(handler), format!("this is a `{found}`"));
+                    if let Some(residual) = missing.added_to(&ty.residual) {
+                        let wanted = Type::Handler(HandlerType { residual, ..ty });
+                        diagnostic = diagnostic.with_help(format!(
+                            "`resume` runs this body, so the type of the handler must be `{}`",
+                            names.of(&wanted)
+                        ));
+                    }
+                }
+                diagnostic
+            }
+            Expr::Handler { .. } => {
+                let diagnostic = report(format!("this handler must not perform {shown}"));
+                self.with_reason(diagnostic, part.reason)
+            }
+            _ => {
+                let allowed = self.solver.zonk_row(&part.rest);
+                let allowed = self.names().of(&allowed).to_string();
+                report(format!(
+                    "`resume` is used as a function that does not perform {shown}"
+                ))
+                .with_help(format!(
+                    "`resume` performs what the `handle` performs, but its type here says `{allowed}`"
+                ))
+            }
+        };
+        self.report(diagnostic);
+    }
+
+    fn with_reason(&self, diagnostic: Diagnostic, reason: Option<Reason>) -> Diagnostic {
+        match reason.and_then(|reason| Some((reason.span, explain(reason.kind)?))) {
+            Some((span, text)) => diagnostic.with_label(span, text),
+            None => diagnostic,
+        }
     }
 }
 
@@ -403,6 +435,7 @@ fn explain(kind: ReasonKind) -> Option<&'static str> {
         ReasonKind::Field => "expected because of this field",
         ReasonKind::SameAs => "expected because of this value",
         ReasonKind::NoElse => "expected because this `if` has no `else`",
+        ReasonKind::Handler => "expected because of this handler",
         ReasonKind::LoopBody => "expected because the body of a loop has no value",
         ReasonKind::Statement => return None,
     })

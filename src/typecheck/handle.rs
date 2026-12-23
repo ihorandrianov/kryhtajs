@@ -6,16 +6,17 @@
 //! they do. A program can store it and call it after the `handle` has ended, so
 //! a row that says less would hide an effect.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use super::context::{Body, Expected, HandlePart, Owner, ReasonKind};
+use super::context::{Body, Expected, HandlePart, Owner, Reason, ReasonKind};
 use super::diagnostics::{Code, Diagnostic};
 use super::report::count;
-use super::{Checker, Effect};
+use super::{Checker, Effect, Unknown, UnknownOrigin};
 use crate::ast::{EffectClause, Expr, ExprId};
 use crate::span::Span;
 use crate::surface::Name;
-use crate::types::{EffectDefId, FnType, Signature, Type};
+use crate::types::{EffectDefId, FnType, HandlerType, Signature, Type};
 
 /// The clauses of a `handle` or a `handler`.
 struct Clauses<'p> {
@@ -82,7 +83,8 @@ impl<'p> Checker<'p> {
             handled: vec![],
             rest: self.solver.fresh_row(),
             output: output.expected.ty.clone(),
-            depth: self.body().part().map_or(0, |part| part.depth + 1),
+            depth: self.depth_inside(),
+            reason: None,
         };
         let inside = HandlePart {
             handled: handled(&effects),
@@ -115,6 +117,146 @@ impl<'p> Checker<'p> {
         } else {
             Type::Never
         }
+    }
+
+    /// `handle body with handler`. The body runs under exactly the row of the
+    /// handler and not under the row around it.
+    pub(super) fn handle_with(&mut self, id: ExprId, body: ExprId, handler: ExprId) -> Type {
+        let ty = self.infer(handler);
+        let found = match self.solver.resolve(&ty) {
+            Type::Handler(found) => found,
+            other => {
+                match other {
+                    Type::Error | Type::Never => {}
+                    Type::Var(_) => self.report_unknown_receiver(handler, &ty),
+                    _ => self.report_no_handler(handler, &ty),
+                }
+                self.infer_misplaced(body);
+                return if other == Type::Never {
+                    Type::Never
+                } else {
+                    Type::Error
+                };
+            }
+        };
+        let start = self.body().performed.len();
+        let part = HandlePart {
+            handle: id,
+            handled: found.handled.into_iter().collect(),
+            rest: found.residual.clone(),
+            output: (*found.output).clone(),
+            depth: self.depth_inside(),
+            reason: None,
+        };
+        let input = Expected::because(*found.input, self.span(handler), ReasonKind::Handler);
+        self.part(part, |checker| checker.check(body, &input));
+        self.end_handle(id, start, found.residual, Some(&ty));
+        *found.output
+    }
+
+    /// Whether the clauses of `id` are for the effects of `wanted`, so that its
+    /// types help to check them.
+    pub(super) fn handles_same(&self, id: ExprId, wanted: &HandlerType) -> bool {
+        let effects = self.clauses(id).effects.iter();
+        let effects = effects.map(|clause| match self.session.effects.get(&clause.effect) {
+            Some(Effect::Known(effect)) => Some(*effect),
+            _ => None,
+        });
+        effects.collect::<Option<BTreeSet<_>>>().as_ref() == Some(&wanted.handled)
+    }
+
+    /// `wanted` is the handler type that the place of the `handler` wants, for
+    /// the same effects.
+    pub(super) fn handler(
+        &mut self,
+        id: ExprId,
+        wanted: Option<(&HandlerType, Option<Reason>)>,
+    ) -> Type {
+        let clauses = &self.clauses(id);
+        let start = self.body().performed.len();
+        let effects = self.clause_effects(clauses);
+        let reason = wanted.and_then(|(_, reason)| reason);
+        let mut ty = match wanted {
+            Some((wanted, _)) => wanted.clone(),
+            None => {
+                let input = self.solver.fresh_type();
+                let output = self.solver.fresh_type();
+                HandlerType {
+                    input: Box::new(input),
+                    output: Box::new(output),
+                    handled: effects.iter().flatten().copied().collect(),
+                    residual: self.solver.fresh_row(),
+                }
+            }
+        };
+        if clauses.returns.is_none() {
+            self.returns_its_input(id, &mut ty, reason);
+        }
+        if wanted.is_none() {
+            self.unknowns.push(Unknown {
+                ty: Type::Handler(ty.clone()),
+                span: self.span(id),
+                origin: UnknownOrigin::Handler,
+            });
+        }
+
+        let mut output = Output {
+            expected: Expected {
+                ty: (*ty.output).clone(),
+                reason,
+            },
+            has_value: false,
+        };
+        let part = HandlePart {
+            handle: id,
+            handled: vec![],
+            rest: ty.residual.clone(),
+            output: (*ty.output).clone(),
+            depth: self.depth_inside(),
+            reason,
+        };
+        if let Some(returns) = clauses.returns {
+            self.return_clause(returns, (*ty.input).clone(), part.clone(), &mut output);
+        }
+        self.effect_clauses(clauses, &effects, &part, &mut output);
+
+        let mut given = vec![&*ty.input];
+        if wanted.is_some() {
+            given.push(&ty.output);
+        }
+        self.end_handler(start, &given);
+        Type::Handler(ty)
+    }
+
+    /// Without a `return` clause the value of the body is the value of the
+    /// `handle`.
+    fn returns_its_input(&mut self, id: ExprId, ty: &mut HandlerType, reason: Option<Reason>) {
+        let found = HandlerType {
+            output: ty.input.clone(),
+            ..ty.clone()
+        };
+        let wanted = Type::Handler(ty.clone());
+        if let Err(error) = self.solver.unify(&wanted, &Type::Handler(found)) {
+            let output = self.show(&ty.output);
+            let help = format!("add a clause that makes the `{output}`, as in `return(x) -> ..`");
+            self.report_mismatch_at(self.span(id), &error, reason, Some(help));
+            *ty.output = Type::Error;
+        }
+    }
+
+    fn report_no_handler(&mut self, handler: ExprId, ty: &Type) {
+        let shown = self.show(ty);
+        self.report(Diagnostic::new(
+            Code::TypeMismatch,
+            "mismatched types",
+            self.span(handler),
+            format!("expected a handler, found `{shown}`"),
+        ));
+    }
+
+    /// The depth of a part of a `handle` that starts here.
+    fn depth_inside(&self) -> usize {
+        self.body().part().map_or(0, |part| part.depth + 1)
     }
 
     fn return_clause(
@@ -237,8 +379,7 @@ impl<'p> Checker<'p> {
         match self.session.effects.get(&name.id) {
             Some(Effect::Known(id)) => {
                 let id = *id;
-                let def = self.session.declarations.effect_def(id);
-                if def.handler_signature().is_some() {
+                if self.session.declarations.effect_def(id).can_be_handled() {
                     return Some(id);
                 }
                 self.report_cannot_handle(name);

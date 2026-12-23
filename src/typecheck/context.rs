@@ -40,6 +40,8 @@ pub(super) enum ReasonKind {
     NoElse,
     /// The span is the `while` or the `for`.
     LoopBody,
+    /// The handler that takes the value of a `handle` body.
+    Handler,
     /// A block without a `;` in the place of a statement.
     Statement,
 }
@@ -89,6 +91,8 @@ pub(super) struct HandlePart {
     pub(super) output: Type,
     /// How many parts are around this one in the same function.
     pub(super) depth: usize,
+    /// Why the row is what it is, if the place of a `handler` decides that.
+    pub(super) reason: Option<Reason>,
 }
 
 #[derive(Debug)]

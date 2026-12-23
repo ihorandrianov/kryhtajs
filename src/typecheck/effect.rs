@@ -38,8 +38,7 @@ pub(super) struct Performed {
 /// reported where it comes first.
 #[derive(Debug, Default)]
 pub(super) struct RefusedEffects {
-    pub(super) effects: Vec<EffectDefId>,
-    pub(super) param: Option<RowParamId>,
+    pub(super) missing: RowPart,
     /// Indices of the diagnostics.
     pub(super) reports: Vec<usize>,
 }
@@ -58,15 +57,16 @@ struct Refusal {
 }
 
 impl RefusedEffects {
-    /// Returns the part of `missing` that was not refused before.
+    /// Returns what of `missing` was not refused before.
     pub(super) fn add(&mut self, missing: &RowPart) -> RowPart {
-        let mut effects = missing.effects.clone();
-        effects.dedup();
-        effects.retain(|effect| !self.effects.contains(effect));
-        let param = missing.param.filter(|param| self.param != Some(*param));
-        self.effects.extend(&effects);
-        self.param = self.param.or(param);
-        RowPart { effects, param }
+        let all = &mut self.missing;
+        let mut new = missing.clone();
+        new.effects.dedup();
+        new.effects.retain(|effect| !all.effects.contains(effect));
+        new.param = new.param.filter(|param| all.param != Some(*param));
+        all.effects.extend(&new.effects);
+        all.param = all.param.or(new.param);
+        new
     }
 }
 
@@ -146,6 +146,15 @@ impl Checker<'_> {
         }
         self.body_mut().performed.extend(inside);
         self.perform_left(rest, self.span(id), Some(id));
+    }
+
+    /// Ends a `handler`, whose clauses performed what the function has from
+    /// `start` on. Its row stays open, unlike that of a closure. A `resume` has
+    /// the same row, and it runs the body of a `handle` that comes later.
+    pub(super) fn end_handler(&mut self, start: usize, given: &[&Type]) {
+        let clauses = self.body_mut().performed.split_off(start);
+        let refusals = self.settle(&clauses, None, given);
+        self.report_refusals(&clauses, refusals, None);
     }
 
     fn waits(&self, performed: &[Performed], given: &[&Type]) -> bool {

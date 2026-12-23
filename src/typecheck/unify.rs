@@ -102,8 +102,19 @@ impl From<Box<RowError>> for Box<Cause> {
 }
 
 impl RowPart {
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.effects.is_empty() && self.param.is_none()
+    }
+
+    /// `row` with this part added. `None` if it would have two parameters.
+    pub fn added_to(&self, row: &EffectRow) -> Option<EffectRow> {
+        let tail = match (self.param, row.tail()) {
+            (None, tail) => tail,
+            (Some(param), RowTail::Closed) => RowTail::Param(param),
+            (Some(_), _) => return None,
+        };
+        let effects = row.effects().iter().chain(&self.effects);
+        Some(EffectRow::new(effects.copied(), tail))
     }
 }
 

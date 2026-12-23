@@ -1834,7 +1834,6 @@ mod handler_values {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_handler_is_a_value_with_a_type() {
         handler_accepts(
             "handler { Get!(resume) -> resume(1) }",
@@ -1857,7 +1856,6 @@ mod handler_values {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_let_bound_handler_is_generic() {
         handler_accepts(
             "let h = handler { Get!(resume) -> resume(42) };
@@ -1888,7 +1886,6 @@ mod handler_values {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_handler_can_pass_a_state_on() {
         handler_accepts(
             "let state = handler {
@@ -1905,7 +1902,6 @@ mod handler_values {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_body_has_exactly_the_row_of_its_handler() {
         // Allowing the effects around the `handle` in its body would give
         // `resume` a row without `Print`, although it performs that.
@@ -1943,7 +1939,6 @@ mod handler_values {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_handler_is_checked_against_a_written_type() {
         handler_accepts(
             "struct Holder { h: Handler<i64, str, {Get}, {Print}> }
@@ -1985,7 +1980,6 @@ mod handler_values {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn two_handler_types_are_equal_or_do_not_fit() {
         handler_rejects(
             "fn run(h: Handler<i64, i64, {Get}, {Print}>) -> i64 / {Print} {
@@ -2005,7 +1999,6 @@ mod handler_values {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_function_can_be_generic_over_the_row_of_a_handler() {
         handler_accepts(
             "fn run<T, effect E>(h: Handler<T, T, {Get}, E>, body: fn() -> T / {Get, ..E}) -> T / E {
@@ -2028,7 +2021,6 @@ mod handler_values {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn only_a_handler_handles() {
         handler_rejects(
             "handle { 1 } with (1)",
@@ -2051,7 +2043,6 @@ mod handler_values {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_handler_type_names_each_effect_once() {
         handler_rejects(
             "fn f(h: Handler<i64, i64, {Get, Get}, {}>) {}",
@@ -2069,7 +2060,6 @@ mod handler_values {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn nothing_leaves_a_handler() {
         handler_rejects(
             "fn f() -> i64 { let h = handler { Get!(resume) -> return 1 }; 1 }",
@@ -2087,7 +2077,6 @@ mod handler_values {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn mistakes_with_a_handler_are_explained() {
         assert_eq!(
             rendered(
@@ -3407,10 +3396,6 @@ mod unsupported {
 
     #[test]
     fn what_the_checker_cannot_check_is_never_accepted() {
-        assert_unsupported(
-            "effect A() -> i64; let h = handler { A!(k) -> k(1) };",
-            &["handler { A!(k) -> k(1) }"],
-        );
         assert_unsupported("perform Fork!(|| 1);", &["perform Fork!(|| 1)"]);
         assert_unsupported("fn f(x: Fiber<i64>) {}", &["Fiber<i64>"]);
     }

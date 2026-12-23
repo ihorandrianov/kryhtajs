@@ -1,6 +1,6 @@
 //! Turns the types and effect rows that a program writes into checker types.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use super::declare::NominalUse;
 use super::diagnostics::{Code, Diagnostic};
@@ -11,7 +11,7 @@ use crate::span::Span;
 use crate::string_pool::StrId;
 use crate::surface::{GenericKind, GenericParam, Name, RowExpr, TypeExpr, TypeKind};
 use crate::type_table::is_built_in;
-use crate::types::{EffectRow, Generics, RowTail, Type};
+use crate::types::{EffectDefId, EffectRow, Generics, HandlerType, RowTail, Type};
 
 impl Checker<'_> {
     /// Declares the generic parameters of one `owner`, a function or a type.
@@ -86,8 +86,37 @@ impl Checker<'_> {
                 let effects = self.lower_row(effects.as_ref());
                 Type::function(params, ret, effects)
             }
-            TypeKind::Handler { .. } => self.unsupported(ty.span, "`Handler` types are"),
+            TypeKind::Handler {
+                input,
+                output,
+                handled,
+                residual,
+            } => Type::Handler(HandlerType {
+                input: Box::new(self.lower_type(input)),
+                output: Box::new(self.lower_type(output)),
+                handled: self.lower_handled(&handled.effects),
+                residual: self.lower_row(Some(residual)),
+            }),
         }
+    }
+
+    fn lower_handled(&mut self, names: &[Name]) -> BTreeSet<EffectDefId> {
+        let mut handled = BTreeSet::new();
+        for name in names {
+            let Some(effect) = self.handled_effect(*name) else {
+                continue;
+            };
+            if !handled.insert(effect) {
+                let text = self.text(name.id);
+                self.report(Diagnostic::new(
+                    Code::DuplicateClause,
+                    format!("a handler handles `{text}` once"),
+                    name.span,
+                    format!("a second `{text}`"),
+                ));
+            }
+        }
+        handled
     }
 
     fn lower_named(&mut self, name: Name, args: &[TypeExpr], span: Span) -> Type {

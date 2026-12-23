@@ -214,6 +214,7 @@ enum UnknownOrigin {
     Parameter(StrId),
     /// The generic parameter of an item, at one use of the item.
     Generic(StrId),
+    Handler,
 }
 
 impl<'p> Checker<'p> {

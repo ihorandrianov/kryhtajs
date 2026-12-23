@@ -85,6 +85,9 @@ impl<'p> Checker<'p> {
                 self.match_on(scrutinee, arms, Some(expected))
             }
             (Expr::Handle { body, .. }, _) => self.handle(id, body, Some(expected)),
+            (Expr::Handler { .. }, Type::Handler(handler)) if self.handles_same(id, &handler) => {
+                self.handler(id, Some((&handler, expected.reason)))
+            }
             (
                 Expr::Closure {
                     params_start,
@@ -228,7 +231,7 @@ impl<'p> Checker<'p> {
                 let names = self.arena.get_param_list(params_start, params_count);
                 self.closure(id, names, params_start, body, None)
             }
-            Expr::Handler { .. } => self.unsupported(self.span(id), "handler values are"),
+            Expr::Handler { .. } => self.handler(id, None),
             Expr::Block(block) => self.block(id, block, None),
             Expr::If {
                 test,
@@ -279,7 +282,7 @@ impl<'p> Checker<'p> {
                 self.perform(id, effect, args)
             }
             Expr::Handle { body, .. } => self.handle(id, body, None),
-            Expr::HandleWith { .. } => self.unsupported(self.span(id), "handler values are"),
+            Expr::HandleWith { body, handler } => self.handle_with(id, body, handler),
         }
     }
 
@@ -909,13 +912,13 @@ impl<'p> Checker<'p> {
         true
     }
 
-    /// Checks the arguments of a call or the fields of a literal, closures last,
-    /// because the others can tell what a closure takes.
+    /// Checks the arguments of a call or the fields of a literal, closures and
+    /// handlers last, because the others can tell what those take.
     pub(super) fn check_all(&mut self, values: Vec<(ExprId, Expected)>) {
-        let (closures, others): (Vec<_>, Vec<_>) = values
-            .into_iter()
-            .partition(|(id, _)| matches!(self.expr(*id), Expr::Closure { .. }));
-        for (id, expected) in others.into_iter().chain(closures) {
+        let (code, others): (Vec<_>, Vec<_>) = values.into_iter().partition(|(id, _)| {
+            matches!(self.expr(*id), Expr::Closure { .. } | Expr::Handler { .. })
+        });
+        for (id, expected) in others.into_iter().chain(code) {
             self.check(id, &expected);
         }
     }

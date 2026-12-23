@@ -111,7 +111,8 @@ impl<'p> Checker<'p> {
             | Expr::String(_)
             | Expr::Identifier(_)
             | Expr::Path { .. }
-            | Expr::Closure { .. } => true,
+            | Expr::Closure { .. }
+            | Expr::Handler { .. } => true,
             Expr::Tuple {
                 elems_start,
                 elems_count,
@@ -336,14 +337,9 @@ impl<'p> Checker<'p> {
     /// Adds the signature that a function needs to each report of an effect
     /// that it misses.
     fn explain_missing_effects(&mut self, item: &FnItem, refused: RefusedEffects) {
-        let row = item.ty.effects.with_effects(refused.effects);
-        let row = match (refused.param, row.tail()) {
-            (Some(param), RowTail::Closed) => {
-                EffectRow::new(row.effects().iter().copied(), RowTail::Param(param))
-            }
-            // No signature has both rows.
-            (Some(_), _) => return,
-            (None, _) => row,
+        // No signature has two row parameters.
+        let Some(row) = refused.missing.added_to(&item.ty.effects) else {
+            return;
         };
         let types = item.ty.params.iter().chain([&*item.ty.ret]);
         if refused.reports.is_empty() || types.into_iter().any(super::contains_error) {
