@@ -46,11 +46,12 @@ const FUEL: u64 = 40_000;
 const MEMORY: u64 = 4 * 1024 * 1024;
 
 /// Faults of the kind `Internal` that depend on the values and not on their types.
-const ALLOWED_FAULTS: [&str; 4] = [
+const ALLOWED_FAULTS: [&str; 5] = [
     "Join: this fiber was joined before, or its program ended",
     "Join: this fiber waits for the one that joins it",
     "insufficient fuel",
-    "host boundary: cannot convert a cyclic ",
+    "host boundary: a value inside itself (cyclic) cannot cross",
+    "host boundary: a value nested deeper than 256 cannot cross",
 ];
 
 /// Splitmix64, from Steele, Lea and Flood, "Fast splittable pseudorandom
@@ -2128,9 +2129,12 @@ impl Generator {
         })
     }
 
-    /// A function for a fiber, which mostly performs each effect of `row`.
+    /// A function for a fiber, which mostly performs each effect of `row`. It says
+    /// what it returns if the value does not show it, because a `Fork` does not
+    /// pass on the type that the code around it needs.
     fn thunk(&mut self, item: &Ty, row: Row, depth: usize) -> String {
-        if self.random.percent(40) {
+        let is_free = item.is_plain() || self.random.percent(8);
+        if is_free && self.random.percent(40) {
             return self.expr(&Ty::Fn(vec![], Box::new(item.clone()), row), depth);
         }
         self.scopes.push(Scope { names: vec![] });
@@ -2141,7 +2145,10 @@ impl Generator {
             row,
             innermost: Loop::None,
         });
-        let mut text = String::from("|| { ");
+        let mut text = match is_free {
+            true => "|| { ".to_string(),
+            false => format!("|| -> ({}) {{ ", item.text()),
+        };
         for effect in row.each() {
             if self.random.percent(80) {
                 self.perform_statement(effect, depth, &mut text);
@@ -2210,10 +2217,10 @@ impl Generator {
             self.written.insert("fiber in a `Vec` or a struct");
         }
         let name = self.let_name();
-        if self.random.percent(50) {
-            write!(text, "let {name}: {} = {init}; ", ty.text()).unwrap();
-        } else {
+        if item.is_plain() && self.random.percent(50) {
             write!(text, "let {name} = {init}; ").unwrap();
+        } else {
+            write!(text, "let {name}: {} = {init}; ", ty.text()).unwrap();
         }
         self.declare_value(&name, &ty, false);
         if Row::JOIN.fits(self.function().row) && self.random.percent(60) {
@@ -2243,8 +2250,9 @@ impl Generator {
         let row = self.thunk_row(depth);
         let thunk = self.thunk(item, row, depth);
         let name = self.let_name();
-        write!(text, "let {name} = {spawn}({thunk}); ").unwrap();
-        self.declare_value(&name, &Ty::Fiber(Box::new(item.clone())), false);
+        let ty = Ty::Fiber(Box::new(item.clone()));
+        write!(text, "let {name}: {} = {spawn}({thunk}); ", ty.text()).unwrap();
+        self.declare_value(&name, &ty, false);
     }
 
     /// Writes a part of a `handle` or `handler` in a scope of its own.
