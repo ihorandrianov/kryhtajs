@@ -81,7 +81,7 @@ impl<'p> Checker<'p> {
         let clause = HandlePart {
             handle: id,
             handled: vec![],
-            rest: self.solver.fresh_row(),
+            rest: self.solver.fresh_least_row(),
             output: output.expected.ty.clone(),
             depth: self.depth_inside(),
             reason: None,
@@ -150,7 +150,7 @@ impl<'p> Checker<'p> {
         };
         let input = Expected::because(*found.input, self.span(handler), ReasonKind::Handler);
         self.part(part, |checker| checker.check(body, &input));
-        self.end_handle(id, start, found.residual, Some(&ty));
+        self.end_handle(id, start, found.residual, None);
         *found.output
     }
 
@@ -185,7 +185,7 @@ impl<'p> Checker<'p> {
                     input: Box::new(input),
                     output: Box::new(output),
                     handled: effects.iter().flatten().copied().collect(),
-                    residual: self.solver.fresh_row(),
+                    residual: self.solver.fresh_least_row(),
                 }
             }
         };

@@ -1631,7 +1631,6 @@ mod handles {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_resume_does_not_perform_what_is_handled_around_its_call() {
         // A call under another handler for `Get` does not make the resume
         // perform `Get`.
@@ -1917,7 +1916,6 @@ mod handler_values {
     }
 
     #[test]
-    #[ignore = "the next commit"]
     fn a_caller_adds_nothing_to_the_result_of_a_handler() {
         // The function that a `handle` returns performs what the parts of the
         // `handle` do, and no caller adds to that.

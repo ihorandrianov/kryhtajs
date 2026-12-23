@@ -77,22 +77,28 @@ pub struct Solver {
 
 #[derive(Debug, Clone)]
 enum RowVar {
-    /// `includes` is a rigid parameter that the solution must end in. Solving
-    /// the variable to `{..E}` at once would leave no room for more effects:
-    /// `f(); perform Print!()` would fail where `perform Print!(); f()` passes.
-    Unsolved {
-        includes: Option<RowParamId>,
-    },
+    Unsolved(Open),
     Solved(EffectRow),
+}
+
+/// What is known about an unsolved row.
+#[derive(Debug, Clone, Copy, Default)]
+struct Open {
+    /// A rigid parameter that the solution must end in. Solving the variable to
+    /// `{..E}` at once would leave no room for more effects:
+    /// `f(); perform Print!()` would fail where `perform Print!(); f()` passes.
+    includes: Option<RowParamId>,
+    /// Whether the row is what some checked code performs. It must not get an
+    /// effect only because a call of that code allows it. Any other row is for
+    /// callers to choose, and there more effects are better: in
+    /// `|f| handle { f() } with { Get!(..) -> .. }` the function can perform `Get`.
+    is_least: bool,
 }
 
 #[derive(Debug, Clone)]
 enum Undo {
     Type(TyVarId),
-    Row {
-        var: RowVarId,
-        includes: Option<RowParamId>,
-    },
+    Row(RowVarId, Open),
 }
 
 impl From<Box<RowError>> for Box<Cause> {
@@ -140,7 +146,17 @@ impl Solver {
 
     /// A row with no effects yet and room for any.
     pub fn fresh_row(&mut self) -> EffectRow {
-        EffectRow::new([], self.fresh_tail(None))
+        EffectRow::new([], self.fresh_tail(Open::default()))
+    }
+
+    /// A row for what some code performs. [`Solver::include_row`] adds nothing to
+    /// it when it is the callee.
+    pub fn fresh_least_row(&mut self) -> EffectRow {
+        let open = Open {
+            includes: None,
+            is_least: true,
+        };
+        EffectRow::new([], self.fresh_tail(open))
     }
 
     /// Fresh arguments for one use of an item generic over `generics`.
@@ -289,8 +305,8 @@ impl Solver {
             for undo in trail.into_iter().rev() {
                 match undo {
                     Undo::Type(var) => self.types[var.0 as usize] = None,
-                    Undo::Row { var, includes } => {
-                        self.rows[var.0 as usize] = RowVar::Unsolved { includes };
+                    Undo::Row(var, open) => {
+                        self.rows[var.0 as usize] = RowVar::Unsolved(open);
                     }
                 }
             }
@@ -431,10 +447,11 @@ impl Solver {
         match (expected.tail(), found.tail()) {
             (left, right) if left == right => {}
             (RowTail::Var(left), RowTail::Var(right)) => {
-                let includes = self
-                    .param_of(expected.tail())
-                    .or(self.param_of(found.tail()));
-                let rest = self.fresh_tail(includes);
+                let (one, other) = (self.open(left), self.open(right));
+                let rest = self.fresh_tail(Open {
+                    includes: one.includes.or(other.includes),
+                    is_least: one.is_least || other.is_least,
+                });
                 self.solve_row(left, EffectRow::new(found_only, rest));
                 self.solve_row(right, EffectRow::new(expected_only, rest));
             }
@@ -465,15 +482,34 @@ impl Solver {
         let mut rest = ambient.tail();
         if let RowTail::Var(var) = rest {
             if !callee_only.is_empty() {
-                rest = self.fresh_tail(self.param_of(ambient.tail()));
+                rest = self.fresh_tail(self.open(var));
                 self.solve_row(var, EffectRow::new(callee_only, rest));
             }
             if let Some(param) = self.param_of(callee.tail()) {
                 self.require_param(rest, param);
             }
         }
-        if let RowTail::Var(var) = callee.tail() {
-            self.solve_row(var, EffectRow::new(ambient_only, rest));
+        let RowTail::Var(var) = callee.tail() else {
+            return Ok(());
+        };
+        match rest {
+            RowTail::Var(rest) if self.open(var).is_least => {
+                if let Some(param) = self.open(rest).includes {
+                    self.require_param(callee.tail(), param);
+                }
+                self.solve_row(rest, EffectRow::of_var(var));
+            }
+            _ => {
+                // Now callers choose the ambient row too.
+                if let RowTail::Var(rest) = rest
+                    && self.open(rest).is_least
+                {
+                    let is_least = false;
+                    let open = self.open(rest);
+                    self.update_row(rest, RowVar::Unsolved(Open { is_least, ..open }));
+                }
+                self.solve_row(var, EffectRow::new(ambient_only, rest));
+            }
         }
         Ok(())
     }
@@ -503,10 +539,14 @@ impl Solver {
         match tail {
             RowTail::Closed => None,
             RowTail::Param(param) => Some(param),
-            RowTail::Var(var) => match self.rows[var.0 as usize] {
-                RowVar::Unsolved { includes } => includes,
-                RowVar::Solved(_) => unreachable!("callers resolve the row first"),
-            },
+            RowTail::Var(var) => self.open(var).includes,
+        }
+    }
+
+    fn open(&self, var: RowVarId) -> Open {
+        match self.rows[var.0 as usize] {
+            RowVar::Unsolved(open) => open,
+            RowVar::Solved(_) => unreachable!("callers resolve the row first"),
         }
     }
 
@@ -516,15 +556,15 @@ impl Solver {
         while let RowTail::Var(var) = row.tail() {
             match &self.rows[var.0 as usize] {
                 RowVar::Solved(rest) => row = rest.with_effects(row.effects().iter().copied()),
-                RowVar::Unsolved { .. } => break,
+                RowVar::Unsolved(_) => break,
             }
         }
         row
     }
 
-    fn fresh_tail(&mut self, includes: Option<RowParamId>) -> RowTail {
+    fn fresh_tail(&mut self, open: Open) -> RowTail {
         let id = u32::try_from(self.rows.len()).expect("fewer than 2^32 row variables");
-        self.rows.push(RowVar::Unsolved { includes });
+        self.rows.push(RowVar::Unsolved(open));
         RowTail::Var(RowVarId(id))
     }
 
@@ -546,17 +586,14 @@ impl Solver {
             unreachable!("a rigid or closed tail refuses {param:?}");
         };
         debug_assert_eq!(self.param_of(tail), None, "a row has one rigid parameter");
-        self.update_row(
-            var,
-            RowVar::Unsolved {
-                includes: Some(param),
-            },
-        );
+        let includes = Some(param);
+        let open = self.open(var);
+        self.update_row(var, RowVar::Unsolved(Open { includes, ..open }));
     }
 
     fn update_row(&mut self, var: RowVarId, state: RowVar) {
         match std::mem::replace(&mut self.rows[var.0 as usize], state) {
-            RowVar::Unsolved { includes } => self.trail.push(Undo::Row { var, includes }),
+            RowVar::Unsolved(open) => self.trail.push(Undo::Row(var, open)),
             RowVar::Solved(_) => unreachable!("a variable is solved once"),
         }
     }
@@ -1173,6 +1210,25 @@ mod tests {
             .unwrap();
         solver.unify_rows(&ambient, &closed([PRINT])).unwrap();
         assert_eq!(solver.zonk_row(&s), closed([READ]));
+    }
+
+    #[test]
+    fn a_least_callee_row_gets_none_of_the_other_effects_around() {
+        let mut solver = Solver::default();
+        let callee = solver.fresh_least_row();
+        let rest = solver.fresh_row();
+        let ambient = rest.with_effects([READ]);
+        solver.include_row(&callee, &ambient).unwrap();
+        assert_eq!(solver.resolve_row(&callee).effects(), []);
+
+        // What the callee gets later is still around it.
+        solver.include_row(&closed([PRINT]), &callee).unwrap();
+        assert_eq!(solver.resolve_row(&callee).effects(), [PRINT]);
+        solver
+            .include_row(&closed([PRINT, READ]), &ambient)
+            .unwrap();
+        solver.close_row(&callee);
+        assert_eq!(solver.resolve_row(&ambient), closed([READ, PRINT]));
     }
 
     #[test]
