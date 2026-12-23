@@ -81,12 +81,14 @@ fn temp_file(name: &str) -> String {
         .to_string()
 }
 
-const ECHO: &str = "let n = perform Ask!(); perform Ask!(n); n";
+const ECHO: &str = "host effect Ask() -> i64; host effect Echo(n: i64) -> ();
+    let n = perform Ask!(); perform Echo!(n); n";
 
 #[test]
 fn numbers_cross_the_host_boundary_unchanged() {
     for n in FRAGILE {
         let mut runtime = granted("Ask");
+        runtime.grant("Echo").unwrap();
         let first = runtime.eval_hosted(ECHO).unwrap();
         let second = answer(&mut runtime, first, n.clone());
         assert_eq!(pending(second.clone()).args, vec![n.clone()]);
@@ -99,6 +101,7 @@ fn numbers_cross_the_host_boundary_unchanged() {
 fn numbers_survive_a_snapshot() {
     for n in FRAGILE {
         let mut runtime = granted("Ask");
+        runtime.grant("Echo").unwrap();
         let first = runtime.eval_hosted(ECHO).unwrap();
         answer(&mut runtime, first, n.clone());
 
@@ -113,7 +116,8 @@ fn numbers_survive_a_snapshot() {
 
 #[test]
 fn number_literals_survive_a_snapshot() {
-    let source = "let n = perform Ask!();
+    let source = "host effect Ask() -> i64;
+                  let n = perform Ask!();
                   match n { 9007199254740992 => 1, 9007199254740993 => 2.0, _ => 3 }";
     let mut runtime = granted("Ask");
     runtime.eval_hosted(source).unwrap();
@@ -130,6 +134,7 @@ fn numbers_survive_record_and_replay() {
     let log = temp_file("wide.vlog");
     for n in FRAGILE {
         let mut runtime = granted("Ask");
+        runtime.grant("Echo").unwrap();
         runtime.record_to(&log).unwrap();
         let first = runtime.eval_hosted(ECHO).unwrap();
         let second = answer(&mut runtime, first, n.clone());
@@ -174,7 +179,7 @@ fn snapshots_and_logs_of_earlier_versions_are_unsupported() {
 
 #[test]
 fn a_fiber_id_past_u32_names_no_fiber() {
-    let source = "let id = perform Ask!(); perform Fork!(|| 7); perform Join!(id)";
+    let source = "host effect Ask() -> i64; let id = perform Ask!(); perform Fork!(|| 7); perform Join!(id)";
     // Both truncate to fiber 1, which is the forked child.
     for id in [1 + (1_i64 << 32), 1 - (1_i64 << 32)] {
         let mut runtime = granted("Ask");
@@ -188,7 +193,8 @@ fn a_fiber_id_past_u32_names_no_fiber() {
 #[test]
 fn fuel_past_u32_is_carved_whole() {
     let fuel = 1_i64 << 40;
-    let source = "let fuel = perform Ask!();\n\
+    let source = "host effect Ask() -> i64;\n\
+                  let fuel = perform Ask!();\n\
                   let f = perform ForkWith!(|| 7, ForkOptions { fuel: Option::Some(fuel) });\n\
                   match perform Join!(f) { Result::Ok(v) => v, Result::Err(_) => -1 }";
     let run = |budget: u64| {
@@ -268,7 +274,7 @@ fn a_float_literal_needs_a_digit_on_both_sides_of_the_point() {
 fn a_wide_literal_survives_a_snapshot() {
     let mut runtime = granted("Ask");
     runtime
-        .eval_hosted("perform Ask!(); 9007199254740993")
+        .eval_hosted("host effect Ask() -> i64; perform Ask!(); 9007199254740993")
         .unwrap();
     let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
     let mut restored = Runtime::from_snapshot(&bytes).unwrap();
@@ -322,7 +328,7 @@ fn casting_nan_and_infinity_to_i64_faults() {
         (f64::NEG_INFINITY, "-Infinity does not fit i64"),
     ] {
         let mut runtime = granted("Ask");
-        let call = pending(runtime.eval_hosted("perform Ask!() as i64").unwrap());
+        let call = pending(runtime.eval_hosted("host effect Ask() -> f64; perform Ask!() as i64").unwrap());
         runtime
             .resume_with(call.id, HostValue::Float(value))
             .unwrap();
@@ -358,7 +364,7 @@ fn a_cast_names_i64_or_f64() {
 #[test]
 fn a_cast_waiting_on_its_operand_survives_a_snapshot() {
     let mut runtime = granted("Ask");
-    runtime.eval_hosted("perform Ask!() as i64 as f64").unwrap();
+    runtime.eval_hosted("host effect Ask() -> f64; perform Ask!() as i64 as f64").unwrap();
     let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
     let mut restored = Runtime::from_snapshot(&bytes).unwrap();
     let call = restored.run_resumed().unwrap();

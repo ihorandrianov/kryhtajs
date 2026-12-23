@@ -82,7 +82,7 @@ fn replay_log_records_and_recovers_through_configured_storage() {
     runtime.grant("Ask").unwrap();
     runtime.record_to("runs/9/replay").unwrap();
 
-    let RunOutcome::Pending(calls) = runtime.eval_hosted("perform Ask!(\"ready?\")").unwrap()
+    let RunOutcome::Pending(calls) = runtime.eval_hosted("host effect Ask(question: str) -> str; perform Ask!(\"ready?\")").unwrap()
     else {
         panic!("expected a pending host call");
     };
@@ -111,7 +111,7 @@ fn failed_replay_commit_does_not_apply_the_host_answer() {
     runtime.grant("Ask").unwrap();
     runtime.record_to("runs/10/replay").unwrap();
 
-    let RunOutcome::Pending(calls) = runtime.eval_hosted("perform Ask!(\"ready?\")").unwrap()
+    let RunOutcome::Pending(calls) = runtime.eval_hosted("host effect Ask(question: str) -> str; perform Ask!(\"ready?\")").unwrap()
     else {
         panic!("expected a pending host call");
     };

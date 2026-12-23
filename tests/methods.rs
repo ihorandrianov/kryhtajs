@@ -159,7 +159,7 @@ fn equality_compares_primitives_and_tuples_of_them() {
             "cannot compare function with function",
         ),
         (
-            "let h = handler { A!(k) -> k(1) }; h == h",
+            "effect A() -> i64; let h = handler { A!(k) -> k(1) }; h == h",
             "cannot compare handler with handler",
         ),
         (
@@ -176,7 +176,7 @@ fn a_snapshot_keeps_a_method_call_that_waits_for_its_argument() {
     let mut runtime = Runtime::new();
     runtime.grant("Ask").unwrap();
     let outcome = runtime
-        .eval_hosted("let xs = [1]; xs.push(perform Ask!()); xs[1] * 10 + xs.len()")
+        .eval_hosted("host effect Ask() -> i64; let xs = [1]; xs.push(perform Ask!()); xs[1] * 10 + xs.len()")
         .unwrap();
     let RunOutcome::Pending(calls) = outcome else {
         panic!("expected a pending host call, got {outcome:?}");

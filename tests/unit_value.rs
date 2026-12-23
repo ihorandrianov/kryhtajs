@@ -55,7 +55,9 @@ fn host_unit_round_trips_through_resume_with() {
     let mut runtime = Runtime::new();
     runtime.grant("Ask").unwrap();
     let RunOutcome::Pending(calls) = runtime
-        .eval_hosted("let answer = perform Ask!(()); answer == ()")
+        .eval_hosted(
+            "host effect Ask(value: ()) -> (); let answer = perform Ask!(()); answer == ()",
+        )
         .unwrap()
     else {
         panic!("expected a pending host call");
@@ -76,7 +78,10 @@ fn host_unit_round_trips_through_a_replay_log() {
     let mut runtime = Runtime::new();
     runtime.grant("Ask").unwrap();
     runtime.record_to(log).unwrap();
-    let RunOutcome::Pending(calls) = runtime.eval_hosted("perform Ask!(())").unwrap() else {
+    let RunOutcome::Pending(calls) = runtime
+        .eval_hosted("host effect Ask(value: ()) -> (); perform Ask!(())")
+        .unwrap()
+    else {
         panic!("expected a pending host call");
     };
     runtime.resume_with(calls[0].id, HostValue::Unit).unwrap();

@@ -1201,7 +1201,7 @@ mod host_effect_tests {
     #[test]
     fn ungranted_effect_faults_with_named_error() {
         let mut rt = Runtime::new();
-        let err = rt.eval("perform Nope!(1)").unwrap_err();
+        let err = rt.eval("effect Nope(x: i64) -> (); perform Nope!(1)").unwrap_err();
         assert_eq!(
             err.to_string(),
             "effect 'Nope' is not handled and not granted"
@@ -1215,7 +1215,7 @@ mod host_effect_tests {
         rt.grant("Ask").unwrap();
         // eval_hosted surfaces the block as RunOutcome::Pending rather than
         // leaving the caller to inspect fiber internals.
-        let outcome = rt.eval_hosted("perform Ask!(\"q\")").unwrap();
+        let outcome = rt.eval_hosted("host effect Ask(question: str) -> str; perform Ask!(\"q\")").unwrap();
         let RunOutcome::Pending(calls) = outcome else {
             panic!("expected Pending");
         };
@@ -1233,7 +1233,7 @@ mod host_effect_tests {
         use crate::host::{HostValue, RunOutcome};
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
-        let outcome = rt.eval_hosted("perform Ask!(\"q\", 42)").unwrap();
+        let outcome = rt.eval_hosted("host effect Ask(question: str, n: i64) -> str; perform Ask!(\"q\", 42)").unwrap();
         let RunOutcome::Pending(calls) = outcome else {
             panic!("expected Pending");
         };
@@ -1259,7 +1259,7 @@ mod host_effect_tests {
     fn plain_eval_errors_when_a_host_call_surfaces() {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
-        let err = rt.eval("perform Ask!(1)").unwrap_err();
+        let err = rt.eval("host effect Ask(n: i64) -> i64; perform Ask!(1)").unwrap_err();
         assert!(err.to_string().contains("Ask"), "{err}");
         assert!(err.to_string().contains("run_hosted"), "{err}");
     }
@@ -1279,7 +1279,7 @@ mod host_effect_tests {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
         let v = rt
-            .eval("handle { perform Ask!(1) } with { Ask!(x, resume) -> resume(x + 1) }")
+            .eval("effect Ask(n: i64) -> i64; handle { perform Ask!(1) } with { Ask!(x, resume) -> resume(x + 1) }")
             .unwrap();
         assert_eq!(v, JSValue::Int(2));
     }
@@ -1288,7 +1288,7 @@ mod host_effect_tests {
     fn unconvertible_args_fault_at_perform_site() {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
-        let err = rt.eval("perform Ask!(|x| x)").unwrap_err();
+        let err = rt.eval("host effect Ask(value: i64) -> i64; perform Ask!(|x| x)").unwrap_err();
         assert!(err.to_string().contains("cannot convert"), "{err}");
     }
 
@@ -1299,7 +1299,8 @@ mod host_effect_tests {
         rt.grant("Ask").unwrap();
         let outcome = rt
             .eval_hosted(
-                "let a = perform Fork!(|| perform Ask!(\"first\"));\n\
+                "host effect Ask(question: str) -> str;\n\
+                 let a = perform Fork!(|| perform Ask!(\"first\"));\n\
                  let b = perform Fork!(|| perform Ask!(\"second\"));\n\
                  match (perform Join!(a), perform Join!(b)) {\n\
                      (Result::Ok(x), Result::Ok(y)) => [x, y],\n\
@@ -1342,7 +1343,8 @@ mod host_effect_tests {
         rt.grant("Ask").unwrap();
         let outcome = rt
             .eval_hosted(
-                "let a = perform Fork!(|| perform Ask!(\"one\"));\n\
+                "host effect Ask(question: str) -> str;\n\
+                 let a = perform Fork!(|| perform Ask!(\"one\"));\n\
                  let b = perform Fork!(|| perform Ask!(\"two\"));\n\
                  let ra = perform Join!(a);\n\
                  let rb = perform Join!(b);\n\
@@ -1388,7 +1390,7 @@ mod host_effect_tests {
         // completes on its own. run_hosted_continue must report the root's
         // recorded result once the child is answered, not the () placeholder.
         let outcome = rt
-            .eval_hosted("let a = perform Fork!(|| perform Ask!(\"bg\")); 7")
+            .eval_hosted("host effect Ask(question: str) -> str; let a = perform Fork!(|| perform Ask!(\"bg\")); 7")
             .unwrap();
         let RunOutcome::Pending(calls) = outcome else {
             panic!("expected Pending, child should be blocked on Ask");
@@ -1409,7 +1411,7 @@ mod host_effect_tests {
         use crate::host::{HostValue, RunOutcome};
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
-        let RunOutcome::Pending(calls) = rt.eval_hosted("perform Ask!(\"q\")").unwrap() else {
+        let RunOutcome::Pending(calls) = rt.eval_hosted("host effect Ask(question: str) -> str; perform Ask!(\"q\")").unwrap() else {
             panic!()
         };
 
@@ -1448,7 +1450,8 @@ mod host_effect_tests {
         // asked.
         let outcome = rt
             .eval_hosted(
-                "struct Shared { mut v: i64 }\n\
+                "host effect Ask(shared: Shared) -> ();\n\
+                 struct Shared { mut v: i64 }\n\
                  let o = Shared { v: 1 };\n\
                  let a = perform Fork!(|| perform Ask!(o));\n\
                  let b = perform Fork!(|| { o.v = 2; 0; });\n\
@@ -1619,7 +1622,8 @@ mod fuel_fork_tests {
         // (proving the eventual refund is a distinct, later event).
         let outcome = rt
             .eval_hosted(
-                "let f = perform ForkWith!(|| 42, ForkOptions { fuel: Option::Some(50000) });\n\
+                "effect Probe() -> ();\n\
+                 let f = perform ForkWith!(|| 42, ForkOptions { fuel: Option::Some(50000) });\n\
                  perform Probe!();\n\
                  perform Join!(f)",
             )

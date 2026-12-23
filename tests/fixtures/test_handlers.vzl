@@ -1,5 +1,10 @@
 // Test first-class handlers
 
+effect Get() -> i64;
+effect Inc() -> i64;
+effect Put(v: i64) -> i64;
+effect Add(a: i64, b: i64) -> i64;
+
 // Basic handler as value
 let h1 = handler {
     Get!(resume) -> resume(42)

@@ -1,5 +1,7 @@
 // Simple generator pattern with Yield! effect
 
+effect Yield(value: i64);
+
 // Producer function
 fn numbers(n: i64) / {Yield} {
     let mut i = 0;

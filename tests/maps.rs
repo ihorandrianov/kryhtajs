@@ -223,7 +223,8 @@ fn a_snapshot_keeps_a_map_call_that_waits_for_its_argument() {
     runtime.grant("Ask").unwrap();
     let outcome = runtime
         .eval_hosted(
-            "let m = Map::new(); m.insert(\"k\", 1);
+            "host effect Ask() -> i64;
+             let m = Map::new(); m.insert(\"k\", 1);
              let old = m.insert(\"k\", perform Ask!()); (old, m)",
         )
         .unwrap();
@@ -247,7 +248,8 @@ fn a_replay_builds_the_same_map() {
     std::fs::create_dir_all(&dir).unwrap();
     let log = dir.join("map.log");
     let log = log.to_str().unwrap();
-    let source = "let m = Map::new();
+    let source = "host effect Ask(name: str) -> str;
+         let m = Map::new();
          for name in [\"x\", \"y\", \"z\"] { m.insert(perform Ask!(name), name); }
          m.remove(\"second\");
          m";

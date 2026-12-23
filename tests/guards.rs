@@ -68,7 +68,8 @@ fn a_match_where_every_guard_fails_matches_nothing() {
 fn a_guard_can_perform_an_effect() {
     let source = |limit: i64| {
         format!(
-            "(handle {{ match 5 {{ x if perform Below!(x) => \"low\", x => \"high\" }} }}
+            "effect Below(x: i64) -> bool;
+             (handle {{ match 5 {{ x if perform Below!(x) => \"low\", x => \"high\" }} }}
              with {{ Below!(x, resume) -> resume(x < {limit}) }}) == \"low\""
         )
     };
@@ -79,7 +80,8 @@ fn a_guard_can_perform_an_effect() {
 #[test]
 fn a_guard_can_be_resumed_twice() {
     assert_eq!(
-        eval("let r = handle {
+        eval("effect Flip() -> bool;
+                  let r = handle {
                   match 5 { x if perform Flip!() => x, x if perform Flip!() => x * 10, x => x * 100 }
               } with { Flip!(resume) -> [resume(true), resume(false)] };
               r[0] == 5 && r[1][0] == 50 && r[1][1] == 500"),
@@ -103,7 +105,7 @@ fn a_snapshot_inside_a_guard_resumes_the_match() {
         runtime.grant("Ask").unwrap();
         runtime
             .eval_hosted(
-                "match [\"lo\" + \"w\", \"high\"] { [a, _] if perform Ask!() => a, [_, b] => b }",
+                "host effect Ask() -> bool; match [\"lo\" + \"w\", \"high\"] { [a, _] if perform Ask!() => a, [_, b] => b }",
             )
             .unwrap();
         let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);

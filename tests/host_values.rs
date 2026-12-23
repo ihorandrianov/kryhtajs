@@ -16,7 +16,9 @@ fn asking(source: &str) -> (Runtime, RunOutcome) {
 }
 
 fn sent(source: &str) -> HostValue {
-    let (_, outcome) = asking(&format!("perform Ask!({source})"));
+    let (_, outcome) = asking(&format!(
+        "host effect Ask(value: i64) -> i64; perform Ask!({source})"
+    ));
     let RunOutcome::Pending(mut calls) = outcome else {
         panic!("{source}: {outcome:?}");
     };
@@ -39,7 +41,7 @@ fn finish(runtime: &mut Runtime) -> String {
 
 /// What the program sees when the host answers `value`.
 fn received(value: HostValue) -> Result<String, String> {
-    let (mut runtime, outcome) = asking("perform Ask!()");
+    let (mut runtime, outcome) = asking("host effect Ask() -> i64; perform Ask!()");
     answer(&mut runtime, &outcome, value).map_err(|error| error.to_string())?;
     Ok(finish(&mut runtime))
 }
@@ -231,7 +233,7 @@ fn a_refused_answer_changes_nothing_and_is_not_recorded() {
     runtime.grant("Ask").unwrap();
     runtime.record_to(log).unwrap();
     let outcome = runtime
-        .eval_hosted(&format!("{TYPES} perform Ask!()"))
+        .eval_hosted(&format!("host effect Ask() -> i64; {TYPES} perform Ask!()"))
         .unwrap();
     let before = std::fs::read(log).unwrap();
     let objects = runtime.interpreter.objects.allocations();
@@ -266,7 +268,9 @@ fn a_value_inside_itself_cannot_cross() {
         let mut runtime = Runtime::new();
         runtime.grant("Ask").unwrap();
         let error = runtime
-            .eval_hosted(&format!("{TYPES} perform Ask!({source})"))
+            .eval_hosted(&format!(
+                "host effect Ask(value: i64) -> i64; {TYPES} perform Ask!({source})"
+            ))
             .unwrap_err();
         assert!(error.to_string().contains("cyclic"), "{source}: {error}");
     }
@@ -279,7 +283,8 @@ fn a_value_inside_itself_cannot_cross() {
 fn a_value_that_is_nested_too_deep_cannot_cross() {
     let nested = |levels: u32| {
         format!(
-            "{TYPES} let mut v = Option::None;
+            "host effect Ask(value: Option<i64>) -> i64;
+             {TYPES} let mut v = Option::None;
              for i in 0..{levels} {{ v = Option::Some(v); }} perform Ask!(v)"
         )
     };

@@ -188,11 +188,11 @@ fn math_functions_fault_on_the_wrong_argument_count() {
 fn resuming_a_continuation_takes_exactly_one_value() {
     assert_faults_with(&[
         (
-            "handle { perform Ask!() } with { Ask!(resume) -> resume() }",
+            "effect Ask() -> i64; handle { perform Ask!() } with { Ask!(resume) -> resume() }",
             "continuation takes 1 argument, got 0",
         ),
         (
-            "handle { perform Ask!() } with { Ask!(resume) -> resume(1, 2) }",
+            "effect Ask() -> i64; handle { perform Ask!() } with { Ask!(resume) -> resume(1, 2) }",
             "continuation takes 1 argument, got 2",
         ),
     ]);
@@ -202,15 +202,15 @@ fn resuming_a_continuation_takes_exactly_one_value() {
 fn perform_faults_when_the_handler_clause_takes_a_different_count() {
     assert_faults_with(&[
         (
-            "handle { perform Ask!(1, 2) } with { Ask!(x, resume) -> resume(x) }",
+            "effect Ask(a: i64, b: i64) -> i64; handle { perform Ask!(1, 2) } with { Ask!(x, resume) -> resume(x) }",
             "`Ask!` handler takes 1 argument, got 2",
         ),
         (
-            "handle { perform Ask!() } with { Ask!(x, resume) -> resume(x) }",
+            "effect Ask() -> i64; handle { perform Ask!() } with { Ask!(x, resume) -> resume(x) }",
             "`Ask!` handler takes 1 argument, got 0",
         ),
         (
-            "handle { perform Stop!() } with { Stop!() -> 0 }",
+            "effect Stop() -> i64; handle { perform Stop!() } with { Stop!() -> 0 }",
             "`Stop!` handler has no resume parameter",
         ),
     ]);
@@ -519,6 +519,7 @@ fn test_exceptions_are_not_in_the_language() {
 fn test_handler_abort_replaces_catch() {
     run_test_file(
         r#"
+        effect Fail(msg: str) -> ();
         let r = handle {
             perform Fail!("boom");
             "unreachable"
@@ -610,6 +611,7 @@ fn test_handlers() {
 #[test]
 fn test_resume_runs_frames_past_inner_handler() {
     let source = r#"
+        effect Outer() -> i64; effect Inner() -> i64;
         let r = handle {
             let a = handle { perform Outer!() } with { Inner!(resume) -> resume(0) };
             a + 100
@@ -622,6 +624,7 @@ fn test_resume_runs_frames_past_inner_handler() {
 #[test]
 fn test_inner_handler_survives_outer_resume() {
     let source = r#"
+        effect Outer() -> i64; effect Inner() -> i64;
         let r = handle {
             let a = handle {
                 let x = perform Outer!();
@@ -638,6 +641,7 @@ fn test_inner_handler_survives_outer_resume() {
 fn test_outer_return_clause_runs_once_across_inner_handler() {
     let mut runtime = Runtime::new();
     let source = r#"
+        effect Outer() -> i64; effect Inner() -> i64;
         let mut returns = 0;
         fn onReturn(v: i64) -> i64 {
             returns = returns + 1;
@@ -659,6 +663,7 @@ fn test_outer_return_clause_runs_once_across_inner_handler() {
 #[test]
 fn test_multi_shot_resume_across_inner_handler() {
     let source = r#"
+        effect Outer() -> i64; effect Inner() -> i64;
         let r = handle {
             let a = handle { perform Outer!() } with { Inner!(resume) -> resume(0) };
             a + 100
@@ -754,6 +759,7 @@ fn test_snapshot_mid_resume_across_inner_handler() {
     // The snapshot lands inside the first resume, so the restored run still
     // has to call the second resume from the decoded continuation value.
     let source = r#"
+        effect Outer() -> i64; effect Inner() -> i64;
         let r = handle {
             let a = handle {
                 let x = perform Outer!();
@@ -792,7 +798,7 @@ fn test_host_effect_survives_process_boundary() {
     let mut rt = Runtime::new();
     rt.grant("FetchUrl").unwrap();
     let outcome = rt
-        .eval_hosted("perform FetchUrl!(\"https://example.com\")")
+        .eval_hosted("host effect FetchUrl(url: str) -> str; perform FetchUrl!(\"https://example.com\")")
         .unwrap();
     let RunOutcome::Pending(calls) = outcome else {
         panic!("expected the fiber to suspend to the host");
@@ -838,7 +844,8 @@ fn test_budgeted_subtasks_survive_recording_crash_and_recovery() {
     // The agent-workflow story end to end: an orchestrator gives one
     // runaway subtask a small budget and one useful subtask a bigger one.
     // The runaway dies alone; the useful one suspends to the host.
-    let source = "let bad = perform ForkWith!(|| { while true { let x = 1; } }, ForkOptions { fuel: Option::Some(3000) });\n\
+    let source = "host effect Llm(prompt: str) -> str;\n\
+                  let bad = perform ForkWith!(|| { while true { let x = 1; } }, ForkOptions { fuel: Option::Some(3000) });\n\
                   let good = perform ForkWith!(|| perform Llm!(\"q\"), ForkOptions { fuel: Option::Some(20000) });\n\
                   let rb = perform Join!(bad);\n\
                   let rg = perform Join!(good);\n\
@@ -1165,7 +1172,8 @@ fn a_match_nested_in_an_arm_keeps_both_arm_lists_apart() {
 
 #[test]
 fn a_handler_nested_in_a_clause_keeps_both_clause_lists_apart() {
-    let source = "handle { perform C!(1) } with { \
+    let source = "effect A(x: i64) -> i64; effect B(y: i64) -> i64; effect C(z: i64) -> i64;
+                  handle { perform C!(1) } with { \
                   A!(x, k) -> handle { perform B!(2) } with { B!(y, k2) -> y + 100 }, \
                   C!(z, k3) -> 7 }";
     assert_eq!(run_js(source).unwrap(), JSValue::Int(7));
@@ -1261,7 +1269,7 @@ fn lists_past_65535_entries_are_syntax_errors_naming_the_limit() {
 fn underscore_parameters_may_repeat() {
     assert_eq!(run_js("let f = |_, _| 1; f(2, 3)").unwrap(), JSValue::Int(1));
     assert_eq!(
-        run_js("handle { perform A!(1, 2) } with { A!(_, _, k) -> k(7) }").unwrap(),
+        run_js("effect A(x: i64, y: i64) -> i64; handle { perform A!(1, 2) } with { A!(_, _, k) -> k(7) }").unwrap(),
         JSValue::Int(7)
     );
 }

@@ -9,7 +9,8 @@ fn main() -> Result<()> {
     rt.grant("AskHuman")?;
 
     let mut outcome = rt.eval_hosted(
-        "let answer = perform AskHuman!(\"Approve the deploy?\");\n\
+        "host effect AskHuman(question: str) -> str;\n\
+         let answer = perform AskHuman!(\"Approve the deploy?\");\n\
          perform Print!(answer);\n\
          answer",
     )?;

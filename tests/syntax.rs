@@ -156,7 +156,7 @@ fn a_builtin_function_survives_a_snapshot() {
     let mut runtime = Runtime::new();
     runtime.grant("Ask").unwrap();
     runtime
-        .eval_hosted("let fs = [Math::floor, Math::ceil]; perform Ask!(); perform Gc!(); fs[1](1.5)")
+        .eval_hosted("host effect Ask() -> i64; let fs = [Math::floor, Math::ceil]; perform Ask!(); perform Gc!(); fs[1](1.5)")
         .unwrap();
     let bytes = vuzol::snapshot::write_runtime(&runtime, &runtime.ready_queue);
     let mut restored = Runtime::from_snapshot(&bytes).unwrap();
@@ -278,7 +278,7 @@ fn a_name_before_the_block_of_a_head_is_not_a_struct_literal() {
         ("let n = 2; match n { 2 => 1, _ => 0 }", 1),
         ("let xs = [4]; let mut sum = 0; for x in xs { sum = sum + x; } sum", 4),
         ("let n = 3; let mut sum = 0; for i in 0..n { sum = sum + i; } sum", 3),
-        ("let r = handler { A!(resume) -> resume(6) }; match handle { perform A!() } with r { n => n }", 6),
+        ("effect A() -> i64; let r = handler { A!(resume) -> resume(6) }; match handle { perform A!() } with r { n => n }", 6),
     ]);
 }
 
@@ -502,7 +502,7 @@ fn every_list_takes_a_trailing_comma() {
             "struct P { a: i64 } match (P { a: 1, }) { P { a, } => a, }",
             1,
         ),
-        ("handle { perform A!(1, 2,) } with { A!(x, y, resume,) -> resume(x + y), }", 3),
+        ("effect A(x: i64, y: i64) -> i64; handle { perform A!(1, 2,) } with { A!(x, y, resume,) -> resume(x + y), }", 3),
     ]);
 }
 
@@ -512,14 +512,14 @@ fn an_arm_or_clause_that_is_not_a_block_ends_with_a_comma() {
         ("match 2 { 1 => { 10 } 2 => { 20 } _ => 30 }", 20),
         ("match 2 { 1 => if true { 1 } else { 2 } 2 => 20, _ => 30 }", 20),
         (
-            "handle { perform A!() + perform B!() } with { A!(k) -> { k(1) } B!(k) -> k(2) }",
+            "effect A() -> i64; effect B() -> i64; handle { perform A!() + perform B!() } with { A!(k) -> { k(1) } B!(k) -> k(2) }",
             3,
         ),
     ]);
     assert_syntax_errors(&[
         ("match 1 { 1 => 10 2 => 20 }", "expected `,` or `}`, found `2`"),
         (
-            "handle { 1 } with { A!(k) -> k(1) B!(k) -> k(2) }",
+            "effect A() -> i64; effect B() -> i64; handle { 1 } with { A!(k) -> k(1) B!(k) -> k(2) }",
             "expected `,` or `}`, found `B`",
         ),
     ]);

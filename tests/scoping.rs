@@ -95,7 +95,8 @@ fn a_name_declared_later_is_unknown() {
 #[test]
 fn resuming_twice_gives_each_run_its_own_variables() {
     assert_eq!(
-        run("let reads = [];
+        run("effect Pick() -> i64;
+             let reads = [];
              handle {
                  let x = perform Pick!();
                  fn get() -> i64 { x }
@@ -112,7 +113,8 @@ fn resuming_twice_gives_each_run_its_own_variables() {
 #[test]
 fn resuming_twice_shares_a_variable_declared_before_the_perform() {
     assert_eq!(
-        run("let mut seen = 0;
+        run("effect Pick() -> i64;
+             let mut seen = 0;
              handle {
                  let mut total = 0;
                  let x = perform Pick!();
@@ -175,7 +177,7 @@ fn a_snapshot_between_two_lets_resumes_in_the_right_scope() {
     rt.grant("Ask").unwrap();
     let outcome = rt
         .eval_hosted(
-            "let x = 1; let old = || x; let x = perform Ask!(); let sum = old() * 10 + x; sum",
+            "host effect Ask() -> i64; let x = 1; let old = || x; let x = perform Ask!(); let sum = old() * 10 + x; sum",
         )
         .unwrap();
     let RunOutcome::Pending(calls) = outcome else {

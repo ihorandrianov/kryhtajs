@@ -160,7 +160,8 @@ fn swept_string_pool_survives_a_snapshot_round_trip() {
     // there is a mid-run point to snapshot.
     let outcome = rt
         .eval_hosted(&format!(
-            "{DECIMAL}let mut i = 0;\n\
+            "host effect Ask(text: str) -> i64;\n\
+             {DECIMAL}let mut i = 0;\n\
              while i < 20000 {{ let s = \"x\" + decimal(i); i = i + 1; }}\n\
              let keep = \"kept-\" + \"42\";\n\
              perform Ask!(keep);"

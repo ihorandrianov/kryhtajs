@@ -147,7 +147,8 @@ fn a_kept_tuple_costs_one_object_and_its_elements() {
 
 #[test]
 fn resuming_twice_builds_two_tuples() {
-    assert_true(&["let r = handle { (1, perform Pick!(), 3) } with {
+    assert_true(&["effect Pick() -> i64;
+             let r = handle { (1, perform Pick!(), 3) } with {
              Pick!(resume) -> [resume(10), resume(20)]
          };
          r[0] == (1, 10, 3) && r[1] == (1, 20, 3)"]);
@@ -157,7 +158,7 @@ fn resuming_twice_builds_two_tuples() {
 fn a_tuple_and_a_half_built_tuple_survive_a_snapshot() {
     let mut runtime = asking();
     runtime
-        .eval_hosted("let t = (1, \"one\"); (t, perform Ask!(), \"end\")")
+        .eval_hosted("host effect Ask() -> i64; let t = (1, \"one\"); (t, perform Ask!(), \"end\")")
         .unwrap();
     let mut runtime = restored(&runtime);
     let outcome = runtime.run_resumed().unwrap();
@@ -178,7 +179,7 @@ fn a_tuple_and_a_half_built_tuple_survive_a_snapshot() {
 fn a_tuple_crosses_the_host_boundary_both_ways() {
     let mut runtime = asking();
     let outcome = runtime
-        .eval_hosted("let back = perform Ask!((1, \"one\")); back == (1, \"one\")")
+        .eval_hosted("host effect Ask(pair: (i64, str)) -> (i64, str); let back = perform Ask!((1, \"one\")); back == (1, \"one\")")
         .unwrap();
     assert_eq!(pending_args(&outcome), [pair()]);
     let RunOutcome::Done(value) = answer(&mut runtime, outcome, pair()) else {
@@ -190,7 +191,7 @@ fn a_tuple_crosses_the_host_boundary_both_ways() {
 #[test]
 fn an_empty_host_tuple_is_the_unit_value() {
     let mut runtime = asking();
-    let outcome = runtime.eval_hosted("perform Ask!() == ()").unwrap();
+    let outcome = runtime.eval_hosted("host effect Ask() -> (); perform Ask!() == ()").unwrap();
     let RunOutcome::Done(value) = answer(&mut runtime, outcome, HostValue::Tuple(vec![])) else {
         panic!("the run must finish");
     };
@@ -200,7 +201,7 @@ fn an_empty_host_tuple_is_the_unit_value() {
 #[test]
 fn a_function_inside_a_tuple_cannot_cross_the_host_boundary() {
     let error = asking()
-        .eval_hosted("perform Ask!((1, Math::floor))")
+        .eval_hosted("host effect Ask(pair: (i64, i64)) -> i64; perform Ask!((1, Math::floor))")
         .unwrap_err();
     assert!(error.to_string().contains("cannot convert code"), "{error}");
 }
@@ -212,7 +213,7 @@ fn tuples_survive_record_and_replay() {
     let mut runtime = asking();
     runtime.record_to(log).unwrap();
     let outcome = runtime
-        .eval_hosted("let t = perform Ask!((1, \"one\")); perform Ask!(t); t")
+        .eval_hosted("host effect Ask(pair: (i64, str)) -> (i64, str); let t = perform Ask!((1, \"one\")); perform Ask!(t); t")
         .unwrap();
     let outcome = answer(&mut runtime, outcome, pair());
     assert!(matches!(

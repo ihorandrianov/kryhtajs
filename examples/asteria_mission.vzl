@@ -18,6 +18,10 @@ perform Print!("║       ASTERIA // DEEP-SPACE CONTROL         ║");
 perform Print!("╚══════════════════════════════════════════════╝");
 perform Print!("");
 
+effect Telemetry(probe: str, message: str);
+effect ReadField(distance: i64, radiation: i64) -> i64;
+effect Calibrate(raw: i64, offset: i64) -> i64;
+
 struct Mission {
     name: str,
     mut phase: str,
@@ -63,11 +67,12 @@ let auroraFiber = perform Fork!(|| surveyProbe("AURORA", 18, 4, 9));
 
 let borealisFiber = perform Fork!(|| surveyProbe("BOREALIS", 23, 2, 14));
 
-// This probe represents a real fault: no handler catches an unknown effect.
-// The child fiber dies, while mission control continues safely.
+// This probe has a real fault: its sensor bus holds no survey. The child
+// fiber dies, while mission control continues safely.
 let chimeraFiber = perform Fork!(|| {
     perform Print!("  [probe CHIMERA ] link established");
-    perform CorruptedSensorBus!("CHIMERA")
+    let sensorBus: Vec<Survey> = [];
+    sensorBus[0]
 });
 
 let auroraFate = perform Join!(auroraFiber);

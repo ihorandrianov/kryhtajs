@@ -50,7 +50,8 @@ fn return_leaves_a_half_evaluated_expression() {
         "handle { sum(1, return 5, 3); 0 } with { return(v) -> 9 }",
     ] {
         let source = format!(
-            "struct Pair {{ a: i64, b: i64 }} {SUM} fn f() -> i64 {{ {body} }} f() * 10 + 1"
+            "struct Pair {{ a: i64, b: i64 }} effect Never(a: i64, b: i64) -> i64;
+             {SUM} fn f() -> i64 {{ {body} }} f() * 10 + 1"
         );
         assert_eq!(eval(&source), JSValue::Int(51), "{body}");
     }
@@ -155,7 +156,7 @@ fn a_loop_word_outside_of_a_loop_is_a_syntax_error() {
         ("while true { let f = || { continue; }; }", "`continue` outside of a loop"),
         ("while break {}", "`break` outside of a loop"),
         (
-            "while true { let h = handler { A!(resume) -> break }; }",
+            "effect A() -> i64; while true { let h = handler { A!(resume) -> break }; }",
             "`break` outside of a loop",
         ),
     ] {
@@ -170,7 +171,8 @@ fn a_loop_word_outside_of_a_loop_is_a_syntax_error() {
 fn a_resumed_break_whose_loop_has_ended_is_a_fault() {
     let error = Runtime::new()
         .eval(
-            "struct Saved<T> { mut resume: T }
+            "effect Save() -> ();
+             struct Saved<T> { mut resume: T }
              let saved = Saved { resume: 0 };
              fn call(f) { f(()) }
              while true {
@@ -187,7 +189,8 @@ fn a_resumed_break_whose_loop_has_ended_is_a_fault() {
 fn a_loop_captured_by_a_handler_can_be_resumed_twice() {
     for head in ["i in 0..2", "x in [5, 6]"] {
         let source = format!(
-            "let mut picks = 0; let mut ends = 0;
+            "effect Pick() -> ();
+             let mut picks = 0; let mut ends = 0;
              handle {{ for {head} {{ perform Pick!(); }} ends = ends + 1; }} with {{
                  Pick!(resume) -> {{ picks = picks + 1; resume(()); resume(()); }}
              }};
@@ -212,13 +215,13 @@ fn an_array_reached_only_from_its_loop_survives_a_collection() {
 #[test]
 fn a_loop_goes_on_after_a_snapshot() {
     for source in [
-        "let mut s = 0; for x in [1, 2, 3] { s = s * 10 + x + perform Ask!(); } s",
-        "let mut s = 0; for i in { 0 + 1 }..{ 2 + 2 } { s = s * 10 + i + perform Ask!(); } s",
-        "let mut s = 0; let mut n = 0; while n < 3 { n = n + 1; s = s * 10 + n + perform Ask!(); } s",
-        "let mut s = 0; for i in 1..{ perform Ask!() + 4 } { s = s * 10 + i; } s",
-        "let mut s = 0; for i in { perform Ask!() + 1 }..4 { s = s * 10 + i; } s",
-        "let mut s = 0; for x in { perform Ask!(); [1, 2, 3] } { s = s * 10 + x; } s",
-        "fn f() -> i64 { [1, return 123 + perform Ask!()]; 0 } f()",
+        "host effect Ask() -> i64; let mut s = 0; for x in [1, 2, 3] { s = s * 10 + x + perform Ask!(); } s",
+        "host effect Ask() -> i64; let mut s = 0; for i in { 0 + 1 }..{ 2 + 2 } { s = s * 10 + i + perform Ask!(); } s",
+        "host effect Ask() -> i64; let mut s = 0; let mut n = 0; while n < 3 { n = n + 1; s = s * 10 + n + perform Ask!(); } s",
+        "host effect Ask() -> i64; let mut s = 0; for i in 1..{ perform Ask!() + 4 } { s = s * 10 + i; } s",
+        "host effect Ask() -> i64; let mut s = 0; for i in { perform Ask!() + 1 }..4 { s = s * 10 + i; } s",
+        "host effect Ask() -> i64; let mut s = 0; for x in { perform Ask!(); [1, 2, 3] } { s = s * 10 + x; } s",
+        "host effect Ask() -> i64; fn f() -> i64 { [1, return 123 + perform Ask!()]; 0 } f()",
     ] {
         let mut runtime = Runtime::new();
         runtime.grant("Ask").unwrap();
@@ -242,9 +245,9 @@ fn a_loop_goes_on_after_a_snapshot() {
 #[test]
 fn leaving_a_handled_block_takes_its_handler_away() {
     for source in [
-        "fn f() -> i64 { handle { return 1; } with { A!(k) -> k(2) } } f(); perform A!()",
-        "while true { handle { break; } with { A!(k) -> k(2) } } perform A!()",
-        "for i in 0..3 { handle { continue; } with { A!(k) -> k(2) } } perform A!()",
+        "effect A() -> i64; fn f() -> i64 { handle { return 1; } with { A!(k) -> k(2) } } f(); perform A!()",
+        "effect A() -> i64; while true { handle { break; } with { A!(k) -> k(2) } } perform A!()",
+        "effect A() -> i64; for i in 0..3 { handle { continue; } with { A!(k) -> k(2) } } perform A!()",
     ] {
         let error = Runtime::new().eval(source).unwrap_err().to_string();
         assert_eq!(error, "effect 'A' is not handled and not granted", "{source}");
@@ -259,7 +262,7 @@ fn leaving_a_handled_block_takes_its_handler_away() {
 #[test]
 fn return_ends_a_forked_function() {
     let join = |function: &str| {
-        format!("match perform Join!(perform Fork!({function})) {{ Result::Ok(v) => v, Result::Err(_) => -1 }}")
+        format!("effect A() -> i64; match perform Join!(perform Fork!({function})) {{ Result::Ok(v) => v, Result::Err(_) => -1 }}")
     };
     for function in [
         "|| { if true { return 7; } 8 }",

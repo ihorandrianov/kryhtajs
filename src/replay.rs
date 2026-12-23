@@ -589,7 +589,7 @@ mod tests {
 
     fn sample_log(events: &[LogEvent]) -> Vec<u8> {
         let header = LogHeader {
-            source: "perform Ask!(\"q\")".to_string(),
+            source: "host effect Ask(question: str) -> str; perform Ask!(\"q\")".to_string(),
             grants: vec!["Ask".to_string()],
             fuel: None,
             quantum: crate::fuel::DEFAULT_QUANTUM,
@@ -613,7 +613,7 @@ mod tests {
         ];
         let bytes = sample_log(&events);
         let parsed = parse_log(&bytes).unwrap();
-        assert_eq!(parsed.header.source, "perform Ask!(\"q\")");
+        assert_eq!(parsed.header.source, "host effect Ask(question: str) -> str; perform Ask!(\"q\")");
         assert_eq!(parsed.header.grants, vec!["Ask".to_string()]);
         assert_eq!(parsed.events.len(), 3);
         assert!(matches!(parsed.events[1], (_, LogEvent::Continue)));
@@ -730,7 +730,8 @@ mod tests {
         // and must replay bit-faithfully, landing on the same final value
         // and the same execution index as its live run.
         use crate::host::{HostValue, RunOutcome, to_host_value};
-        let source = "let a = perform Fork!(|| perform Ask!(\"first\"));\n\
+        let source = "host effect Ask(question: str) -> str;\n\
+                      let a = perform Fork!(|| perform Ask!(\"first\"));\n\
                       let b = perform Fork!(|| perform Ask!(\"second\"));\n\
                       match (perform Join!(a), perform Join!(b)) {\n\
                           (Result::Ok(x), Result::Ok(y)) => [x, y],\n\
@@ -788,7 +789,8 @@ mod tests {
         // both host answer orderings, proving StrId reuse is
         // schedule-independent, not just GC-free-path independent.
         use crate::host::{HostValue, RunOutcome, to_host_value};
-        let source = "let digits = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\"];\n\
+        let source = "host effect Ask(question: str) -> str;\n\
+                      let digits = [\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\", \"9\"];\n\
                       fn decimal(n: i64) -> str { if n < 10 { digits[n] } else { decimal(n / 10) + digits[n % 10] } }\n\
                       let mut w = 0; while w < 5000 { let s = \"x\" + decimal(w); w = w + 1; }\n\
                       let a = perform Fork!(|| perform Ask!(\"first\"));\n\
@@ -853,7 +855,7 @@ mod tests {
     fn record_to_rejects_a_snapshot_restored_runtime() {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
-        rt.eval_hosted("perform Ask!(1)").unwrap();
+        rt.eval_hosted("host effect Ask(n: i64) -> i64; perform Ask!(1)").unwrap();
         let ready = rt.ready_queue.clone();
         let bytes = crate::snapshot::write_runtime(&rt, &ready);
         let mut rt2 = Runtime::from_snapshot(&bytes).unwrap();
@@ -868,9 +870,9 @@ mod tests {
         rt.grant("Zeta").unwrap();
         rt.grant("Ask").unwrap();
         rt.record_to(&path).unwrap();
-        rt.eval_hosted("perform Ask!(\"q\")").unwrap();
+        rt.eval_hosted("host effect Ask(question: str) -> str; perform Ask!(\"q\")").unwrap();
         let parsed = parse_log(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(parsed.header.source, "perform Ask!(\"q\")");
+        assert_eq!(parsed.header.source, "host effect Ask(question: str) -> str; perform Ask!(\"q\")");
         // sorted for byte-stable headers regardless of grant order
         assert_eq!(parsed.header.grants, vec!["Ask".to_string(), "Zeta".to_string()]);
     }
@@ -881,7 +883,7 @@ mod tests {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
         rt.record_to(&path).unwrap();
-        rt.eval_hosted("perform Ask!(1)").unwrap();
+        rt.eval_hosted("host effect Ask(n: i64) -> i64; perform Ask!(1)").unwrap();
         let err = rt.grant("Late").unwrap_err();
         assert!(err.to_string().contains("frozen"), "{err}");
     }
@@ -905,7 +907,8 @@ mod tests {
         rt.record_to(&path).unwrap();
         let RunOutcome::Pending(calls) = rt
             .eval_hosted(
-                "let a = perform Fork!(|| perform Ask!(\"first\"));\n\
+                "host effect Ask(question: str) -> str;\n\
+                 let a = perform Fork!(|| perform Ask!(\"first\"));\n\
                  let b = perform Fork!(|| perform Ask!(\"second\"));\n\
                  match (perform Join!(a), perform Join!(b)) {\n\
                      (Result::Ok(x), Result::Ok(y)) => [x, y],\n\
@@ -988,7 +991,8 @@ mod tests {
     #[test]
     fn flagship_record_crash_recover_then_full_replay() {
         let path = temp_path("flagship.klog");
-        let script = "let a = perform Fork!(|| perform Ask!(\"one\"));\n\
+        let script = "host effect Ask(question: str) -> str;\n\
+                      let a = perform Fork!(|| perform Ask!(\"one\"));\n\
                       let b = perform Fork!(|| perform Ask!(\"two\"));\n\
                       match (perform Join!(a), perform Join!(b)) {\n\
                           (Result::Ok(x), Result::Ok(y)) => [x, y],\n\
@@ -1062,7 +1066,7 @@ mod tests {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
         rt.record_to(&path).unwrap();
-        let RunOutcome::Pending(calls) = rt.eval_hosted("perform Ask!(\"q\")").unwrap() else {
+        let RunOutcome::Pending(calls) = rt.eval_hosted("host effect Ask(question: str) -> str; perform Ask!(\"q\")").unwrap() else {
             panic!()
         };
         // answer but never call run_hosted_continue — died mid-batch
@@ -1087,7 +1091,7 @@ mod tests {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
         rt.record_to(&temp_path("stamp_probe.klog")).unwrap();
-        rt.eval_hosted("perform Ask!(\"q\")").unwrap();
+        rt.eval_hosted("host effect Ask(question: str) -> str; perform Ask!(\"q\")").unwrap();
         rt.steps_total
     }
 
@@ -1096,7 +1100,7 @@ mod tests {
     fn forged_log(path: &str, event: LogEvent) -> String {
         let p = temp_path(path);
         let header = LogHeader {
-            source: "perform Ask!(\"q\")".to_string(),
+            source: "host effect Ask(question: str) -> str; perform Ask!(\"q\")".to_string(),
             grants: vec!["Ask".to_string()],
             fuel: None,
             quantum: crate::fuel::DEFAULT_QUANTUM,
@@ -1201,7 +1205,8 @@ mod tests {
         // so tampering it alone must not be caught at its own event — only
         // once it flows into a later verified arg (here, the pass-back).
         let path = temp_path("tamper_answer.klog");
-        let script = "let x = perform Ask!(\"gimme\");\n\
+        let script = "host effect Ask(question: str) -> str;\n\
+                      let x = perform Ask!(\"gimme\");\n\
                       let y = perform Ask!(x);\n\
                       y";
         let mut rt = Runtime::new();
@@ -1263,7 +1268,7 @@ mod tests {
         let mut rt = Runtime::new();
         rt.grant("Ask").unwrap();
         rt.record_to(&path).unwrap();
-        let RunOutcome::Pending(calls) = rt.eval_hosted("perform Ask!(\"q\")").unwrap() else {
+        let RunOutcome::Pending(calls) = rt.eval_hosted("host effect Ask(question: str) -> str; perform Ask!(\"q\")").unwrap() else {
             panic!()
         };
         rt.resume_with(calls[0].id, HV::Int(5)).unwrap();
@@ -1285,7 +1290,8 @@ mod tests {
     #[test]
     fn nan_crossing_the_boundary_replays_without_false_divergence() {
         let path = temp_path("nan.klog");
-        let script = "let x = perform Ask!(\"gimme\");\n\
+        let script = "host effect Ask(question: str) -> str;\n\
+                      let x = perform Ask!(\"gimme\");\n\
                       let y = perform Ask!(x);\n\
                       y";
         let mut rt = Runtime::new();

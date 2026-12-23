@@ -630,16 +630,19 @@ fn a_snapshot_keeps_values_and_cycles() {
 fn a_snapshot_keeps_a_value_that_is_half_built() {
     for (source, expected) in [
         (
-            "Point { y: perform Ask!(\"y\"), x: perform Ask!(\"x\") }",
+            "host effect Ask(name: str) -> i64; Point { y: perform Ask!(\"y\"), x: perform Ask!(\"x\") }",
             "Point { x: 2, y: 1 }",
         ),
         (
-            "Shape::Rect { w: 7, h: perform Ask!(\"h\") }",
+            "host effect Ask(name: str) -> i64; Shape::Rect { w: 7, h: perform Ask!(\"h\") }",
             "Shape::Rect { w: 7, h: 1 }",
         ),
-        ("Shape::Line(perform Ask!(\"a\"), 5)", "Shape::Line(1, 5)"),
         (
-            "let c = Counter { name: \"n\", count: 0 }; c.count = perform Ask!(\"c\"); c",
+            "host effect Ask(name: str) -> i64; Shape::Line(perform Ask!(\"a\"), 5)",
+            "Shape::Line(1, 5)",
+        ),
+        (
+            "host effect Ask(name: str) -> i64; let c = Counter { name: \"n\", count: 0 }; c.count = perform Ask!(\"c\"); c",
             "Counter { name: \"n\", count: 1 }",
         ),
     ] {
@@ -669,7 +672,8 @@ fn a_snapshot_keeps_a_value_that_is_half_built() {
 fn a_literal_can_be_finished_twice() {
     assert_eq!(
         printed(&format!(
-            "{SHAPES}
+            "effect Pick() -> i64;
+             {SHAPES}
              handle {{ Point {{ x: perform Pick!(), y: 5 }} }} with {{
                  Pick!(resume) -> (resume(1), resume(2)),
              }}"
