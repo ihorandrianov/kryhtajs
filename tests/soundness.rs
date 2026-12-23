@@ -3525,7 +3525,10 @@ impl Generator {
                 }
                 Entry::Generic(..) | Entry::Loose { .. } => knows(runtime, &name),
             };
-            if !is_there {
+            // A type that no `let` states can be smaller than the generator thinks.
+            // So a name with one binding is only gone if the runtime says so.
+            let is_shadowing = entries[..last].iter().any(|(known, _)| *known == name);
+            if !is_there && (is_shadowing || !knows(runtime, &name)) {
                 entries.remove(last);
                 names.push(name);
             }
