@@ -419,18 +419,29 @@ impl Runtime {
 
     /// Load a snapshot from `storage` and keep using that backend after
     /// restoration. `key` is an opaque backend key, not necessarily a path.
+    ///
+    /// The restored runtime writes no log, also if the run was recorded. Use
+    /// `load_recorded` to go on with its log.
     pub fn load_snapshot(storage: StorageRef, key: &str) -> Result<Runtime> {
-        let bytes = storage.get(key).map_err(|e| {
-            JSError::Message(format!("snapshot: cannot read storage key '{key}': {e}"))
-        })?;
+        let bytes = Self::stored_snapshot(&storage, key)?;
         Self::from_snapshot_with_storage(&bytes, storage)
+    }
+
+    pub(crate) fn stored_snapshot(storage: &StorageRef, key: &str) -> Result<Vec<u8>> {
+        storage.get(key).map_err(|e| {
+            JSError::Message(format!("snapshot: cannot read storage key '{key}': {e}"))
+        })
     }
 
     /// Host-triggered checkpoint. Callable between runs — typically after
     /// a run returned `Pending` — when `self.ast` holds the session AST.
+    /// If the run is being recorded, `load_recorded` can go on with its log.
     pub fn snapshot(&mut self, key: &str) -> Result<()> {
-        let ready = self.ready_queue.clone();
-        let bytes = crate::snapshot::write_runtime(self, &ready);
+        let position = match &self.log {
+            LogMode::Recording(writer) => Some(writer.position()),
+            LogMode::Off | LogMode::Armed { .. } | LogMode::Replaying => None,
+        };
+        let bytes = crate::snapshot::write_snapshot(self, &self.ready_queue, position);
         self.storage.put(key, &bytes).map_err(|e| {
             JSError::Message(format!("Snapshot: cannot store key '{key}': {e}"))
         })
@@ -1310,6 +1321,8 @@ impl Runtime {
         // returned `Saved` — deterministic, so nothing needs the log.
         if !matches!(self.log, LogMode::Replaying) {
             let prev_ast = std::mem::replace(&mut self.ast, ast.clone());
+            // Without a log position, also while recording: a replay never sees
+            // `Restored`, so the log cannot go on from this file.
             let bytes = crate::snapshot::write_runtime(self, &ready);
             self.ast = prev_ast;
             self.storage.put(&key, &bytes).map_err(|e| {

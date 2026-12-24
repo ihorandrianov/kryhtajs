@@ -23,6 +23,7 @@ use crate::object::{
     ArrayData, EnumData, FunctionData, NativeFn, Object, ObjectKind,
     StructData,
 };
+use crate::replay::LogPosition;
 use crate::runtime::{
     BuiltinEffect, EffectKind, Fiber, FiberId, FiberStatus, PauseHandle, Runtime,
 };
@@ -2233,15 +2234,26 @@ fn read_arena<T>(
 /// Serialize the whole runtime: session state (strings/ast), the CEKH heap
 /// (objects/envs/conts/handlers), the fiber table, scheduler bookkeeping, and
 /// the memory accounting: the limit, the heap estimate, and the allocations
-/// since the last collection. Last is whether the run is paused. `current` is
-/// intentionally NOT serialized — a restored runtime always starts with no fiber
-/// selected; `select_next_fiber` picks one from the restored ready queue on the
-/// next `run_resumed`.
+/// since the last collection. Then comes whether the run is paused, and last the
+/// position in its replay log. `current` is intentionally NOT serialized — a
+/// restored runtime always starts with no fiber selected; `select_next_fiber`
+/// picks one from the restored ready queue on the next `run_resumed`.
 ///
 /// `ready_override` lets a caller (e.g. the Snapshot! effect handler) put
 /// the performing fiber at the front of the queue in the snapshot without
 /// mutating the live `rt.ready_queue`.
+///
+/// The bytes belong to no replay log, also if the run is recorded. Only
+/// `Runtime::snapshot` makes some that `Runtime::load_recorded` takes.
 pub fn write_runtime(rt: &Runtime, ready_override: &VecDeque<FiberId>) -> Vec<u8> {
+    write_snapshot(rt, ready_override, None)
+}
+
+pub(crate) fn write_snapshot(
+    rt: &Runtime,
+    ready_override: &VecDeque<FiberId>,
+    position: Option<LogPosition>,
+) -> Vec<u8> {
     let mut w = ByteWriter::new();
     for &b in MAGIC {
         w.u8(b);
@@ -2327,6 +2339,13 @@ pub fn write_runtime(rt: &Runtime, ready_override: &VecDeque<FiberId>) -> Vec<u8
     w.u64(rt.interpreter.heap.estimate(&counters));
     w.u64(rt.gc.allocations_since(&rt.interpreter));
     w.bool_(rt.paused);
+    match position {
+        Some(position) => {
+            w.bool_(true);
+            position.write(&mut w);
+        }
+        None => w.bool_(false),
+    }
 
     w.finish()
 }
@@ -2335,6 +2354,12 @@ pub fn write_runtime(rt: &Runtime, ready_override: &VecDeque<FiberId>) -> Vec<u8
 /// `current` is not part of the format; the restored runtime starts with
 /// no fiber selected.
 pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
+    let (runtime, _) = read_snapshot(bytes)?;
+    Ok(runtime)
+}
+
+/// The position is that of the log that the run was writing.
+pub(crate) fn read_snapshot(bytes: &[u8]) -> Result<(Runtime, Option<LogPosition>)> {
     let mut r = ByteReader::new(bytes);
     let magic = [r.u8()?, r.u8()?, r.u8()?, r.u8()?];
     if &magic != MAGIC {
@@ -2487,6 +2512,11 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
     }
     let allocations_since = r.u64()?;
     let paused = r.bool_()?;
+    let position = if r.bool_()? {
+        Some(LogPosition::read(&mut r)?)
+    } else {
+        None
+    };
 
     let mut heap = crate::heap::HeapMeter::new();
     heap.limit = memory_limit;
@@ -2523,7 +2553,7 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         ));
     }
 
-    Ok(Runtime {
+    let runtime = Runtime {
         interpreter,
         fibers,
         ready_queue,
@@ -2543,7 +2573,8 @@ pub fn read_runtime(bytes: &[u8]) -> Result<Runtime> {
         steps_total,
         pause: PauseHandle::new(),
         paused,
-    })
+    };
+    Ok((runtime, position))
 }
 
 #[cfg(test)]
@@ -3748,12 +3779,12 @@ mod tests {
     fn crafted_memory_accounting_is_rejected() {
         let rt = Runtime::new();
         let bytes = write_runtime(&rt, &rt.ready_queue);
-        // The last three fields of a snapshot.
+        // The last four fields of a snapshot. It has no log position.
         let refusal = |heap_estimate: u64, allocations_since: u64| {
-            let mut bytes = bytes[..bytes.len() - 17].to_vec();
+            let mut bytes = bytes[..bytes.len() - 18].to_vec();
             bytes.extend_from_slice(&heap_estimate.to_le_bytes());
             bytes.extend_from_slice(&allocations_since.to_le_bytes());
-            bytes.push(u8::from(rt.paused));
+            bytes.extend_from_slice(&[u8::from(rt.paused), 0]);
             read_runtime(&bytes).err().map(|err| err.to_string())
         };
         let largest = i64::MAX as u64;
@@ -3771,19 +3802,20 @@ mod tests {
 
     #[test]
     fn crafted_empty_meter_section_is_rejected() {
-        // A fresh runtime's snapshot ends with a fixed 40-byte tail:
+        // A fresh runtime's snapshot ends with a fixed 41-byte tail:
         // meters (u32 count = 1, one {None, None} meter = 2 bool bytes),
         // then u64 steps_total, u64 quantum, the memory-limit presence
         // bool (false — no limit set), u64 heap estimate, u64 allocations
-        // since the last collection, and the paused bool. Splice the meter
-        // section down to a bare zero count to hit the emptiness guard.
+        // since the last collection, the paused bool, and the presence bool
+        // of the log position (false). Splice the meter section down to a
+        // bare zero count to hit the emptiness guard.
         let rt = Runtime::new();
         let bytes = write_runtime(&rt, &rt.ready_queue.clone());
         let n = bytes.len();
         let mut forged = Vec::with_capacity(n - 2);
-        forged.extend_from_slice(&bytes[..n - 40]);
+        forged.extend_from_slice(&bytes[..n - 41]);
         forged.extend_from_slice(&0u32.to_le_bytes());
-        forged.extend_from_slice(&bytes[n - 34..]);
+        forged.extend_from_slice(&bytes[n - 35..]);
         let Err(err) = read_runtime(&forged) else {
             panic!("empty meter section must be rejected");
         };

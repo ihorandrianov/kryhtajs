@@ -5,7 +5,8 @@ use crate::error::{FaultKind, JSError, Result};
 use crate::host::{HostPayload, HostValue, RunOutcome};
 use crate::runtime::{FiberId, FiberStatus};
 use crate::snapshot::{
-    read_fault_kind, read_host_value, write_fault_kind, write_host_value, ByteReader, ByteWriter,
+    read_fault_kind, read_host_value, read_snapshot, write_fault_kind, write_host_value, ByteReader,
+    ByteWriter,
 };
 use crate::storage::StorageRef;
 
@@ -55,6 +56,40 @@ pub(crate) enum LogEvent {
     /// The program crashed. Without it, the log looks like that of a host that
     /// died.
     Failed { kind: FaultKind, message: String },
+}
+
+/// Which log a snapshot belongs to. The digest is 64-bit FNV-1a, which finds
+/// damage and mix-ups but no forgery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LogPosition {
+    len: u64,
+    digest: u64,
+}
+
+impl LogPosition {
+    pub(crate) fn of(log: &[u8]) -> Self {
+        const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x100_0000_01b3;
+        let digest = log.iter().fold(OFFSET_BASIS, |digest, byte| {
+            (digest ^ u64::from(*byte)).wrapping_mul(PRIME)
+        });
+        Self {
+            len: log.len() as u64,
+            digest,
+        }
+    }
+
+    pub(crate) fn write(self, w: &mut ByteWriter) {
+        w.u64(self.len);
+        w.u64(self.digest);
+    }
+
+    pub(crate) fn read(r: &mut ByteReader) -> Result<Self> {
+        Ok(Self {
+            len: r.u64()?,
+            digest: r.u64()?,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -199,6 +234,13 @@ fn decode_event(payload: &[u8]) -> Result<(u64, LogEvent)> {
     Ok((steps, event))
 }
 
+fn ends_the_run(events: &[(u64, LogEvent)]) -> bool {
+    matches!(
+        events.last(),
+        Some((_, LogEvent::Done { .. } | LogEvent::Failed { .. }))
+    )
+}
+
 pub(crate) fn parse_log(bytes: &[u8]) -> Result<ParsedLog> {
     let mut r = ByteReader::new(bytes);
     let mut magic = [0u8; 4];
@@ -253,10 +295,7 @@ pub(crate) fn parse_log(bytes: &[u8]) -> Result<ParsedLog> {
             break;
         }
         let (stamp, event) = decode_event(&rem[4..4 + len])?;
-        if matches!(
-            events.last(),
-            Some((_, LogEvent::Done { .. } | LogEvent::Failed { .. }))
-        ) {
+        if ends_the_run(&events) {
             return Err(JSError::Message(
                 "replay log: events after Done or Failed".to_string(),
             ));
@@ -394,6 +433,10 @@ impl LogWriter {
             return Err(storage_err("cannot append to", &self.key, error));
         }
         Ok(())
+    }
+
+    pub(crate) fn position(&self) -> LogPosition {
+        LogPosition::of(&self.bytes)
     }
 }
 
@@ -568,6 +611,47 @@ impl Runtime {
             outcome = rt.finish_run(outcome);
         }
         Ok((rt, outcome?))
+    }
+
+    /// Restores a snapshot that [`Runtime::snapshot`] made of a recording run, and
+    /// goes on writing its log. Nothing may have been added to the log since then.
+    /// Loading only reads.
+    pub fn load_recorded(
+        storage: StorageRef,
+        snapshot_key: &str,
+        log_key: &str,
+    ) -> Result<Runtime> {
+        let snapshot = Self::stored_snapshot(&storage, snapshot_key)?;
+        let log = storage
+            .get(log_key)
+            .map_err(|e| storage_err("cannot read", log_key, e))?;
+
+        let (mut runtime, position) = read_snapshot(&snapshot)?;
+        let Some(position) = position else {
+            return Err(JSError::Message(format!(
+                "load_recorded: the run was not being recorded when snapshot '{snapshot_key}' was made"
+            )));
+        };
+        if position != LogPosition::of(&log) {
+            return Err(JSError::Message(format!(
+                "load_recorded: snapshot '{snapshot_key}' does not belong to this log: '{log_key}' is of another run, is damaged, or has grown since"
+            )));
+        }
+        let parsed = parse_log(&log)?;
+        if parsed.good_len != log.len() as u64 {
+            return Err(JSError::Message(format!(
+                "load_recorded: log '{log_key}' ends inside an event"
+            )));
+        }
+
+        runtime.log = LogMode::Recording(LogWriter {
+            storage: storage.clone(),
+            key: log_key.to_string(),
+            bytes: log,
+            sealed: ends_the_run(&parsed.events),
+        });
+        runtime.storage = storage;
+        Ok(runtime)
     }
 
     /// Strict divergence check for one logged answer against live state.
@@ -1499,6 +1583,33 @@ mod tests {
         let bytes = encode_header(&h);
         let parsed = parse_log(&bytes).unwrap();
         assert_eq!(parsed.header, h);
+    }
+
+    #[test]
+    fn the_digest_of_a_log_is_fnv_1a() {
+        // A published test vector. Snapshots on disk have such digests.
+        let expected = LogPosition {
+            len: 6,
+            digest: 0x8594_4171_f739_67e8,
+        };
+        assert_eq!(LogPosition::of(b"foobar"), expected);
+    }
+
+    #[test]
+    fn crafted_position_in_a_torn_log_is_rejected() {
+        let (log, snap) = (temp_path("torn_match.klog"), temp_path("torn_match.snap"));
+        let mut torn = sample_log(&[LogEvent::Continue]);
+        torn.pop();
+        let rt = Runtime::new();
+        let bytes =
+            crate::snapshot::write_snapshot(&rt, &rt.ready_queue, Some(LogPosition::of(&torn)));
+        std::fs::write(&log, &torn).unwrap();
+        std::fs::write(&snap, bytes).unwrap();
+        let storage = crate::storage::default_storage();
+        let Err(err) = Runtime::load_recorded(storage, &snap, &log) else {
+            panic!("the next event would be written after half of one");
+        };
+        assert!(err.to_string().contains("ends inside an event"), "{err}");
     }
 
     #[test]

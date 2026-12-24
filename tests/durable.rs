@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use storage_double::{MemoryStorage, shared};
 use vuzol::error::FaultKind;
+use vuzol::snapshot::write_runtime;
 use vuzol::{DurableStorage, HostValue, JSError, JSValue, RunOutcome, Runtime};
 
 const LOG: &str = "log";
@@ -589,4 +590,256 @@ fn a_crash_survives_a_snapshot() {
     runtime.snapshot("crashed").unwrap();
     let restored = Runtime::load_snapshot(shared(storage), "crashed").unwrap();
     assert_divides_by_zero(restored.crash().unwrap());
+}
+
+/// Two fibers with several slices before each of their six calls. What they ask
+/// shows how they took turns.
+const ASKING: &str = "
+    host effect Ask(n: i64) -> i64;
+    let mut total = 0;
+    fn work() -> () / {Ask} {
+        let mut round = 0;
+        while round < 3 {
+            let mut i = 0;
+            while i < 300 { total = total + 1; i = i + 1; }
+            total = total * 2 + perform Ask!(total);
+            round = round + 1;
+        }
+    }
+    let child = perform Fork!(work);
+    work();
+    perform Join!(child);
+    total";
+
+const SNAPSHOT: &str = "snapshot";
+
+/// Goes on in a new runtime, as after a restart of the host.
+fn reloaded(mut runtime: Runtime, storage: &MemoryStorage) -> Runtime {
+    runtime.snapshot(SNAPSHOT).unwrap();
+    Runtime::load_recorded(shared(storage.clone()), SNAPSHOT, LOG).unwrap()
+}
+
+#[test]
+fn a_restored_run_goes_on_with_its_log() {
+    let (plain, _) = log_of(ASKING, None, false);
+    let storage = MemoryStorage::default();
+    let mut runtime = recording(&storage);
+    runtime.set_quantum(1_000).unwrap();
+    runtime.eval_hosted(ASKING).unwrap();
+    let mut answers = 0;
+    loop {
+        runtime = reloaded(runtime, &storage);
+        for call in runtime.waiting() {
+            runtime.resume_with(call.id, HostValue::Int(1)).unwrap();
+            answers += 1;
+            runtime = reloaded(runtime, &storage);
+        }
+        match runtime.run_hosted_continue().unwrap() {
+            RunOutcome::Pending(_) => {}
+            RunOutcome::Done(_) => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(answers, 6);
+    assert!(storage.get(LOG).unwrap() == plain, "the logs differ");
+    let outcome = replayed(&storage).unwrap();
+    assert!(matches!(outcome, RunOutcome::Done(_)), "{outcome:?}");
+}
+
+#[test]
+fn a_paused_recorded_run_moves_to_another_storage() {
+    let (plain, _) = log_of(ASKING, None, false);
+    let mut storage = MemoryStorage::default();
+    let mut runtime = recording(&storage);
+    runtime.set_quantum(1_000).unwrap();
+    runtime.pause_handle().request();
+    let mut outcome = runtime.eval_hosted(ASKING).unwrap();
+    let mut moves = 0;
+    loop {
+        outcome = match outcome {
+            RunOutcome::Paused => {
+                runtime.snapshot(SNAPSHOT).unwrap();
+                let target = MemoryStorage::default();
+                for key in [SNAPSHOT, LOG] {
+                    target.put(key, &storage.get(key).unwrap()).unwrap();
+                }
+                storage = target;
+                runtime = Runtime::load_recorded(shared(storage.clone()), SNAPSHOT, LOG).unwrap();
+                moves += 1;
+                assert!(runtime.is_paused());
+                // Also after the last slice, the end is not in the log yet.
+                assert!(storage.get(LOG).unwrap().len() < plain.len());
+                runtime.pause_handle().request();
+                runtime.resume_paused().unwrap()
+            }
+            RunOutcome::Pending(calls) => {
+                for call in calls {
+                    runtime.resume_with(call.id, HostValue::Int(1)).unwrap();
+                }
+                runtime.pause_handle().request();
+                runtime.run_hosted_continue().unwrap()
+            }
+            RunOutcome::Done(_) => break,
+            other => panic!("{other:?}"),
+        };
+    }
+    assert!(moves >= 5, "{moves} moves");
+    assert!(storage.get(LOG).unwrap() == plain, "the logs differ");
+}
+
+/// Loads a snapshot with a log, which must write nothing.
+fn loaded(snapshot: &[u8], log: &[u8]) -> Result<Runtime, JSError> {
+    let storage = MemoryStorage::default();
+    storage.put(SNAPSHOT, snapshot).unwrap();
+    storage.put(LOG, log).unwrap();
+    *storage.puts_left.lock().unwrap() = Some(1);
+    let loaded = Runtime::load_recorded(shared(storage.clone()), SNAPSHOT, LOG);
+    assert_eq!(*storage.puts_left.lock().unwrap(), Some(1), "a put");
+    assert!(
+        storage.get(SNAPSHOT).unwrap() == snapshot,
+        "the snapshot changed"
+    );
+    assert!(storage.get(LOG).unwrap() == log, "the log changed");
+    loaded
+}
+
+/// Runs a program up to its second call.
+fn answered_once(mut runtime: Runtime, answer: i64) -> Runtime {
+    let source = "
+        host effect Ask(n: i64) -> i64;
+        perform Snapshot!(\"own\");
+        perform Ask!(1) + perform Ask!(2)";
+    runtime.eval_hosted(source).unwrap();
+    let call = runtime.waiting()[0].id;
+    runtime.resume_with(call, HostValue::Int(answer)).unwrap();
+    runtime.run_hosted_continue().unwrap();
+    runtime
+}
+
+#[test]
+fn a_snapshot_needs_its_own_log() {
+    const FOREIGN: &str = "does not belong to this log";
+    const UNRECORDED: &str = "the run was not being recorded";
+
+    let storage = MemoryStorage::default();
+    let mut runtime = answered_once(recording(&storage), 1);
+    runtime.snapshot(SNAPSHOT).unwrap();
+    let snapshot = storage.get(SNAPSHOT).unwrap();
+    let by_program = storage.get("own").unwrap();
+    let by_hand = write_runtime(&runtime, &runtime.ready_queue);
+    let log = storage.get(LOG).unwrap();
+    assert!(loaded(&snapshot, &log).is_ok());
+
+    let call = runtime.waiting()[0].id;
+    runtime.resume_with(call, HostValue::Int(1)).unwrap();
+    let grown = storage.get(LOG).unwrap();
+
+    let other = MemoryStorage::default();
+    answered_once(recording(&other), 2);
+    let of_other = other.get(LOG).unwrap();
+    assert_eq!(of_other.len(), log.len());
+
+    let mut unrecorded = Runtime::with_storage(shared(other.clone()));
+    unrecorded.grant("Ask").unwrap();
+    answered_once(unrecorded, 1).snapshot("unrecorded").unwrap();
+    let unrecorded = other.get("unrecorded").unwrap();
+    recording(&other).snapshot("not started").unwrap();
+    let not_started = other.get("not started").unwrap();
+
+    let cut = &log[..log.len() - 1];
+    for (case, snapshot, log, expected) in [
+        ("the log of another run", &snapshot, &of_other[..], FOREIGN),
+        ("a log that has grown", &snapshot, &grown, FOREIGN),
+        ("a log that is cut", &snapshot, cut, FOREIGN),
+        ("a run without a log", &unrecorded, &log, UNRECORDED),
+        ("a run that has not started", &not_started, &log, UNRECORDED),
+        ("a snapshot by the program", &by_program, &log, UNRECORDED),
+        ("a snapshot by hand", &by_hand, &log, UNRECORDED),
+    ] {
+        let error = loaded(snapshot, log).err().expect(case).to_string();
+        assert!(error.contains(expected), "{case}: {error}");
+    }
+}
+
+#[test]
+fn a_damaged_log_position_is_an_error() {
+    let storage = MemoryStorage::default();
+    let mut runtime = answered_once(recording(&storage), 1);
+    runtime.snapshot(SNAPSHOT).unwrap();
+    let snapshot = storage.get(SNAPSHOT).unwrap();
+    let log = storage.get(LOG).unwrap();
+    // The position is the last field: a bool, the length and the digest.
+    for at in snapshot.len() - 17..snapshot.len() {
+        assert!(loaded(&snapshot[..at], &log).is_err(), "cut at {at}");
+        let mut changed = snapshot.clone();
+        changed[at] ^= 1;
+        assert!(loaded(&changed, &log).is_err(), "changed at {at}");
+    }
+}
+
+#[test]
+fn a_run_that_is_over_stays_over_after_a_restore() {
+    for source in ["1 + 1", CRASHING] {
+        let storage = MemoryStorage::default();
+        let mut runtime = recording(&storage);
+        let end = run_to_the_end(&mut runtime, source).map_err(|error| error.to_string());
+        let log = storage.get(LOG).unwrap();
+        runtime = reloaded(runtime, &storage);
+        assert_eq!(
+            runtime.crash().map(JSError::to_string),
+            end.as_ref().err().cloned()
+        );
+
+        *storage.puts_left.lock().unwrap() = Some(1);
+        for _ in 0..2 {
+            let again = match runtime.run_hosted_continue() {
+                Ok(RunOutcome::Done(value)) => Ok(value),
+                Ok(other) => panic!("{other:?}"),
+                Err(error) => Err(error.to_string()),
+            };
+            assert_eq!(again, end);
+        }
+        assert_eq!(*storage.puts_left.lock().unwrap(), Some(1), "a put");
+        assert!(storage.get(LOG).unwrap() == log, "the log changed");
+    }
+}
+
+#[test]
+fn a_snapshot_fits_the_log_after_a_rejected_event() {
+    let healthy = MemoryStorage::default();
+    run_to_the_end(&mut recording(&healthy), CRASHING).unwrap_err();
+
+    let storage = MemoryStorage::default();
+    let mut runtime = recording(&storage);
+    runtime.eval_hosted(CRASHING).unwrap();
+    let call = runtime.waiting()[0].id;
+    *storage.puts_left.lock().unwrap() = Some(0);
+    runtime.resume_with(call, HostValue::Int(1)).unwrap_err();
+    *storage.puts_left.lock().unwrap() = None;
+
+    runtime = reloaded(runtime, &storage);
+    runtime.resume_with(call, HostValue::Int(1)).unwrap();
+    assert_divides_by_zero(&runtime.run_hosted_continue().unwrap_err());
+    assert!(
+        storage.get(LOG).unwrap() == healthy.get(LOG).unwrap(),
+        "the logs differ"
+    );
+}
+
+#[test]
+fn a_plain_load_leaves_the_log_alone() {
+    let storage = MemoryStorage::default();
+    let mut runtime = answered_once(recording(&storage), 1);
+    runtime.snapshot(SNAPSHOT).unwrap();
+    let log = storage.get(LOG).unwrap();
+
+    let mut restored = Runtime::load_snapshot(shared(storage.clone()), SNAPSHOT).unwrap();
+    let call = restored.waiting()[0].id;
+    restored.resume_with(call, HostValue::Int(1)).unwrap();
+    let outcome = restored.run_hosted_continue().unwrap();
+    assert!(
+        matches!(outcome, RunOutcome::Done(JSValue::Int(2))),
+        "{outcome:?}"
+    );
+    assert!(storage.get(LOG).unwrap() == log, "the log changed");
 }
