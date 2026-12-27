@@ -29,7 +29,7 @@ impl Checker<'_> {
         let ty = Type::map(key.clone(), value);
         let function = Type::function(vec![], ty.clone(), EffectRow::pure());
         self.record(callee, function);
-        if !self.arguments(id, "`Map::new`", vec![], args) {
+        if !self.arguments(id, "`Map::new`", vec![], args, None) {
             self.poison(&ty);
             return ty;
         }

@@ -403,7 +403,7 @@ impl Checker<'_> {
         let function = Type::function(params, ty.clone(), EffectRow::pure());
         self.record(callee, function);
         let name = format!("`{}`", self.record_name(record));
-        if !self.arguments(id, &name, parts, args) {
+        if !self.arguments(id, &name, parts, args, None) {
             self.poison(&ty);
         }
         ty
@@ -450,7 +450,7 @@ impl Checker<'_> {
                 None => misplaced.push(entry.value),
             }
         }
-        self.check_all(values);
+        self.check_all(values, None);
         self.infer_all_misplaced(&misplaced);
         if !all_fit {
             self.poison(&ty);

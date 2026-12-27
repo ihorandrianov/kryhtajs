@@ -2129,11 +2129,11 @@ impl Generator {
         })
     }
 
-    /// A function for a fiber, which mostly performs each effect of `row`. It says
-    /// what it returns if the value does not show it, because a `Fork` does not
-    /// pass on the type that the code around it needs.
+    /// A function for a fiber, which mostly performs each effect of `row`. If the
+    /// value does not show what it returns, it mostly says so, because the place of
+    /// a `Fork` can leave that open too.
     fn thunk(&mut self, item: &Ty, row: Row, depth: usize) -> String {
-        let is_free = item.is_plain() || self.random.percent(8);
+        let is_free = item.is_plain() || self.random.percent(25);
         if is_free && self.random.percent(40) {
             return self.expr(&Ty::Fn(vec![], Box::new(item.clone()), row), depth);
         }
