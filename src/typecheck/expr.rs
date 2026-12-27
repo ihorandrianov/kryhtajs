@@ -22,6 +22,16 @@ use crate::types::{
 };
 use crate::value::{JSValue, Kind};
 
+/// Where the code of a value is written that takes types from its place.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CodeIn {
+    Nothing,
+    /// The value is a call, and a closure or a handler is in its arguments.
+    Arguments,
+    /// The value is a closure or a handler.
+    Itself,
+}
+
 /// The one type of several branches.
 pub(super) enum Join<'a> {
     Checked {
@@ -157,6 +167,32 @@ impl<'p> Checker<'p> {
                 let args = self.arena.get_expr_list(args_start, args_count);
                 self.variant_call(id, callee, args, Some(&wanted))
             }
+            (
+                Expr::Call {
+                    callee,
+                    args_start,
+                    args_count,
+                },
+                _,
+            ) => {
+                let args = self.arena.get_expr_list(args_start, args_count);
+                let found = self.call(id, callee, args, Some(&expected.ty));
+                let found = self.record(id, found);
+                return self.fit(id, expected, found);
+            }
+            (
+                Expr::Perform {
+                    effect,
+                    args_start,
+                    args_count,
+                },
+                _,
+            ) => {
+                let args = self.arena.get_expr_list(args_start, args_count);
+                let found = self.perform(id, effect, args, Some(&expected.ty));
+                let found = self.record(id, found);
+                return self.fit(id, expected, found);
+            }
             _ => {
                 let found = self.infer(id);
                 return self.fit(id, expected, found);
@@ -212,7 +248,7 @@ impl<'p> Checker<'p> {
                 args_count,
             } => {
                 let args = self.arena.get_expr_list(args_start, args_count);
-                self.call(id, callee, args)
+                self.call(id, callee, args, None)
             }
             Expr::Member { object, field } => {
                 let ty = self.infer(object);
@@ -291,7 +327,7 @@ impl<'p> Checker<'p> {
                 args_count,
             } => {
                 let args = self.arena.get_expr_list(args_start, args_count);
-                self.perform(id, effect, args)
+                self.perform(id, effect, args, None)
             }
             Expr::Handle { body, .. } => self.handle(id, body, None),
             Expr::HandleWith { body, handler } => self.handle_with(id, body, handler),
@@ -821,10 +857,11 @@ impl<'p> Checker<'p> {
         Type::function(params, ret.ty, row)
     }
 
-    fn call(&mut self, id: ExprId, callee: ExprId, args: &[ExprId]) -> Type {
+    /// `wanted` is the type that the place of the call wants.
+    fn call(&mut self, id: ExprId, callee: ExprId, args: &[ExprId], wanted: Option<&Type>) -> Type {
         match self.expr(callee) {
             Expr::Member { object, field } => {
-                return self.method_call(id, callee, object, field, args);
+                return self.method_call(id, callee, object, field, args, wanted);
             }
             Expr::Path { scope, name } if is_map_new(self.text(scope), self.text(name)) => {
                 return self.new_map(id, callee, args);
@@ -835,11 +872,18 @@ impl<'p> Checker<'p> {
             _ => {}
         }
         let ty = self.infer(callee);
-        self.call_value(id, callee, &ty, args)
+        self.call_value(id, callee, &ty, args, wanted)
     }
 
     /// Calls the value of `callee`, which has the type `ty`.
-    fn call_value(&mut self, id: ExprId, callee: ExprId, ty: &Type, args: &[ExprId]) -> Type {
+    fn call_value(
+        &mut self,
+        id: ExprId,
+        callee: ExprId,
+        ty: &Type,
+        args: &[ExprId],
+        wanted: Option<&Type>,
+    ) -> Type {
         let function = match self.solver.resolve(ty) {
             Type::Fn(function) => function,
             var @ Type::Var(_) => {
@@ -876,7 +920,8 @@ impl<'p> Checker<'p> {
                 kind: ReasonKind::Parameter,
             }),
         });
-        self.arguments(id, &name, params.collect(), args);
+        let result = wanted.map(|wanted| (wanted, &*function.ret));
+        self.arguments(id, &name, params.collect(), args, result);
         self.perform_row(function.effects, self.span(id));
         *function.ret
     }
@@ -901,13 +946,14 @@ impl<'p> Checker<'p> {
     }
 
     /// Checks the arguments of the call or perform `id`. Returns whether there
-    /// are as many as `params`.
+    /// are as many as `params`. `result` is as for `check_all`.
     pub(super) fn arguments(
         &mut self,
         id: ExprId,
         callee: &str,
         params: Vec<Expected>,
         args: &[ExprId],
+        result: Option<(&Type, &Type)>,
     ) -> bool {
         if params.len() != args.len() {
             self.report(Diagnostic::new(
@@ -923,18 +969,65 @@ impl<'p> Checker<'p> {
             self.infer_all_misplaced(args);
             return false;
         }
-        self.check_all(args.iter().copied().zip(params).collect());
+        self.check_all(args.iter().copied().zip(params).collect(), result);
         true
     }
 
     /// Checks the arguments of a call or the fields of a literal, closures and
-    /// handlers last, because the others can tell what those take.
-    pub(super) fn check_all(&mut self, values: Vec<(ExprId, Expected)>) {
-        let (code, others): (Vec<_>, Vec<_>) = values.into_iter().partition(|(id, _)| {
-            matches!(self.expr(*id), Expr::Closure { .. } | Expr::Handler { .. })
-        });
-        for (id, expected) in others.into_iter().chain(code) {
+    /// handlers last, because the others can tell what those take. So can the
+    /// place of a call: `result` is the type that it wants and the one that the
+    /// call has.
+    pub(super) fn check_all(
+        &mut self,
+        mut values: Vec<(ExprId, Expected)>,
+        result: Option<(&Type, &Type)>,
+    ) {
+        values.sort_by_key(|(id, _)| self.code_in(*id));
+        let plain = values.partition_point(|(id, _)| self.code_in(*id) == CodeIn::Nothing);
+        let mut with_code = values.split_off(plain);
+        for (id, expected) in values {
             self.check(id, &expected);
+        }
+        let mut open = None;
+        if let Some((wanted, found)) = result
+            && !with_code.is_empty()
+        {
+            let types = with_code.iter().map(|(_, expected)| &expected.ty);
+            let unknown: Vec<_> = types.map(|ty| self.solver.free_vars(ty)).collect();
+            open = self.solver.foresee(wanted, found);
+            for ((_, expected), unknown) in with_code.iter_mut().zip(unknown) {
+                if self.solver.free_vars(&expected.ty).types != unknown.types {
+                    // The parameter is not what decided the type.
+                    expected.reason = None;
+                }
+            }
+        }
+        for (id, expected) in with_code {
+            self.check(id, &expected);
+        }
+        if let Some(row) = open {
+            self.close_own_row(&row, &[]);
+        }
+    }
+
+    fn code_in(&self, id: ExprId) -> CodeIn {
+        let args = match self.expr(id) {
+            Expr::Closure { .. } | Expr::Handler { .. } => return CodeIn::Itself,
+            Expr::Call {
+                args_start,
+                args_count,
+                ..
+            }
+            | Expr::Perform {
+                args_start,
+                args_count,
+                ..
+            } => self.arena.get_expr_list(args_start, args_count),
+            _ => return CodeIn::Nothing,
+        };
+        match args.iter().any(|arg| self.code_in(*arg) != CodeIn::Nothing) {
+            true => CodeIn::Arguments,
+            false => CodeIn::Nothing,
         }
     }
 
@@ -945,6 +1038,7 @@ impl<'p> Checker<'p> {
         object: ExprId,
         field: StrId,
         args: &[ExprId],
+        wanted: Option<&Type>,
     ) -> Type {
         let receiver = self.infer(object);
         let receiver = self.solver.resolve(&receiver);
@@ -958,11 +1052,11 @@ impl<'p> Checker<'p> {
             _ => {
                 if let Some((_, field)) = self.struct_field(&receiver, field) {
                     self.record(callee, field.ty.clone());
-                    return self.call_value(id, callee, &field.ty, args);
+                    return self.call_value(id, callee, &field.ty, args, wanted);
                 }
                 if let Some(method) = method(&receiver, name) {
                     let params = method.params.iter().cloned().map(Expected::plain);
-                    self.arguments(id, &format!("`{name}`"), params.collect(), args);
+                    self.arguments(id, &format!("`{name}`"), params.collect(), args, None);
                     let ret = (*method.ret).clone();
                     self.record(callee, Type::Fn(method));
                     return ret;
@@ -981,7 +1075,14 @@ impl<'p> Checker<'p> {
 
     // Effects
 
-    fn perform(&mut self, id: ExprId, effect: StrId, args: &[ExprId]) -> Type {
+    /// `wanted` is the type that the place of the `perform` wants.
+    fn perform(
+        &mut self,
+        id: ExprId,
+        effect: StrId,
+        args: &[ExprId],
+        wanted: Option<&Type>,
+    ) -> Type {
         let span = self.span(id);
         let text = self.text(effect);
         let def = match self.session.effects.get(&effect) {
@@ -1001,7 +1102,7 @@ impl<'p> Checker<'p> {
             | EffectOrigin::Host(signature)
             | EffectOrigin::BuiltIn(BuiltInSignature::Monomorphic(signature)) => {
                 let params = signature.params.into_iter().map(Expected::plain);
-                self.arguments(id, &format!("`{text}!`"), params.collect(), args);
+                self.arguments(id, &format!("`{text}!`"), params.collect(), args, None);
                 signature.ret
             }
             EffectOrigin::BuiltIn(BuiltInSignature::Variadic { ret }) => {
@@ -1016,7 +1117,8 @@ impl<'p> Checker<'p> {
             }) => {
                 let signature = self.perform_generic(id, &generics, &signature, args);
                 let params = signature.params.into_iter().map(Expected::plain);
-                if !self.arguments(id, &format!("`{text}!`"), params.collect(), args) {
+                let result = wanted.map(|wanted| (wanted, &signature.ret));
+                if !self.arguments(id, &format!("`{text}!`"), params.collect(), args, result) {
                     self.poison(&signature.ret);
                 }
                 signature.ret

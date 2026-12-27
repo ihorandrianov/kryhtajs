@@ -184,15 +184,13 @@ values are used. These places need a type because nothing else decides it:
 - A parameter of a closure that the closure adds, compares, or takes apart, when
   only a later call shows its type. `let add = |a, b| a + b;` is an error, and
   `let add = |a: i64, b: i64| a + b;` is not.
-- A function value inside of a call of a generic function or of a `Fork!`, when
-  its type must list more effects than the function performs. The type that a
-  `let` states does not reach the inside of such a call.
 
-Here the closure says what it returns, because `|| 1` alone is a `fn() -> i64`:
+The type that a place wants also reaches the closures inside of a call or a
+`Fork!` there. Here the `let` tells that the inner closure is a function that may
+print, although `|| 1` alone is a `fn() -> i64`:
 
 ```vuzol
-let step: Fiber<fn() -> i64 / {Print}> =
-    perform Fork!(|| -> (fn() -> i64 / {Print}) { || 1 });
+let step: Fiber<fn() -> i64 / {Print}> = perform Fork!(|| || 1);
 
 match perform Join!(step) {
     Result::Ok(run) => run(),

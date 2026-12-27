@@ -13,6 +13,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
+use std::mem::discriminant;
 
 use crate::types::{
     EffectDefId, EffectRow, FnType, Generics, HandlerType, RowParamId, RowTail, RowVarId, Scheme,
@@ -218,6 +219,53 @@ impl Solver {
     /// stays unsolved.
     pub fn coerce(&mut self, expected: &Type, found: &Type) -> Result<(), Box<UnifyError>> {
         self.relate(expected, found, Self::coerce_types)
+    }
+
+    /// Solves the variables of `found` that a later `coerce(expected, found)`
+    /// would solve, as far as their solution is already certain. A mismatch is left
+    /// for that call to report.
+    ///
+    /// The effects of a function that is the whole of `expected` are not certain,
+    /// because `found` may have fewer. Returns the open row that stands for them.
+    pub fn foresee(&mut self, expected: &Type, found: &Type) -> Option<EffectRow> {
+        let mut certain = vec![];
+        let mut open = None;
+        let expected = match (self.resolve(expected), self.resolve(found)) {
+            (Type::Fn(function), Type::Var(_)) => {
+                let effects = self.fresh_row();
+                open = Some(effects.clone());
+                Type::Fn(FnType {
+                    effects,
+                    ..function
+                })
+            }
+            (expected, _) => expected,
+        };
+        let mut waiting = vec![(&expected, found)];
+        let mut compared = 0;
+        while let Some((expected, found)) = waiting.pop() {
+            compared += 1;
+            if compared > MAX_TYPE_SIZE {
+                break;
+            }
+            match (self.known(expected), self.known(found)) {
+                (Type::Var(_) | Type::Error, _) => {}
+                (expected, Type::Var(var)) => certain.push((*var, expected.clone())),
+                (Type::Nominal(left, _), Type::Nominal(right, _)) if left != right => {}
+                (expected, found) if discriminant(expected) == discriminant(found) => {
+                    let (expected, found) = (expected.children(), found.children());
+                    if expected.len() == found.len() {
+                        waiting.extend(expected.into_iter().zip(found));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (var, ty) in certain {
+            // The same variable can be there twice with two types.
+            let _ = self.unify(&Type::Var(var), &ty);
+        }
+        open
     }
 
     /// Makes two rows equal.

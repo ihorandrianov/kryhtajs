@@ -716,6 +716,106 @@ mod closures {
     }
 
     #[test]
+    fn a_closure_takes_types_from_the_result_of_the_call_around_it() {
+        const RUN: &str = "fn run<T>(f: fn() -> T) -> T { f() }
+             fn list<T>(f: fn() -> T) -> Vec<T> { [f()] }
+             fn both<T, U>(x: T, f: fn(T) -> U) -> (T, U) { (x, f(x)) }
+             fn make<T, U>(f: fn(T) -> U) -> fn(T) -> U { f }
+             fn pass<T, effect E>(f: fn() -> T / E) -> fn() -> T / E { f }
+             fn same<T>(x: T) -> T { x }\n";
+        for (source, expected) in [
+            (
+                "let f: fn(i64, i64) -> i64 = run(|| |a, b| a + b); f",
+                "fn(i64, i64) -> i64",
+            ),
+            (
+                "let f: fn(str) -> i64 = make(|s| s.len()); f",
+                "fn(str) -> i64",
+            ),
+            (
+                "let f: fn(str) -> i64 = same(make(|s| s.len())); f",
+                "fn(str) -> i64",
+            ),
+            (
+                "let p: (i64, fn(str) -> i64) = both(1, |_| |s| s.len()); p",
+                "(i64, fn(str) -> i64)",
+            ),
+            (
+                "let f: Vec<fn() -> i64 / {Print}> = list(|| || 1); f",
+                "Vec<fn() -> i64 / {Print}>",
+            ),
+            (
+                "fn f() -> Option<fn(str) -> i64> { run(|| Option::Some(|s| s.len())) } f()",
+                "Option<fn(str) -> i64>",
+            ),
+            (
+                "let start: Fiber<fn() -> i64 / {Print}> = perform Fork!(|| || 1); start",
+                "Fiber<fn() -> i64 / {Print}> / {Fork}",
+            ),
+            (
+                "let start: Fiber<fn(str) -> i64> =
+                     perform ForkWith!(|| |s| s.len(), ForkOptions { fuel: Option::None });
+                 start",
+                "Fiber<fn(str) -> i64> / {ForkWith}",
+            ),
+            (
+                "let r: Result<fn(str) -> i64, Fault> =
+                     perform Join!(perform Fork!(|| |s| s.len()));
+                 r",
+                "Result<fn(str) -> i64, Fault> / {Fork, Join}",
+            ),
+        ] {
+            accepts(&format!("{RUN}{source}"), expected);
+        }
+    }
+
+    /// The place wants more effects than the function has, which fits. What the
+    /// closure returns does not have to list them.
+    #[test]
+    fn the_result_of_a_call_does_not_add_effects_to_its_arguments() {
+        const FIRST: &str = "fn first<T>(f: fn() -> Vec<T>) -> T { f()[0] }
+             fn pass<effect E>(f: fn() -> i64 / E) -> fn() -> i64 / E { f }
+             let ones: Vec<fn() -> i64> = [|| 1];\n";
+        accepts(
+            &format!("{FIRST}let f: fn() -> i64 / {{Print}} = first(|| ones); 1"),
+            "i64",
+        );
+        accepts(
+            &format!("{FIRST}let f: fn() -> i64 / {{Print}} = pass(|| 1); 1"),
+            "i64",
+        );
+        accepts(
+            &format!(
+                "{FIRST}let f: fn() -> i64 / {{Print}} = pass(|| {{ perform Print!(1); 1 }}); 1"
+            ),
+            "i64",
+        );
+        rejects(
+            &format!("{FIRST}let f: fn() -> i64 = first(|| [|| {{ perform Print!(1); 1 }}]);"),
+            &[
+                "E0308 ‹first(|| [|| { perform Print!(1); 1 }])› expected `fn() -> i64`, found `fn() -> i64 / {Print}`",
+            ],
+        );
+        rejects(
+            &format!("{FIRST}let f: fn() -> str = first(|| [|| 1]);"),
+            &["E0308 ‹1› expected `str`, found `i64`"],
+        );
+        rejects(
+            "fn run<T>(f: fn() -> T) -> T { f() } let s: str = run(|| 1);",
+            &["E0308 ‹1› expected `str`, found `i64`"],
+        );
+        assert_eq!(
+            rendered("fn run<T>(f: fn() -> T) -> T { f() }\nlet s: str = run(|| 1);"),
+            "error[E0308]: mismatched types
+ --> job.vzl:2:21
+  |
+2 | let s: str = run(|| 1);
+  |                     ^ expected `str`, found `i64`
+"
+        );
+    }
+
+    #[test]
     fn a_let_bound_closure_is_generic() {
         accepts("let id = |x| x; (id(1), id(\"a\"))", "(i64, str)");
         accepts(
