@@ -277,8 +277,50 @@ Replay checks the type of each recorded answer, and an answer of another type en
 it with an error. An edited answer of the right type is caught later, when it
 changes a checked argument or the final result.
 
+If the program crashes, the last event of the log is the crash, with the kind and
+the text of the error. Replay checks that the program fails at the same step with
+the same error, and returns that error. A log that ends
+with neither a result nor a crash belongs to a run that is still going or whose
+host died. `rt.crash()` returns the error of the
+program, so a host can tell it from an error of its own storage. After a crash,
+`resume_with`, `add_fuel`, and `raise_memory_limit` are refused.
+
 From the command line, record with `vuzol --record run.vlog script.vzl` and
 replay with `vuzol --replay run.vlog`.
+
+### Pause a run and move it
+
+A host can stop a run at the end of a slice, save it, and go on with it
+elsewhere. The log comes out as if the run had never stopped.
+
+    let handle = rt.pause_handle();     // can go to another thread
+    handle.request();                   // the run stops at the end of its slice
+    // eval_hosted, run_hosted_continue, or resume_paused returns RunOutcome::Paused
+    rt.snapshot("run.snap")?;
+
+    // later, with copies of run.snap and run.vlog:
+    let mut rt = Runtime::load_recorded(storage, "run.snap", "run.vlog")?;
+    let outcome = rt.resume_paused()?;
+
+- A pause is not in the log. While the run is paused, only `resume_paused`
+  continues it, and answers, fuel, and memory are refused.
+- A request ends when the run stops for any reason. If the run stops to wait for
+  the host instead, ask again.
+- `load_recorded` also takes a snapshot of a run that waits for the host or is out
+  of fuel or memory. `rt.waiting()` lists the calls without an answer.
+- `load_recorded` refuses a log of another run, a damaged log, and a log that has
+  grown since the snapshot. It compares a hash that finds mix-ups, not forgery.
+- The snapshot must come from `rt.snapshot` while the run was being recorded. The
+  file of the program's own `Snapshot!` does not work. `Runtime::load_snapshot`
+  restores either one, without a log.
+
+A host that keeps runs durable this way may not want the files of `Snapshot!`.
+After `rt.set_program_snapshots(ProgramSnapshots::Ignore)` the effect writes
+nothing and still returns `SnapshotState::Saved`. No snapshot or log stores this
+setting, so set it again after a restore. `resume_from_log` can run the program
+past the end of the log before it returns, and stores snapshots while it does.
+
+`cargo run --example pause_and_move` pauses a run, moves it, and replays its log.
 
 ## Fuel
 

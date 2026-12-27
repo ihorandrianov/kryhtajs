@@ -1,4 +1,6 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::Kont;
 use crate::arity::Arity;
@@ -12,7 +14,7 @@ use crate::gc::GC;
 use crate::host::{CallId, HostValue, PendingCall, RunOutcome, check_answer};
 use crate::object::{FunctionData, ObjectKind};
 use crate::parser::{ParsedProgram, Parser};
-use crate::replay::{LogEvent, LogHeader, LogMode, LogWriter};
+use crate::replay::{LogEvent, LogHeader, LogMode, LogWriter, not_logged};
 use crate::storage::StorageRef;
 use crate::string_pool::{StrId, StringPool};
 use crate::type_table::prelude;
@@ -140,6 +142,39 @@ fn rejected(source: &str, diagnostics: Vec<Diagnostic>) -> JSError {
     JSError::Rejected(Box::new(Rejection::new(source, diagnostics)))
 }
 
+/// Asks one runtime for a pause, also from another thread. A runtime restored from
+/// it has its own handle. A request ends when the run stops, for whatever reason.
+#[derive(Debug, Clone)]
+pub struct PauseHandle(Arc<AtomicBool>);
+
+impl PauseHandle {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn request(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn is_requested(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn clear(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// What `Snapshot!` does with the file it makes. The running program
+/// sees `Saved` either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProgramSnapshots {
+    #[default]
+    Store,
+    /// Write nothing, for a host that keeps the run durable itself.
+    Ignore,
+}
+
 pub struct Runtime {
     pub interpreter: CEKH,
     pub fibers: Vec<Fiber>,
@@ -159,11 +194,16 @@ pub struct Runtime {
     /// Backend for Snapshot! checkpoints, host checkpoints, and replay logs.
     /// It is host configuration and is deliberately not serialized.
     pub(crate) storage: StorageRef,
+    /// Host configuration like `storage`, and not serialized either.
+    pub(crate) program_snapshots: ProgramSnapshots,
     pub(crate) meters: Meters,
     /// Slice quantum: max steps per scheduler slice. Always on.
     pub(crate) quantum: u64,
     /// Execution index: total steps across the whole run. Deterministic.
     pub(crate) steps_total: u64,
+    pub(crate) pause: PauseHandle,
+    /// The run stopped for a pause and only `resume_paused` goes on.
+    pub(crate) paused: bool,
 }
 
 impl Runtime {
@@ -195,9 +235,12 @@ impl Runtime {
             effects,
             log: LogMode::Off,
             storage,
+            program_snapshots: ProgramSnapshots::default(),
             meters: Meters::new(),
             quantum: crate::fuel::DEFAULT_QUANTUM,
             steps_total: 0,
+            pause: PauseHandle::new(),
+            paused: false,
         }
     }
 
@@ -276,6 +319,8 @@ impl Runtime {
                 "raise_memory_limit: runtime is replaying; raises come from the log".to_string(),
             ));
         }
+        self.refuse_if_paused("raise_memory_limit", "use resume_paused first")?;
+        self.refuse_if_failed("raise_memory_limit")?;
         let Some(current) = self.interpreter.heap.limit else {
             return Err(JSError::Message(
                 "raise_memory_limit: no memory limit is set".to_string(),
@@ -303,6 +348,18 @@ impl Runtime {
         }
         self.interpreter.heap.limit = Some(new_limit);
         Ok(())
+    }
+
+    /// Whether `Snapshot!` writes to the storage. Neither the steps, the memory
+    /// accounting nor the log depend on it, so it can change at any time.
+    ///
+    /// No snapshot or log contains it. Every restored runtime starts with
+    /// `Store`, also one from `load_recorded` or `resume_from_log`, so set it
+    /// again or the program can write files. `resume_from_log` can already run the
+    /// program past the end of the log before it returns, and does that with
+    /// `Store`.
+    pub fn set_program_snapshots(&mut self, mode: ProgramSnapshots) {
+        self.program_snapshots = mode;
     }
 
     /// Set the slice quantum. Same freeze rules as set_fuel: the quantum
@@ -339,6 +396,8 @@ impl Runtime {
                 "add_fuel: runtime is replaying; refuels come from the log".to_string(),
             ));
         }
+        self.refuse_if_paused("add_fuel", "use resume_paused first")?;
+        self.refuse_if_failed("add_fuel")?;
         if self.meters.remaining(Meters::ROOT) != Some(0) {
             return Err(JSError::Message(
                 "add_fuel: runtime is not out of fuel".to_string(),
@@ -385,18 +444,29 @@ impl Runtime {
 
     /// Load a snapshot from `storage` and keep using that backend after
     /// restoration. `key` is an opaque backend key, not necessarily a path.
+    ///
+    /// The restored runtime writes no log, also if the run was recorded. Use
+    /// `load_recorded` to go on with its log.
     pub fn load_snapshot(storage: StorageRef, key: &str) -> Result<Runtime> {
-        let bytes = storage.get(key).map_err(|e| {
-            JSError::Message(format!("snapshot: cannot read storage key '{key}': {e}"))
-        })?;
+        let bytes = Self::stored_snapshot(&storage, key)?;
         Self::from_snapshot_with_storage(&bytes, storage)
+    }
+
+    pub(crate) fn stored_snapshot(storage: &StorageRef, key: &str) -> Result<Vec<u8>> {
+        storage.get(key).map_err(|e| {
+            JSError::Message(format!("snapshot: cannot read storage key '{key}': {e}"))
+        })
     }
 
     /// Host-triggered checkpoint. Callable between runs — typically after
     /// a run returned `Pending` — when `self.ast` holds the session AST.
+    /// If the run is being recorded, `load_recorded` can go on with its log.
     pub fn snapshot(&mut self, key: &str) -> Result<()> {
-        let ready = self.ready_queue.clone();
-        let bytes = crate::snapshot::write_runtime(self, &ready);
+        let position = match &self.log {
+            LogMode::Recording(writer) => Some(writer.position()),
+            LogMode::Off | LogMode::Armed { .. } | LogMode::Replaying => None,
+        };
+        let bytes = crate::snapshot::write_snapshot(self, &self.ready_queue, position);
         self.storage.put(key, &bytes).map_err(|e| {
             JSError::Message(format!("Snapshot: cannot store key '{key}': {e}"))
         })
@@ -441,6 +511,9 @@ impl Runtime {
             RunOutcome::OutOfMemory { live, limit } => Err(JSError::Message(format!(
                 "run out of memory: {live} live logical bytes exceeds limit {limit}; use eval_hosted and raise_memory_limit to resume"
             ))),
+            RunOutcome::Paused => Err(JSError::Message(
+                "run paused; use eval_hosted and resume_paused to resume".to_string(),
+            )),
         }
     }
 
@@ -516,6 +589,7 @@ impl Runtime {
         self.ready_queue.clear();
         self.join_waiters.clear();
         self.current = None;
+        self.paused = false;
 
         // Reset the meter arena and step index for this run, but preserve
         // whatever root budget was configured — a fresh run should not
@@ -558,13 +632,55 @@ impl Runtime {
                 "run_hosted_continue: runtime is replaying".to_string(),
             ));
         }
+        self.refuse_if_paused("run_hosted_continue", "use resume_paused")?;
         let steps = self.steps_total;
+        let failed = self.root_error().is_some();
         if let LogMode::Recording(w) = &mut self.log {
-            if !w.done_written {
+            if !w.sealed && !failed {
                 w.append(&LogEvent::Continue, steps)?;
             }
         }
         self.continue_scheduler()
+    }
+
+    pub fn pause_handle(&self) -> PauseHandle {
+        self.pause.clone()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Goes on after `Paused`. Not in the log.
+    pub fn resume_paused(&mut self) -> Result<RunOutcome> {
+        if !self.paused {
+            return Err(JSError::Message(
+                "resume_paused: the run is not paused".to_string(),
+            ));
+        }
+        self.paused = false;
+        self.continue_scheduler()
+    }
+
+    /// A pause is not in the log. An event logged during one would be at a point
+    /// where a replay does not stop.
+    fn refuse_if_paused(&self, operation: &str, instead: &str) -> Result<()> {
+        if self.paused {
+            return Err(JSError::Message(format!(
+                "{operation}: the run is paused; {instead}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The other fibers ended with the root, so a replay takes nothing after that.
+    fn refuse_if_failed(&self, operation: &str) -> Result<()> {
+        if let Some(error) = self.root_error() {
+            return Err(JSError::Message(format!(
+                "{operation}: the program has failed: {error}"
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn continue_scheduler(&mut self) -> Result<RunOutcome> {
@@ -574,27 +690,28 @@ impl Runtime {
         self.finish_run(result)
     }
 
-    /// Seal a completed recorded run with a Done event (once). The result
-    /// is recorded when it's plain data; code values record as None.
+    /// Seal a recorded run that completed or crashed with a Done or Failed
+    /// event (once). The result is recorded when it's plain data; code values
+    /// record as None.
     pub(crate) fn finish_run(&mut self, result: Result<RunOutcome>) -> Result<RunOutcome> {
-        let Ok(RunOutcome::Done(v)) = &result else {
-            return result;
-        };
-        if !matches!(self.log, LogMode::Recording(_)) {
+        if !matches!(&self.log, LogMode::Recording(w) if !w.sealed) {
             return result;
         }
-        let host_result = crate::host::to_host_value(&self.interpreter, *v).ok();
+        let event = match (&result, self.crash()) {
+            (Ok(RunOutcome::Done(v)), _) => LogEvent::Done {
+                result: crate::host::to_host_value(&self.interpreter, *v).ok(),
+            },
+            (Err(_), Some(error)) => LogEvent::Failed {
+                kind: error.fault_kind(),
+                message: error.to_string(),
+            },
+            _ => return result,
+        };
         let steps = self.steps_total;
         if let LogMode::Recording(w) = &mut self.log {
-            if !w.done_written {
-                w.append(
-                    &LogEvent::Done {
-                        result: host_result,
-                    },
-                    steps,
-                )?;
-                w.done_written = true;
-            }
+            w.append(&event, steps)
+                .map_err(|error| not_logged(&result, error))?;
+            w.sealed = true;
         }
         result
     }
@@ -628,13 +745,15 @@ impl Runtime {
     /// Deliver a host answer to a suspended `perform` and mark its fiber
     /// ready. Derived fresh from fiber state each call rather than stored,
     /// since fiber state is already the single source of truth for what's
-    /// pending (see `pending_calls`).
+    /// pending (see `waiting`).
     pub fn resume_with(&mut self, id: CallId, value: HostValue) -> Result<()> {
         if matches!(self.log, LogMode::Replaying) {
             return Err(JSError::Message(
                 "resume_with: runtime is replaying; answers come from the log".to_string(),
             ));
         }
+        self.refuse_if_paused("resume_with", "answer when it waits for the host")?;
+        self.refuse_if_failed("resume_with")?;
         let fiber_id = id.0;
         let Some((effect, args)) = self.pending_call(fiber_id) else {
             return Err(JSError::Message(format!(
@@ -679,12 +798,14 @@ impl Runtime {
         Ok(())
     }
 
+    /// The host calls that have no answer yet. Reads only.
+    ///
     /// Pending-call derivation (single source of truth — never stored).
     /// Args were already converted to `HostValue` at block time
     /// (`handle_host_effect`), so this is just a read, not a fallible
     /// conversion — draining can't fail because of what a sibling fiber did
     /// to a shared arg after the block.
-    fn pending_calls(&self) -> Vec<PendingCall> {
+    pub fn waiting(&self) -> Vec<PendingCall> {
         let mut calls = Vec::new();
         for fiber in &self.fibers {
             if let FiberStatus::BlockedOnHost { effect, args } = &fiber.status {
@@ -704,21 +825,44 @@ impl Runtime {
         calls
     }
 
+    /// The error with which the program crashed. A program that failed because the
+    /// host could not store its `Snapshot!` did not crash: a replay skips that
+    /// write and goes on, so the log cannot say that the run ended there.
+    pub fn crash(&self) -> Option<&JSError> {
+        self.root_error()
+            .filter(|error| error.fault_kind() != FaultKind::HostError)
+    }
+
+    fn root_error(&self) -> Option<&JSError> {
+        match self.root_status() {
+            Some(FiberStatus::Failed(error)) => Some(error),
+            _ => None,
+        }
+    }
+
     fn root_status(&self) -> Option<&FiberStatus> {
         let root = self.fibers.iter().find(|f| f.id == FiberId::ROOT);
         root.map(|fiber| &fiber.status)
     }
 
     fn run_scheduler(&mut self, ast: &AstArena) -> Result<RunOutcome> {
+        debug_assert!(!self.paused, "only resume_paused goes on after a pause");
+        let result = self.run_slices(ast);
+        // Whatever stopped the run, an old request must not stop the next one.
+        self.pause.clear();
+        result
+    }
+
+    fn run_slices(&mut self, ast: &AstArena) -> Result<RunOutcome> {
         // Its fault ended the run, and the other fibers with it.
-        if let Some(FiberStatus::Failed(error)) = self.root_status() {
+        if let Some(error) = self.root_error() {
             return Err(error.clone());
         }
 
         loop {
             if self.current.is_none() {
                 if self.select_next_fiber().is_none() {
-                    let pending = self.pending_calls();
+                    let pending = self.waiting();
                     if !pending.is_empty() {
                         return Ok(RunOutcome::Pending(pending));
                     }
@@ -810,6 +954,21 @@ impl Runtime {
                     }
                 }
                 Err(err) => self.end_current_fiber(err)?,
+            }
+
+            // Also without a pause: a collection keeps what the saved state of a
+            // fiber refers to. If only a pause renewed it, a paused run would hold
+            // less memory and take its turns differently.
+            if self.current.is_some() {
+                self.save_current_fiber_state();
+            }
+
+            if self.pause.is_requested() {
+                if let Some(id) = self.current.take() {
+                    self.ready_queue.push_front(id);
+                }
+                self.paused = true;
+                return Ok(RunOutcome::Paused);
             }
         }
     }
@@ -1185,8 +1344,12 @@ impl Runtime {
         // Replay is read-only reconstruction: the original run already
         // wrote this snapshot, and on a from-start run Snapshot! always
         // returned `Saved` — deterministic, so nothing needs the log.
-        if !matches!(self.log, LogMode::Replaying) {
+        if !matches!(self.log, LogMode::Replaying)
+            && self.program_snapshots == ProgramSnapshots::Store
+        {
             let prev_ast = std::mem::replace(&mut self.ast, ast.clone());
+            // Without a log position, also while recording: a replay never sees
+            // `Restored`, so the log cannot go on from this file.
             let bytes = crate::snapshot::write_runtime(self, &ready);
             self.ast = prev_ast;
             self.storage.put(&key, &bytes).map_err(|e| {

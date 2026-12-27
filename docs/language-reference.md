@@ -1024,10 +1024,13 @@ self-contained and does not need its original source file. A runtime reads only
 the snapshots and logs of its own format version, and refuses any other with an
 error that names both versions.
 
+A host can choose to ignore `Snapshot!`. Then nothing is stored, and the effect
+returns `SnapshotState::Saved`.
+
 Deterministic replay logs are configured by the host rather than guest syntax.
 They embed source, capabilities, runtime configuration, host answers, resume
-operations, and the final result. See the repository README for recording,
-recovery, fuel, memory, and storage APIs.
+operations, and the final result or the error of a crash. See the repository README
+for recording, recovery, pausing, fuel, memory, and storage APIs.
 
 ## Host effects
 

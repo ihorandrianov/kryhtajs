@@ -23,11 +23,18 @@
 //!
 //! A fault in a fiber is a value for the fiber that joins it. So every program
 //! joins through `joined`, which keeps the texts of such faults for the test.
+//!
+//! Another test records such programs twice, once without a stop and once with
+//! pauses and restores. Both logs must be the same.
+
+#[path = "common/storage.rs"]
+mod storage_double;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::slice;
 
+use storage_double::{MemoryStorage, shared};
 use vuzol::error::FaultKind;
 use vuzol::object::ObjectKind;
 use vuzol::parser::Parser;
@@ -37,7 +44,8 @@ use vuzol::typecheck::Checked;
 use vuzol::typecheck::diagnostics::{Code, Diagnostic, Severity};
 use vuzol::types::{Declarations, Names, Type, TypeBody, TypeDefId, VariantIndex};
 use vuzol::{
-    HostKey, HostPayload, HostValue, JSError, JSValue, ObjId, PendingCall, RunOutcome, Runtime,
+    DurableStorage, HostKey, HostPayload, HostValue, JSError, JSValue, ObjId, PendingCall,
+    RunOutcome, Runtime,
 };
 
 const SEED: u64 = 0x05ee_d0fa_5afe;
@@ -3892,6 +3900,7 @@ fn finish(
             Ok(RunOutcome::Done(value)) => return End::Done(value),
             Ok(RunOutcome::OutOfFuel { .. } | RunOutcome::OutOfMemory { .. }) => return End::Spent,
             Ok(RunOutcome::Pending(calls)) => calls,
+            Ok(RunOutcome::Paused) => panic!("nothing asked for a pause\n{context}"),
             Err(fault) => return End::Fault(fault),
         };
         if generator.random.percent(4) {
@@ -4132,4 +4141,235 @@ fn accepted_programs_have_no_kind_faults() {
 #[ignore = "takes minutes"]
 fn many_accepted_programs_have_no_kind_faults() {
     assert_useful(&run(100 * SESSIONS));
+}
+
+/// Leaves garbage in the program and in a fiber beside it, because most programs
+/// end before a collection. `turns` depends on the order of the two, and `Ask`
+/// puts it into the log.
+const CHURN: &str = "let mut turns = 0;
+let hoard: Vec<(i64, i64)> = [];
+fn churn(id: i64, rounds: i64) -> () / {Ask} {
+    let mut round = 0;
+    while round < rounds {
+        turns = (turns * 3 + id) % 1000003;
+        hoard.push((round, turns));
+        if round % 50 == 49 { perform Ask!(turns); }
+        round = round + 1;
+    }
+}";
+
+const LOG: &str = "log";
+const STATE: &str = "state";
+const INTERRUPTED_PROGRAMS: usize = 400;
+
+/// How a recorded run is disturbed.
+#[derive(Clone, Copy)]
+struct Interruptions {
+    pause_percent: usize,
+    restore_percent: usize,
+}
+
+/// What a recorded run left, and what happened in it.
+struct Recording {
+    source: String,
+    storage: MemoryStorage,
+    log: Vec<u8>,
+    /// The last outcome or the error, with the ids of the values in it.
+    end: String,
+    crashed: bool,
+    forked: bool,
+    out_of_memory: bool,
+    out_of_fuel: bool,
+    pauses: usize,
+    restores: usize,
+}
+
+/// Saves a recorded run and goes on with the copy.
+fn moved(runtime: &mut Runtime, storage: &MemoryStorage, context: &str) {
+    runtime.snapshot(STATE).unwrap();
+    *runtime = Runtime::load_recorded(shared(storage.clone()), STATE, LOG)
+        .unwrap_or_else(|error| panic!("{error}\n{context}"));
+}
+
+/// Records the first program of `seed` and plays the host. `None` if the program
+/// is refused.
+///
+/// The program, the limits and the answers depend only on `seed`. The
+/// interruptions have random numbers of their own.
+fn recorded(seed: u64, interruptions: Interruptions) -> Option<Recording> {
+    let mut generator = Generator::new(seed);
+    let mut limits = Random(seed ^ 0x11);
+    let Source { types, body } = generator.program();
+    let (beside, before) = (limits.below(400), limits.below(400));
+    // A log has one program, so that one also declares `joined`.
+    let source = format!(
+        "{JOINED}\n{types}\n{CHURN}
+perform Fork!(|| churn(1, {beside}));
+churn(2, {before});
+{body}"
+    );
+    let context = format!("seed {seed}\n{source}");
+    let mut disturbance = Random(seed ^ 0x22);
+    let mut tally = Tally::default();
+
+    let storage = MemoryStorage::default();
+    let mut runtime = Runtime::with_storage(shared(storage.clone()));
+    runtime.grant("Ask").unwrap();
+    runtime.grant("Load").unwrap();
+    let fuel = 5_000 + limits.below(100_000) as u64;
+    runtime.set_fuel(Some(fuel)).unwrap();
+    let quantum = 50 + limits.below(451) as u64;
+    runtime.set_quantum(quantum).unwrap();
+    let memory = 30_000 + limits.below(170_001) as u64;
+    runtime.set_memory_limit(Some(memory)).unwrap();
+    let more_memory = 10_000 + limits.below(100_000) as u64;
+    let more_fuel = 1 + limits.below(FUEL as usize) as u64;
+    runtime.record_to(LOG).unwrap();
+
+    let (mut pauses, mut restores) = (0, 0);
+    let (mut out_of_memory, mut out_of_fuel) = (false, false);
+    if disturbance.percent(interruptions.pause_percent) {
+        runtime.pause_handle().request();
+    }
+    let mut outcome = runtime.eval_hosted(&source);
+    if matches!(outcome, Err(JSError::Rejected(_) | JSError::SyntaxError(_))) {
+        return None;
+    }
+    loop {
+        let goes_on = match &outcome {
+            Ok(RunOutcome::Pending(_) | RunOutcome::Paused) => true,
+            Ok(RunOutcome::OutOfMemory { .. }) => !out_of_memory,
+            Ok(RunOutcome::OutOfFuel { .. }) => !out_of_fuel,
+            Ok(RunOutcome::Done(_)) | Err(_) => false,
+        };
+        if !goes_on {
+            break;
+        }
+        if disturbance.percent(interruptions.restore_percent) {
+            restores += 1;
+            moved(&mut runtime, &storage, &context);
+        }
+        let is_paused = matches!(outcome, Ok(RunOutcome::Paused));
+        assert_eq!(runtime.is_paused(), is_paused, "{context}");
+        match outcome {
+            Ok(RunOutcome::Pending(calls)) => {
+                let waiting = runtime.waiting();
+                assert_eq!(format!("{waiting:?}"), format!("{calls:?}"), "{context}");
+                let first = generator.random.below(waiting.len());
+                for (index, call) in waiting.iter().enumerate() {
+                    if index == first || generator.random.percent(70) {
+                        answer(&mut runtime, &mut generator, call, &mut tally, &context);
+                    }
+                }
+            }
+            Ok(RunOutcome::Paused) => pauses += 1,
+            Ok(RunOutcome::OutOfMemory { live, limit }) => {
+                out_of_memory = true;
+                let limit = live.max(limit) + more_memory;
+                runtime.raise_memory_limit(limit).unwrap();
+            }
+            Ok(RunOutcome::OutOfFuel { .. }) => {
+                out_of_fuel = true;
+                runtime.add_fuel(more_fuel).unwrap();
+            }
+            Ok(RunOutcome::Done(_)) | Err(_) => unreachable!("the run has ended"),
+        }
+        // Also between an answer and the continue.
+        if disturbance.percent(interruptions.restore_percent) {
+            restores += 1;
+            moved(&mut runtime, &storage, &context);
+        }
+        if disturbance.percent(interruptions.pause_percent) {
+            runtime.pause_handle().request();
+        }
+        outcome = if is_paused {
+            runtime.resume_paused()
+        } else {
+            runtime.run_hosted_continue()
+        };
+    }
+    Some(Recording {
+        log: storage.get(LOG).unwrap(),
+        end: format!("{outcome:?}"),
+        crashed: runtime.crash().is_some(),
+        // Besides the root and `churn`.
+        forked: runtime.fibers.len() > 2,
+        source: context,
+        storage,
+        out_of_memory,
+        out_of_fuel,
+        pauses,
+        restores,
+    })
+}
+
+/// A replay ends as the run did and adds nothing to its log.
+fn assert_replays(run: &Recording) {
+    let storage = shared(run.storage.clone());
+    let replayed = Runtime::resume_from_log_with_storage(storage, LOG);
+    let end = replayed.map(|(_, outcome)| outcome);
+    assert_eq!(format!("{end:?}"), run.end, "a replay\n{}", run.source);
+    let log = run.storage.get(LOG).unwrap();
+    assert!(log == run.log, "a replay changed the log\n{}", run.source);
+}
+
+/// Compares undisturbed runs of `programs` accepted programs with disturbed ones.
+fn interrupt(programs: usize) {
+    const NEVER: Interruptions = Interruptions {
+        pause_percent: 0,
+        restore_percent: 0,
+    };
+    const OFTEN: Interruptions = Interruptions {
+        pause_percent: 50,
+        restore_percent: 30,
+    };
+    let mut seeds = Random(SEED);
+    let mut runs = 0;
+    let mut seen = BTreeMap::<&str, usize>::new();
+    while runs < programs {
+        let seed = seeds.next();
+        let Some(plain) = recorded(seed, NEVER) else {
+            continue;
+        };
+        runs += 1;
+        let disturbed = recorded(seed, OFTEN).expect("the same program is accepted");
+        let source = &plain.source;
+        assert_eq!(plain.end, disturbed.end, "{source}");
+        assert!(plain.log == disturbed.log, "the logs differ\n{source}");
+        assert_replays(&plain);
+        assert_replays(&disturbed);
+        for (event, happened) in [
+            ("fork", plain.forked),
+            ("pause", disturbed.pauses > 0),
+            ("restore", disturbed.restores > 0),
+            ("lack of memory", plain.out_of_memory),
+            ("lack of fuel", plain.out_of_fuel),
+            ("crash", plain.crashed),
+        ] {
+            *seen.entry(event).or_default() += usize::from(happened);
+        }
+    }
+    println!("{runs} programs: {seen:#?}");
+    for (event, least) in [
+        ("fork", 20),
+        ("pause", 20),
+        ("restore", 20),
+        ("lack of memory", 5),
+        ("lack of fuel", 5),
+        ("crash", 5),
+    ] {
+        let share = seen[event] * 100 / runs;
+        assert!(share >= least, "only {share}% of the runs have a {event}");
+    }
+}
+
+#[test]
+fn interruptions_leave_the_same_log() {
+    interrupt(INTERRUPTED_PROGRAMS);
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn many_interruptions_leave_the_same_log() {
+    interrupt(100 * INTERRUPTED_PROGRAMS);
 }

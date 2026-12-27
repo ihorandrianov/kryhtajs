@@ -1,16 +1,19 @@
 //! The deterministic replay log: an append-only record of every host answer
 //! in application order, so a run can be re-executed from source + log alone.
 
-use crate::error::{JSError, Result};
+use crate::error::{FaultKind, JSError, Result};
 use crate::host::{HostPayload, HostValue, RunOutcome};
 use crate::runtime::{FiberId, FiberStatus};
-use crate::snapshot::{read_host_value, write_host_value, ByteReader, ByteWriter};
+use crate::snapshot::{
+    read_fault_kind, read_host_value, read_snapshot, write_fault_kind, write_host_value, ByteReader,
+    ByteWriter,
+};
 use crate::storage::StorageRef;
 
 // Legacy wire identifier retained so logs created before the Vuzol rename
 // remain readable. Changing the product name must not invalidate durable data.
 pub(crate) const LOG_MAGIC: &[u8; 4] = b"KRLG";
-pub(crate) const LOG_VERSION: u8 = 13;
+pub(crate) const LOG_VERSION: u8 = 14;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LogHeader {
@@ -50,6 +53,43 @@ pub(crate) enum LogEvent {
     /// pause. Recording it lets replay reproduce the resume without
     /// re-consulting the host.
     MemoryRaise { new_limit: u64 },
+    /// The program crashed. Without it, the log looks like that of a host that
+    /// died.
+    Failed { kind: FaultKind, message: String },
+}
+
+/// Which log a snapshot belongs to. The digest is 64-bit FNV-1a, which finds
+/// damage and mix-ups but no forgery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LogPosition {
+    len: u64,
+    digest: u64,
+}
+
+impl LogPosition {
+    pub(crate) fn of(log: &[u8]) -> Self {
+        const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x100_0000_01b3;
+        let digest = log.iter().fold(OFFSET_BASIS, |digest, byte| {
+            (digest ^ u64::from(*byte)).wrapping_mul(PRIME)
+        });
+        Self {
+            len: log.len() as u64,
+            digest,
+        }
+    }
+
+    pub(crate) fn write(self, w: &mut ByteWriter) {
+        w.u64(self.len);
+        w.u64(self.digest);
+    }
+
+    pub(crate) fn read(r: &mut ByteReader) -> Result<Self> {
+        Ok(Self {
+            len: r.u64()?,
+            digest: r.u64()?,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -130,6 +170,11 @@ pub(crate) fn encode_event(e: &LogEvent, steps: u64) -> Vec<u8> {
             w.u8(5);
             w.u64(*new_limit);
         }
+        LogEvent::Failed { kind, message } => {
+            w.u8(6);
+            write_fault_kind(&mut w, *kind);
+            w.str_(message);
+        }
     }
     let payload = w.finish();
     let mut out = Vec::with_capacity(payload.len() + 4);
@@ -171,6 +216,10 @@ fn decode_event(payload: &[u8]) -> Result<(u64, LogEvent)> {
         5 => LogEvent::MemoryRaise {
             new_limit: r.u64()?,
         },
+        6 => LogEvent::Failed {
+            kind: read_fault_kind(&mut r)?,
+            message: r.str_()?,
+        },
         tag => {
             return Err(JSError::Message(format!(
                 "replay log: bad event tag {tag}"
@@ -183,6 +232,13 @@ fn decode_event(payload: &[u8]) -> Result<(u64, LogEvent)> {
         ));
     }
     Ok((steps, event))
+}
+
+fn ends_the_run(events: &[(u64, LogEvent)]) -> bool {
+    matches!(
+        events.last(),
+        Some((_, LogEvent::Done { .. } | LogEvent::Failed { .. }))
+    )
 }
 
 pub(crate) fn parse_log(bytes: &[u8]) -> Result<ParsedLog> {
@@ -239,9 +295,9 @@ pub(crate) fn parse_log(bytes: &[u8]) -> Result<ParsedLog> {
             break;
         }
         let (stamp, event) = decode_event(&rem[4..4 + len])?;
-        if matches!(events.last(), Some((_, LogEvent::Done { .. }))) {
+        if ends_the_run(&events) {
             return Err(JSError::Message(
-                "replay log: events after Done".to_string(),
+                "replay log: events after Done or Failed".to_string(),
             ));
         }
         events.push((stamp, event));
@@ -315,13 +371,22 @@ fn storage_err(context: &str, key: &str, e: crate::storage::StorageError) -> JSE
     JSError::Message(format!("replay log: {context} storage key '{key}': {e}"))
 }
 
+/// What the host gets when an event cannot be stored after a run stopped with
+/// `result`. An error of the program must not hide behind that of the storage.
+pub(crate) fn not_logged(result: &Result<RunOutcome>, storage_error: JSError) -> JSError {
+    match result {
+        Ok(_) => storage_error,
+        Err(error) => JSError::fault(error.fault_kind(), format!("{error}; {storage_error}")),
+    }
+}
+
 pub(crate) struct LogWriter {
     storage: StorageRef,
     key: String,
     bytes: Vec<u8>,
-    /// Once Done is durable the run is over; guards against a host loop
-    /// calling run_hosted_continue again and appending events after Done.
-    pub(crate) done_written: bool,
+    /// Once Done or Failed is durable the run is over; guards against a host
+    /// loop calling run_hosted_continue again and appending events after it.
+    pub(crate) sealed: bool,
 }
 
 impl LogWriter {
@@ -334,7 +399,7 @@ impl LogWriter {
             storage,
             key: key.to_string(),
             bytes,
-            done_written: false,
+            sealed: false,
         })
     }
 
@@ -354,7 +419,7 @@ impl LogWriter {
             storage,
             key: key.to_string(),
             bytes,
-            done_written: false,
+            sealed: false,
         })
     }
 
@@ -368,6 +433,10 @@ impl LogWriter {
             return Err(storage_err("cannot append to", &self.key, error));
         }
         Ok(())
+    }
+
+    pub(crate) fn position(&self) -> LogPosition {
+        LogPosition::of(&self.bytes)
     }
 }
 
@@ -441,7 +510,7 @@ impl Runtime {
 
         // Like eval_hosted, minus its mode guards.
         let program = rt.accept(&header.source, HostEffects::Granted)?;
-        let mut outcome = rt.start(program)?;
+        let mut outcome = rt.start(program);
 
         let mut unflushed_answers = false;
         let mut unflushed_resume = false;
@@ -451,6 +520,16 @@ impl Runtime {
                 return Err(JSError::Message(format!(
                     "replay diverged at event {i}: execution index mismatch (log {stamp}, live {})",
                     rt.steps_total
+                )));
+            }
+            if let Err(error) = &outcome {
+                let recorded = matches!(event, LogEvent::Failed { kind, message }
+                    if *kind == error.fault_kind() && *message == error.to_string());
+                if recorded || rt.crash().is_none() {
+                    return Err(error.clone());
+                }
+                return Err(JSError::Message(format!(
+                    "replay diverged at event {i}: the program crashed with '{error}', which is not what the log records"
                 )));
             }
             match event {
@@ -471,12 +550,12 @@ impl Runtime {
                     unflushed_answers = true;
                 }
                 LogEvent::Continue => {
-                    outcome = rt.continue_scheduler()?;
+                    outcome = rt.continue_scheduler();
                     unflushed_answers = false;
                     unflushed_resume = false;
                 }
                 LogEvent::Done { result } => {
-                    let RunOutcome::Done(v) = &outcome else {
+                    let Ok(RunOutcome::Done(v)) = &outcome else {
                         return Err(JSError::Message(format!(
                             "replay diverged at event {i}: log records Done but the run is still pending"
                         )));
@@ -505,12 +584,18 @@ impl Runtime {
                     rt.interpreter.heap.limit = Some(*new_limit);
                     unflushed_resume = true;
                 }
+                LogEvent::Failed { message, .. } => {
+                    return Err(JSError::Message(format!(
+                        "replay diverged at event {i}: log records the crash '{message}' but the program did not crash"
+                    )));
+                }
             }
         }
 
         // Replay caught up — continue live under the same storage key.
-        let mut writer = LogWriter::open_at(storage, key, bytes, good_len)?;
-        writer.done_written = saw_done;
+        let mut writer = LogWriter::open_at(storage, key, bytes, good_len)
+            .map_err(|error| not_logged(&outcome, error))?;
+        writer.sealed = saw_done;
         rt.log = LogMode::Recording(writer);
 
         if unflushed_answers || unflushed_resume {
@@ -520,12 +605,53 @@ impl Runtime {
             // would consume it. The recorded event IS the host's intent to
             // resume, exactly like an answer; perform the continue it would
             // have (recording it, live).
-            outcome = rt.run_hosted_continue()?;
+            outcome = rt.run_hosted_continue();
         } else {
-            // Re-seal completion if the crash ate the Done record.
-            outcome = rt.finish_run(Ok(outcome))?;
+            // Re-seal if the crash of the host ate the Done or Failed record.
+            outcome = rt.finish_run(outcome);
         }
-        Ok((rt, outcome))
+        Ok((rt, outcome?))
+    }
+
+    /// Restores a snapshot that [`Runtime::snapshot`] made of a recording run, and
+    /// goes on writing its log. Nothing may have been added to the log since then.
+    /// Loading only reads.
+    pub fn load_recorded(
+        storage: StorageRef,
+        snapshot_key: &str,
+        log_key: &str,
+    ) -> Result<Runtime> {
+        let snapshot = Self::stored_snapshot(&storage, snapshot_key)?;
+        let log = storage
+            .get(log_key)
+            .map_err(|e| storage_err("cannot read", log_key, e))?;
+
+        let (mut runtime, position) = read_snapshot(&snapshot)?;
+        let Some(position) = position else {
+            return Err(JSError::Message(format!(
+                "load_recorded: the run was not being recorded when snapshot '{snapshot_key}' was made"
+            )));
+        };
+        if position != LogPosition::of(&log) {
+            return Err(JSError::Message(format!(
+                "load_recorded: snapshot '{snapshot_key}' does not belong to this log: '{log_key}' is of another run, is damaged, or has grown since"
+            )));
+        }
+        let parsed = parse_log(&log)?;
+        if parsed.good_len != log.len() as u64 {
+            return Err(JSError::Message(format!(
+                "load_recorded: log '{log_key}' ends inside an event"
+            )));
+        }
+
+        runtime.log = LogMode::Recording(LogWriter {
+            storage: storage.clone(),
+            key: log_key.to_string(),
+            bytes: log,
+            sealed: ends_the_run(&parsed.events),
+        });
+        runtime.storage = storage;
+        Ok(runtime)
     }
 
     /// Strict divergence check for one logged answer against live state.
@@ -669,6 +795,109 @@ mod tests {
         let bytes = sample_log(&[LogEvent::Done { result: None }, LogEvent::Continue]);
         let err = parse_log(&bytes).unwrap_err();
         assert!(err.to_string().contains("after Done"), "{err}");
+    }
+
+    fn division_by_zero() -> LogEvent {
+        LogEvent::Failed {
+            kind: FaultKind::DivisionByZero,
+            message: "division by zero in 10 / 0".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_crash_round_trips() {
+        let events = [LogEvent::Continue, division_by_zero()];
+        let parsed = parse_log(&sample_log(&events)).unwrap();
+        assert_eq!(parsed.events, events.map(|event| (0, event)));
+    }
+
+    #[test]
+    fn events_after_a_crash_are_corruption() {
+        let bytes = sample_log(&[division_by_zero(), LogEvent::Continue]);
+        let err = parse_log(&bytes).unwrap_err();
+        assert!(err.to_string().contains("after Done or Failed"), "{err}");
+    }
+
+    #[test]
+    fn a_crash_with_an_unknown_kind_is_corruption() {
+        let mut bytes = sample_log(&[]);
+        // After the length of the record, the stamp and the event tag.
+        let kind_at = bytes.len() + 4 + 8 + 1;
+        bytes.extend_from_slice(&encode_event(&division_by_zero(), 0));
+        bytes[kind_at] = 200;
+        let err = parse_log(&bytes).unwrap_err();
+        assert!(err.to_string().contains("bad fault kind tag 200"), "{err}");
+    }
+
+    #[test]
+    fn a_crash_must_be_the_recorded_one() {
+        let path = temp_path("crash.klog");
+        let replay = |source: &str, stamp: u64, event: &LogEvent| {
+            let mut bytes = encode_header(&LogHeader {
+                source: source.to_string(),
+                grants: Vec::new(),
+                fuel: None,
+                quantum: crate::fuel::DEFAULT_QUANTUM,
+                memory: None,
+            });
+            bytes.extend_from_slice(&encode_event(event, stamp));
+            std::fs::write(&path, &bytes).unwrap();
+            let err = Runtime::resume_from_log(&path).map(|_| ()).unwrap_err();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "the log changed");
+            err.to_string()
+        };
+        let steps_of = |source: &str| {
+            let mut rt = Runtime::new();
+            let _ = rt.eval(source);
+            rt.steps_total
+        };
+
+        let crashing = "let z = 0; 10 / z";
+        let steps = steps_of(crashing);
+        assert_eq!(
+            replay(crashing, steps, &division_by_zero()),
+            "division by zero in 10 / 0"
+        );
+
+        let other_kind = LogEvent::Failed {
+            kind: FaultKind::Overflow,
+            message: "division by zero in 10 / 0".to_string(),
+        };
+        let harmless = "let z = 1; 10 / z";
+        for (source, stamp, event, why) in [
+            (crashing, steps + 1, &division_by_zero(), "execution index"),
+            (crashing, steps, &other_kind, "not what the log records"),
+            (crashing, steps, &LogEvent::Continue, "not what the log records"),
+            (harmless, steps_of(harmless), &division_by_zero(), "did not crash"),
+        ] {
+            let err = replay(source, stamp, event);
+            assert!(err.contains("replay diverged at event 0"), "{err}");
+            assert!(err.contains(why), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_run_that_cannot_go_on_is_no_crash() {
+        let path = temp_path("stuck.klog");
+        let mut rt = Runtime::new();
+        rt.grant("Ask").unwrap();
+        rt.record_to(&path).unwrap();
+        rt.eval_hosted("host effect Ask(n: i64) -> i64; perform Ask!(1)")
+            .unwrap();
+        // No program gets here, but a crafted snapshot can.
+        let effect = rt.interpreter.strings.intern("Ask");
+        rt.fibers[0].status = FiberStatus::Blocked {
+            effect,
+            args: Vec::new(),
+        };
+        let err = rt.run_hosted_continue().unwrap_err();
+        assert!(err.to_string().contains("cannot run"), "{err}");
+        assert!(rt.crash().is_none());
+        let parsed = parse_log(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(matches!(
+            parsed.events.as_slice(),
+            [(_, LogEvent::Continue)]
+        ));
     }
 
     #[test]
@@ -949,6 +1178,7 @@ mod tests {
                 LogEvent::Done { .. } => 3,
                 LogEvent::Refuel { .. } => 4,
                 LogEvent::MemoryRaise { .. } => 5,
+                LogEvent::Failed { .. } => 6,
             })
             .collect();
         assert_eq!(kinds, vec![1, 2, 1, 2, 3]);
@@ -1353,6 +1583,33 @@ mod tests {
         let bytes = encode_header(&h);
         let parsed = parse_log(&bytes).unwrap();
         assert_eq!(parsed.header, h);
+    }
+
+    #[test]
+    fn the_digest_of_a_log_is_fnv_1a() {
+        // A published test vector. Snapshots on disk have such digests.
+        let expected = LogPosition {
+            len: 6,
+            digest: 0x8594_4171_f739_67e8,
+        };
+        assert_eq!(LogPosition::of(b"foobar"), expected);
+    }
+
+    #[test]
+    fn crafted_position_in_a_torn_log_is_rejected() {
+        let (log, snap) = (temp_path("torn_match.klog"), temp_path("torn_match.snap"));
+        let mut torn = sample_log(&[LogEvent::Continue]);
+        torn.pop();
+        let rt = Runtime::new();
+        let bytes =
+            crate::snapshot::write_snapshot(&rt, &rt.ready_queue, Some(LogPosition::of(&torn)));
+        std::fs::write(&log, &torn).unwrap();
+        std::fs::write(&snap, bytes).unwrap();
+        let storage = crate::storage::default_storage();
+        let Err(err) = Runtime::load_recorded(storage, &snap, &log) else {
+            panic!("the next event would be written after half of one");
+        };
+        assert!(err.to_string().contains("ends inside an event"), "{err}");
     }
 
     #[test]

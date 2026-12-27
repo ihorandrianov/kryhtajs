@@ -431,6 +431,10 @@ impl EnvArena {
         self.arena.sweep()
     }
 
+    pub fn unmark(&mut self) -> bool {
+        self.arena.unmark()
+    }
+
     /// An environment with bindings. With none it is `parent` itself.
     pub fn extend_with(&mut self, parent: EnvId, bindings: HashMap<StrId, JSValue>) -> EnvId {
         if bindings.is_empty() {

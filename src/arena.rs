@@ -128,6 +128,15 @@ impl<T> Arena<T> {
         }
     }
 
+    /// Ends a marking after which nothing is freed. Whether a free slot was
+    /// marked.
+    pub fn unmark(&mut self) -> bool {
+        let marks = &self.marks;
+        let marked = self.free_list.iter().any(|&index| marks[index as usize]);
+        self.marks.fill(false);
+        marked
+    }
+
     pub fn is_marked(&self, id: ArenaId<T>) -> bool {
         self.marks.get(id.index()).copied().unwrap_or(false)
     }
@@ -154,16 +163,24 @@ impl<T> Arena<T> {
         &self.free_list
     }
 
-    /// Rebuild an arena from serialized parts. Marks are transient GC
-    /// state and start cleared.
-    pub fn from_parts(data: Vec<T>, free_list: Vec<u32>, allocations: u64) -> Self {
+    /// Rebuild an arena from serialized parts. `None` if the free list has a
+    /// slot twice or one that is not there. Marks are transient GC state and
+    /// start cleared.
+    pub fn from_parts(data: Vec<T>, free_list: Vec<u32>, allocations: u64) -> Option<Self> {
+        let mut free = vec![false; data.len()];
+        for &index in &free_list {
+            let seen = std::mem::replace(free.get_mut(index as usize)?, true);
+            if seen {
+                return None;
+            }
+        }
         let marks = vec![false; data.len()];
-        Self {
+        Some(Self {
             data,
             free_list,
             marks,
             allocations,
-        }
+        })
     }
 }
 
@@ -200,7 +217,7 @@ mod tests {
         let free = a.free_list().to_vec();
         let allocs = a.allocations();
 
-        let b: Arena<u32> = Arena::from_parts(data, free, allocs);
+        let b: Arena<u32> = Arena::from_parts(data, free, allocs).unwrap();
         assert_eq!(b.get(ArenaId::new(0)), Some(&10));
         assert_eq!(b.len(), a.len());
         assert_eq!(b.free_list(), a.free_list());

@@ -281,6 +281,7 @@ fn report_outcome(outcome: RunOutcome, runtime: &Runtime) {
             eprintln!("out of memory: {live} live logical bytes exceeds limit {limit}");
             std::process::exit(1);
         }
+        RunOutcome::Paused => unreachable!("the CLI never asks for a pause"),
     }
 }
 

@@ -80,6 +80,10 @@ impl HandlerArena {
     pub fn sweep(&mut self) {
         self.arena.sweep()
     }
+
+    pub fn unmark(&mut self) -> bool {
+        self.arena.unmark()
+    }
 }
 
 impl Default for HandlerArena {
