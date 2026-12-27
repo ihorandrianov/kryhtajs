@@ -8,7 +8,7 @@ use std::time::Duration;
 use storage_double::{MemoryStorage, shared};
 use vuzol::error::FaultKind;
 use vuzol::snapshot::write_runtime;
-use vuzol::{DurableStorage, HostValue, JSError, JSValue, RunOutcome, Runtime};
+use vuzol::{DurableStorage, HostValue, JSError, JSValue, ProgramSnapshots, RunOutcome, Runtime};
 
 const LOG: &str = "log";
 
@@ -842,4 +842,53 @@ fn a_plain_load_leaves_the_log_alone() {
         "{outcome:?}"
     );
     assert!(storage.get(LOG).unwrap() == log, "the log changed");
+}
+
+/// Its snapshots leave garbage, which decides when memory gets short and so how the
+/// two fibers take turns. `total` depends on that order, and `Ask` logs it.
+const SNAPSHOTTING: &str = "
+    host effect Ask(n: i64) -> i64;
+    let mut total = 0;
+    let mut i = 0;
+    while i < 20 { perform Snapshot!(\"x\"); i = i + 1; }
+    fn work(id: i64) {
+        let mut i = 0;
+        while i < 300 { total = (total * 3 + id) % 1000003; i = i + 1; }
+    }
+    let child = perform Fork!(|| work(1));
+    work(2);
+    perform Join!(child);
+    perform Ask!(total);
+    match perform Snapshot!(\"x\") {
+        SnapshotState::Saved => 1,
+        SnapshotState::Restored => 2,
+    }";
+
+/// Records `SNAPSHOTTING`. Returns the storage and the number of puts.
+fn with_program_snapshots(mode: ProgramSnapshots) -> (MemoryStorage, usize) {
+    const PUTS: usize = 1_000;
+    let storage = MemoryStorage::default();
+    *storage.puts_left.lock().unwrap() = Some(PUTS);
+    let mut runtime = recording(&storage);
+    runtime.set_quantum(100).unwrap();
+    runtime.set_memory_limit(Some(20_000)).unwrap();
+    runtime.set_program_snapshots(mode);
+    let result = run_to_the_end(&mut runtime, SNAPSHOTTING).unwrap();
+    assert_eq!(result, JSValue::Int(1), "{mode:?}");
+    let left = storage.puts_left.lock().unwrap().unwrap();
+    (storage, PUTS - left)
+}
+
+#[test]
+fn ignored_program_snapshots_write_nothing() {
+    let (stored, stored_puts) = with_program_snapshots(ProgramSnapshots::Store);
+    let (ignored, ignored_puts) = with_program_snapshots(ProgramSnapshots::Ignore);
+    assert!(stored.get("x").is_ok());
+    assert!(ignored.get("x").is_err());
+    // Not even tried, so a storage that takes only the log is enough.
+    assert_eq!(stored_puts - ignored_puts, 21);
+    assert!(
+        stored.get(LOG).unwrap() == ignored.get(LOG).unwrap(),
+        "the logs differ"
+    );
 }

@@ -165,6 +165,16 @@ impl PauseHandle {
     }
 }
 
+/// What `Snapshot!` does with the file it makes. The running program
+/// sees `Saved` either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProgramSnapshots {
+    #[default]
+    Store,
+    /// Write nothing, for a host that keeps the run durable itself.
+    Ignore,
+}
+
 pub struct Runtime {
     pub interpreter: CEKH,
     pub fibers: Vec<Fiber>,
@@ -184,6 +194,8 @@ pub struct Runtime {
     /// Backend for Snapshot! checkpoints, host checkpoints, and replay logs.
     /// It is host configuration and is deliberately not serialized.
     pub(crate) storage: StorageRef,
+    /// Host configuration like `storage`, and not serialized either.
+    pub(crate) program_snapshots: ProgramSnapshots,
     pub(crate) meters: Meters,
     /// Slice quantum: max steps per scheduler slice. Always on.
     pub(crate) quantum: u64,
@@ -223,6 +235,7 @@ impl Runtime {
             effects,
             log: LogMode::Off,
             storage,
+            program_snapshots: ProgramSnapshots::default(),
             meters: Meters::new(),
             quantum: crate::fuel::DEFAULT_QUANTUM,
             steps_total: 0,
@@ -335,6 +348,18 @@ impl Runtime {
         }
         self.interpreter.heap.limit = Some(new_limit);
         Ok(())
+    }
+
+    /// Whether `Snapshot!` writes to the storage. Neither the steps, the memory
+    /// accounting nor the log depend on it, so it can change at any time.
+    ///
+    /// No snapshot or log contains it. Every restored runtime starts with
+    /// `Store`, also one from `load_recorded` or `resume_from_log`, so set it
+    /// again or the program can write files. `resume_from_log` can already run the
+    /// program past the end of the log before it returns, and does that with
+    /// `Store`.
+    pub fn set_program_snapshots(&mut self, mode: ProgramSnapshots) {
+        self.program_snapshots = mode;
     }
 
     /// Set the slice quantum. Same freeze rules as set_fuel: the quantum
@@ -1319,7 +1344,9 @@ impl Runtime {
         // Replay is read-only reconstruction: the original run already
         // wrote this snapshot, and on a from-start run Snapshot! always
         // returned `Saved` — deterministic, so nothing needs the log.
-        if !matches!(self.log, LogMode::Replaying) {
+        if !matches!(self.log, LogMode::Replaying)
+            && self.program_snapshots == ProgramSnapshots::Store
+        {
             let prev_ast = std::mem::replace(&mut self.ast, ast.clone());
             // Without a log position, also while recording: a replay never sees
             // `Restored`, so the log cannot go on from this file.

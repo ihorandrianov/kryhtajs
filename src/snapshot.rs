@@ -25,7 +25,7 @@ use crate::object::{
 };
 use crate::replay::LogPosition;
 use crate::runtime::{
-    BuiltinEffect, EffectKind, Fiber, FiberId, FiberStatus, PauseHandle, Runtime,
+    BuiltinEffect, EffectKind, Fiber, FiberId, FiberStatus, PauseHandle, ProgramSnapshots, Runtime,
 };
 use crate::string_pool::{StrId, StringPool};
 use crate::type_table::{RecordId, TypeTable, VariantId};
@@ -2568,6 +2568,7 @@ pub(crate) fn read_snapshot(bytes: &[u8]) -> Result<(Runtime, Option<LogPosition
         // Storage is host configuration, not portable machine state. The
         // from_snapshot_with_storage/load_snapshot APIs replace this default.
         storage: crate::storage::default_storage(),
+        program_snapshots: ProgramSnapshots::default(),
         meters: Meters::from_slots(meter_slots),
         quantum,
         steps_total,
